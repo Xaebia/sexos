@@ -167,22 +167,67 @@ pub enum GlslType {
 }
 
 impl GlslType {
+    #[inline]
     pub fn parse(tok: &str) -> Option<Self> {
-        match tok {
-            "void" => Some(Self::Void), "bool" => Some(Self::Bool),
-            "int" => Some(Self::Int), "uint" => Some(Self::Uint), "float" => Some(Self::Float),
-            "bvec2" => Some(Self::BVec2), "bvec3" => Some(Self::BVec3), "bvec4" => Some(Self::BVec4),
-            "ivec2" => Some(Self::IVec2), "ivec3" => Some(Self::IVec3), "ivec4" => Some(Self::IVec4),
-            "uvec2" => Some(Self::UVec2), "uvec3" => Some(Self::UVec3), "uvec4" => Some(Self::UVec4),
-            "vec2" => Some(Self::Vec2), "vec3" => Some(Self::Vec3), "vec4" => Some(Self::Vec4),
-            "mat2" | "mat2x2" => Some(Self::Mat2), "mat3" | "mat3x3" => Some(Self::Mat3),
-            "mat4" | "mat4x4" => Some(Self::Mat4), "mat2x3" => Some(Self::Mat2x3),
-            "mat2x4" => Some(Self::Mat2x4), "mat3x2" => Some(Self::Mat3x2),
-            "mat3x4" => Some(Self::Mat3x4), "mat4x2" => Some(Self::Mat4x2),
-            "mat4x3" => Some(Self::Mat4x3), "sampler2D" => Some(Self::Sampler2D),
-            "samplerCube" => Some(Self::SamplerCube), "sampler3D" => Some(Self::Sampler3D),
-            "sampler2DArray" => Some(Self::Sampler2DArray), "isampler2D" => Some(Self::ISampler2D),
-            "usampler2D" => Some(Self::USampler2D), "sampler2DShadow" => Some(Self::Sampler2DShadow),
+        let b = tok.as_bytes();
+        match b.len() {
+            3 => if b == b"int" { Some(Self::Int) } else { None },
+            4 => match b[0] {
+                b'v' => match b {
+                    b"vec2" => Some(Self::Vec2),
+                    b"vec3" => Some(Self::Vec3),
+                    b"vec4" => Some(Self::Vec4),
+                    b"void" => Some(Self::Void),
+                    _ => None,
+                },
+                b'm' => match b {
+                    b"mat4" => Some(Self::Mat4),
+                    b"mat3" => Some(Self::Mat3),
+                    b"mat2" => Some(Self::Mat2),
+                    _ => None,
+                },
+                b'u' => if b == b"uint" { Some(Self::Uint) } else { None },
+                b'b' => if b == b"bool" { Some(Self::Bool) } else { None },
+                _ => None,
+            },
+            5 => match b {
+                b"float" => Some(Self::Float),
+                b"ivec2" => Some(Self::IVec2),
+                b"ivec3" => Some(Self::IVec3),
+                b"ivec4" => Some(Self::IVec4),
+                b"uvec2" => Some(Self::UVec2),
+                b"uvec3" => Some(Self::UVec3),
+                b"uvec4" => Some(Self::UVec4),
+                b"bvec2" => Some(Self::BVec2),
+                b"bvec3" => Some(Self::BVec3),
+                b"bvec4" => Some(Self::BVec4),
+                _ => None,
+            },
+            6 => match b {
+                b"mat4x4" => Some(Self::Mat4),
+                b"mat3x3" => Some(Self::Mat3),
+                b"mat2x2" => Some(Self::Mat2),
+                b"mat2x3" => Some(Self::Mat2x3),
+                b"mat2x4" => Some(Self::Mat2x4),
+                b"mat3x2" => Some(Self::Mat3x2),
+                b"mat3x4" => Some(Self::Mat3x4),
+                b"mat4x2" => Some(Self::Mat4x2),
+                b"mat4x3" => Some(Self::Mat4x3),
+                _ => None,
+            },
+            9 => match b {
+                b"sampler2D" => Some(Self::Sampler2D),
+                b"sampler3D" => Some(Self::Sampler3D),
+                _ => None,
+            },
+            10 => match b {
+                b"isampler2D" => Some(Self::ISampler2D),
+                b"usampler2D" => Some(Self::USampler2D),
+                _ => None,
+            },
+            11 => if b == b"samplerCube" { Some(Self::SamplerCube) } else { None },
+            14 => if b == b"sampler2DArray" { Some(Self::Sampler2DArray) } else { None },
+            15 => if b == b"sampler2DShadow" { Some(Self::Sampler2DShadow) } else { None },
             _ => None,
         }
     }
@@ -234,7 +279,7 @@ impl GlslType {
 #[inline]
 pub const fn align_up(value: usize, align: usize) -> usize {
     if align <= 1 { return value; }
-    let rem = value % align;
+    let rem = if align.is_power_of_two() { value & (align - 1) } else { value % align };
     if rem == 0 { value } else { value + (align - rem) }
 }
 
@@ -437,30 +482,350 @@ pub struct LinkedProgram {
 }
 
 // ============================================================================
-// 3. GLSL ES 3.00 Parser & Linker Implementation
+// 3. GLSL ES 3.00 Zero-Alloc Byte-Slice Lexer, Parser & Linker Implementation
 // ============================================================================
 
-fn strip_glsl_comments(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
+const GL_WS: u8 = 1 << 0;
+const GL_IDENT: u8 = 1 << 1;
+
+const GL_ASCII_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b' ' as usize] |= GL_WS;
+    t[b'\t' as usize] |= GL_WS;
+    t[b'\n' as usize] |= GL_WS;
+    t[b'\x0C' as usize] |= GL_WS;
+    t[b'\r' as usize] |= GL_WS;
+    let mut b = b'0';
+    while b <= b'9' {
+        t[b as usize] |= GL_IDENT;
+        b += 1;
+    }
+    b = b'A';
+    while b <= b'Z' {
+        t[b as usize] |= GL_IDENT;
+        b += 1;
+    }
+    b = b'a';
+    while b <= b'z' {
+        t[b as usize] |= GL_IDENT;
+        b += 1;
+    }
+    t[b'_' as usize] |= GL_IDENT;
+    t
+};
+
+#[inline(always)]
+const fn swar_has_zero_u64(x: u64) -> u64 {
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+#[inline(always)]
+fn swar_first_hit(hit: u64) -> usize {
+    #[cfg(target_endian = "little")]
+    {
+        (hit.trailing_zeros() as usize) >> 3
+    }
+    #[cfg(target_endian = "big")]
+    {
+        (hit.leading_zeros() as usize) >> 3
+    }
+}
+
+#[inline]
+fn find_byte_swar(bytes: &[u8], mut i: usize, needle: u8) -> usize {
+    let len = bytes.len();
+    let mask = u64::from_ne_bytes([needle; 8]);
+    while i + 8 <= len {
+        let chunk = u64::from_ne_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        let hit = swar_has_zero_u64(chunk ^ mask);
+        if hit != 0 {
+            return i + swar_first_hit(hit);
+        }
+        i += 8;
+    }
+    while i < len && bytes[i] != needle {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn find_any2_swar(bytes: &[u8], mut i: usize, a: u8, b: u8) -> usize {
+    let len = bytes.len();
+    let ma = u64::from_ne_bytes([a; 8]);
+    let mb = u64::from_ne_bytes([b; 8]);
+    while i + 8 <= len {
+        let chunk = u64::from_ne_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        let hit = swar_has_zero_u64(chunk ^ ma) | swar_has_zero_u64(chunk ^ mb);
+        if hit != 0 {
+            return i + swar_first_hit(hit);
+        }
+        i += 8;
+    }
+    while i < len && bytes[i] != a && bytes[i] != b {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn find_any4_swar(bytes: &[u8], mut i: usize, a: u8, b: u8, c: u8, d: u8) -> usize {
+    let len = bytes.len();
+    let ma = u64::from_ne_bytes([a; 8]);
+    let mb = u64::from_ne_bytes([b; 8]);
+    let mc = u64::from_ne_bytes([c; 8]);
+    let md = u64::from_ne_bytes([d; 8]);
+    while i + 8 <= len {
+        let chunk = u64::from_ne_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        let hit = swar_has_zero_u64(chunk ^ ma)
+            | swar_has_zero_u64(chunk ^ mb)
+            | swar_has_zero_u64(chunk ^ mc)
+            | swar_has_zero_u64(chunk ^ md);
+        if hit != 0 {
+            return i + swar_first_hit(hit);
+        }
+        i += 8;
+    }
+    while i < len {
+        let x = bytes[i];
+        if x == a || x == b || x == c || x == d { break; }
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    let nlen = needle.len();
+    if nlen == 0 { return true; }
+    if nlen > haystack.len() { return false; }
+    let first = needle[0];
+    let limit = haystack.len() - nlen;
     let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
-        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' { out.push('\n'); }
-                i += 1;
-            }
-            if i + 1 < bytes.len() { i += 2; }
+    while i <= limit {
+        let pos = find_byte_swar(&haystack[..=limit], i, first);
+        if pos > limit { return false; }
+        if &haystack[pos..pos + nlen] == needle { return true; }
+        i = pos + 1;
+    }
+    false
+}
+
+#[inline]
+fn trim_ascii_str(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut start = 0;
+    let mut end = b.len();
+    while start < end && (GL_ASCII_LUT[b[start] as usize] & GL_WS) != 0 {
+        start += 1;
+    }
+    while end > start && (GL_ASCII_LUT[b[end - 1] as usize] & GL_WS) != 0 {
+        end -= 1;
+    }
+    let slice = &s[start..end];
+    if !slice.is_empty() && (b[start] >= 0x80 || b[end - 1] >= 0x80) {
+        slice.trim()
+    } else {
+        slice
+    }
+}
+
+#[inline]
+fn next_ascii_word<'a>(s: &mut &'a str) -> Option<&'a str> {
+    let b = s.as_bytes();
+    let len = b.len();
+    let mut i = 0;
+    while i < len && (GL_ASCII_LUT[b[i] as usize] & GL_WS) != 0 {
+        i += 1;
+    }
+    if i >= len {
+        *s = "";
+        return None;
+    }
+    let start = i;
+    while i < len && (GL_ASCII_LUT[b[i] as usize] & GL_WS) == 0 {
+        i += 1;
+    }
+    let word = &s[start..i];
+    *s = &s[i..];
+    Some(word)
+}
+
+#[inline]
+fn parse_u32_ascii(s: &str) -> Option<u32> {
+    let b = s.as_bytes();
+    if b.is_empty() { return None; }
+    let mut val = 0u32;
+    for &c in b {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 { return None; }
+        val = val.checked_mul(10)?.checked_add(d as u32)?;
+    }
+    Some(val)
+}
+
+#[inline]
+fn parse_usize_ascii(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.is_empty() { return None; }
+    let mut val = 0usize;
+    for &c in b {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 { return None; }
+        val = val.checked_mul(10)?.checked_add(d as usize)?;
+    }
+    Some(val)
+}
+
+/// Skip a `/* ... */` block comment starting at `pos` (pointing at `'/'`).
+/// Returns `(next_pos, saw_newline)` or `SyntaxError` if unterminated.
+#[inline]
+fn skip_block_comment(bytes: &[u8], pos: usize) -> Result<(usize, bool), GlslError> {
+    let len = bytes.len();
+    let mut i = pos + 2;
+    let mut saw_nl = false;
+    while i < len {
+        i = find_any2_swar(bytes, i, b'*', b'\n');
+        if i >= len { break; }
+        if bytes[i] == b'\n' {
+            saw_nl = true;
+            i += 1;
+        } else if i + 1 < len && bytes[i + 1] == b'/' {
+            return Ok((i + 2, saw_nl));
         } else {
-            out.push(bytes[i] as char);
             i += 1;
         }
     }
-    out
+    Err(GlslError::SyntaxError("unterminated block comment".to_string()))
+}
+
+/// Skip a `#...` preprocessor directive line starting at `pos` (pointing at `'#'`),
+/// matching `strip_glsl_comments` followed by dropping lines starting with `#`.
+#[inline]
+fn skip_pp_line(bytes: &[u8], mut pos: usize) -> Result<usize, GlslError> {
+    let len = bytes.len();
+    pos += 1;
+    while pos < len {
+        let b = bytes[pos];
+        if b == b'\n' {
+            return Ok(pos + 1);
+        }
+        if b == b'/' && pos + 1 < len {
+            let next = bytes[pos + 1];
+            if next == b'/' {
+                let nl = find_byte_swar(bytes, pos + 2, b'\n');
+                return Ok(if nl < len { nl + 1 } else { len });
+            }
+            if next == b'*' {
+                let (after, saw_nl) = skip_block_comment(bytes, pos)?;
+                pos = after;
+                if saw_nl {
+                    // The newline inside the block comment terminated the `#` line.
+                    return Ok(pos);
+                }
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    Ok(len)
+}
+
+/// Strip GLSL comments (`//`, `/* */`) and `#`-prefixed lines from a slice into `out`.
+/// Uses chunked `push_str` copies so UTF-8 is preserved and no per-byte char pushing occurs.
+fn strip_comments_and_pp_into(src: &str, out: &mut String, strip_pp: bool) -> Result<(), GlslError> {
+    out.clear();
+    if out.capacity() < src.len() {
+        out.reserve(src.len() - out.len());
+    }
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut chunk_start = 0;
+    let mut at_line_start = true;
+
+    while i < len {
+        if !at_line_start {
+            i = find_any2_swar(bytes, i, b'/', b'\n');
+            if i >= len { break; }
+            if bytes[i] == b'\n' {
+                at_line_start = true;
+                i += 1;
+                continue;
+            }
+            // bytes[i] == b'/'
+            if i + 1 < len {
+                let next = bytes[i + 1];
+                if next == b'/' {
+                    if chunk_start < i { out.push_str(&src[chunk_start..i]); }
+                    i = find_byte_swar(bytes, i + 2, b'\n');
+                    chunk_start = i;
+                    continue;
+                }
+                if next == b'*' {
+                    if chunk_start < i { out.push_str(&src[chunk_start..i]); }
+                    let (after, saw_nl) = skip_block_comment(bytes, i)?;
+                    if saw_nl {
+                        out.push('\n');
+                        at_line_start = true;
+                    }
+                    i = after;
+                    chunk_start = i;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        let b = bytes[i];
+        if (GL_ASCII_LUT[b as usize] & GL_WS) != 0 {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len {
+            let next = bytes[i + 1];
+            if next == b'/' {
+                if chunk_start < i { out.push_str(&src[chunk_start..i]); }
+                i = find_byte_swar(bytes, i + 2, b'\n');
+                chunk_start = i;
+                continue;
+            }
+            if next == b'*' {
+                if chunk_start < i { out.push_str(&src[chunk_start..i]); }
+                let (after, saw_nl) = skip_block_comment(bytes, i)?;
+                if saw_nl {
+                    out.push('\n');
+                    at_line_start = true;
+                }
+                i = after;
+                chunk_start = i;
+                continue;
+            }
+        }
+        if strip_pp && b == b'#' {
+            if chunk_start < i { out.push_str(&src[chunk_start..i]); }
+            i = skip_pp_line(bytes, i)?;
+            at_line_start = true;
+            chunk_start = i;
+            continue;
+        }
+        at_line_start = false;
+        i += 1;
+    }
+    if chunk_start < len {
+        out.push_str(&src[chunk_start..len]);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -473,14 +838,14 @@ struct LayoutSpec {
 fn parse_layout_spec(inner: &str) -> Result<LayoutSpec, GlslError> {
     let mut spec = LayoutSpec::default();
     for part in inner.split(',') {
-        let p = part.trim();
+        let p = trim_ascii_str(part);
         if p.is_empty() { continue; }
         if p == "std140" {
             spec.std140 = true;
         } else if let Some((k, v)) = p.split_once('=') {
-            let parsed = v.trim().parse::<u32>()
-                .map_err(|_| GlslError::InvalidLayoutQualifier(format!("invalid integer: {}", p)))?;
-            match k.trim() {
+            let parsed = parse_u32_ascii(trim_ascii_str(v))
+                .ok_or_else(|| GlslError::InvalidLayoutQualifier(format!("invalid integer: {}", p)))?;
+            match trim_ascii_str(k) {
                 "location" => spec.location = Some(parsed),
                 "binding" => spec.binding = Some(parsed),
                 other => return Err(GlslError::InvalidLayoutQualifier(format!("unsupported: {}", other))),
@@ -492,82 +857,241 @@ fn parse_layout_spec(inner: &str) -> Result<LayoutSpec, GlslError> {
     Ok(spec)
 }
 
+#[inline]
 fn extract_optional_layout(header: &str) -> Result<(LayoutSpec, &str), GlslError> {
-    let trimmed = header.trim();
+    let trimmed = trim_ascii_str(header);
     if let Some(after_kw) = trimmed.strip_prefix("layout") {
-        if let Some(after_lparen) = after_kw.trim_start().strip_prefix('(') {
-            let rparen = after_lparen.find(')')
-                .ok_or_else(|| GlslError::InvalidLayoutQualifier("missing ')'".to_string()))?;
+        if let Some(after_lparen) = trim_ascii_str(after_kw).strip_prefix('(') {
+            let bytes = after_lparen.as_bytes();
+            let rparen = find_byte_swar(bytes, 0, b')');
+            if rparen >= bytes.len() {
+                return Err(GlslError::InvalidLayoutQualifier("missing ')'".to_string()));
+            }
             let spec = parse_layout_spec(&after_lparen[..rparen])?;
-            return Ok((spec, after_lparen[rparen + 1..].trim()));
+            return Ok((spec, trim_ascii_str(&after_lparen[rparen + 1..])));
         }
     }
     Ok((LayoutSpec::default(), trimmed))
 }
 
-fn parse_name_and_array(raw: &str) -> Result<(String, Option<usize>), GlslError> {
-    let trimmed = raw.trim();
-    if let Some(lbrack) = trimmed.find('[') {
-        let rbrack = trimmed.find(']')
-            .ok_or_else(|| GlslError::SyntaxError(format!("missing ']' in '{}'", trimmed)))?;
-        let name = trimmed[..lbrack].trim();
-        let len = trimmed[lbrack + 1..rbrack].trim().parse::<usize>()
-            .map_err(|_| GlslError::SyntaxError(format!("invalid array length in '{}'", trimmed)))?;
+#[inline]
+fn parse_name_and_array_borrowed(raw: &str) -> Result<(&str, Option<usize>), GlslError> {
+    let trimmed = trim_ascii_str(raw);
+    let b = trimmed.as_bytes();
+    let lbrack = find_byte_swar(b, 0, b'[');
+    if lbrack < b.len() {
+        let rbrack = find_byte_swar(b, lbrack + 1, b']');
+        if rbrack >= b.len() {
+            return Err(GlslError::SyntaxError(format!("missing ']' in '{}'", trimmed)));
+        }
+        let name = trim_ascii_str(&trimmed[..lbrack]);
+        let len = parse_usize_ascii(trim_ascii_str(&trimmed[lbrack + 1..rbrack]))
+            .ok_or_else(|| GlslError::SyntaxError(format!("invalid array length in '{}'", trimmed)))?;
         if len == 0 { return Err(GlslError::ZeroLengthArray { name: name.to_string() }); }
         if name.is_empty() { return Err(GlslError::SyntaxError("empty identifier".to_string())); }
-        Ok((name.to_string(), Some(len)))
+        Ok((name, Some(len)))
     } else if trimmed.is_empty() {
         Err(GlslError::SyntaxError("empty identifier".to_string()))
     } else {
-        Ok((trimmed.to_string(), None))
+        Ok((trimmed, None))
     }
 }
 
-fn parse_block_fields(body: &str) -> Result<Vec<Std140FieldSpec>, GlslError> {
-    let mut specs = Vec::new();
-    for raw_stmt in body.split(';') {
-        let stmt = raw_stmt.trim();
+fn parse_and_compute_block(
+    block_name: &str,
+    instance_name: Option<String>,
+    binding: Option<u32>,
+    body: &str,
+) -> Result<Std140Block, GlslError> {
+    // Parse all fields into a stack buffer (spilling to Vec only if >16 fields) to preserve
+    // exact error precedence without intermediate heap allocations or String cloning.
+    let mut stack_specs: [(&str, GlslType, Option<usize>); 16] = [("", GlslType::Void, None); 16];
+    let mut stack_len = 0usize;
+    let mut overflow_specs: Vec<(&str, GlslType, Option<usize>)> = Vec::new();
+    let bytes = body.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let semi = find_byte_swar(bytes, pos, b';');
+        let stmt = trim_ascii_str(&body[pos..semi]);
+        pos = if semi < bytes.len() { semi + 1 } else { bytes.len() };
         if stmt.is_empty() { continue; }
-        let tokens: Vec<&str> = stmt.split_whitespace().collect();
-        let mut idx = usize::from(!tokens.is_empty() && PrecisionQualifier::parse(tokens[0]).is_some());
-        if idx + 1 >= tokens.len() {
+
+        let mut cur = stmt;
+        let first = match next_ascii_word(&mut cur) {
+            Some(w) => w,
+            None => continue,
+        };
+        let ty_tok = if PrecisionQualifier::parse(first).is_some() {
+            match next_ascii_word(&mut cur) {
+                Some(w) => w,
+                None => return Err(GlslError::SyntaxError(format!("invalid uniform block member '{}'", stmt))),
+            }
+        } else {
+            first
+        };
+        let rest = trim_ascii_str(cur);
+        if rest.is_empty() {
             return Err(GlslError::SyntaxError(format!("invalid uniform block member '{}'", stmt)));
         }
-        let ty = GlslType::parse(tokens[idx])
-            .ok_or_else(|| GlslError::SyntaxError(format!("unknown type '{}'", tokens[idx])))?;
-        idx += 1;
-        let rest = tokens[idx..].join(" ");
+        let ty = GlslType::parse(ty_tok)
+            .ok_or_else(|| GlslError::SyntaxError(format!("unknown type '{}'", ty_tok)))?;
         for decl in rest.split(',') {
-            let (name, array_len) = parse_name_and_array(decl)?;
-            specs.push(Std140FieldSpec { name, ty, array_len });
+            let (name, array_len) = parse_name_and_array_borrowed(decl)?;
+            if stack_len < stack_specs.len() {
+                stack_specs[stack_len] = (name, ty, array_len);
+                stack_len += 1;
+            } else {
+                overflow_specs.push((name, ty, array_len));
+            }
         }
     }
-    Ok(specs)
+
+    let total_fields = stack_len + overflow_specs.len();
+    if total_fields == 0 {
+        return Err(GlslError::EmptyUniformBlock { name: block_name.to_string() });
+    }
+    let mut cursor = 0usize;
+    let mut fields = Vec::with_capacity(total_fields);
+    for &(name, ty, array_len) in stack_specs[..stack_len].iter().chain(overflow_specs.iter()) {
+        let (base_align, elem_size, matrix_stride) =
+            ty.std140_metrics().ok_or_else(|| GlslError::OpaqueTypeInUniformBlock {
+                block: block_name.to_string(),
+                field: name.to_string(),
+                ty,
+            })?;
+        match array_len {
+            None => {
+                let offset = align_up(cursor, base_align);
+                fields.push(Std140Field {
+                    name: name.to_string(), ty, array_len: None,
+                    offset, size: elem_size, array_stride: 0, matrix_stride,
+                });
+                cursor = offset + elem_size;
+            }
+            Some(0) => return Err(GlslError::ZeroLengthArray { name: name.to_string() }),
+            Some(len) => {
+                let align = align_up(base_align, 16);
+                let array_stride = align_up(elem_size, 16);
+                let offset = align_up(cursor, align);
+                let total_size = array_stride * len;
+                fields.push(Std140Field {
+                    name: name.to_string(), ty, array_len: Some(len),
+                    offset, size: total_size, array_stride, matrix_stride,
+                });
+                cursor = offset + total_size;
+            }
+        }
+    }
+    Ok(Std140Block {
+        name: block_name.to_string(),
+        instance_name,
+        binding,
+        fields,
+        byte_size: align_up(cursor, 16),
+    })
+}
+
+#[inline]
+fn has_double_eq(bytes: &[u8], mut i: usize) -> bool {
+    let len = bytes.len();
+    while i + 1 < len {
+        let pos = find_byte_swar(bytes, i, b'=');
+        if pos + 1 >= len { return false; }
+        if bytes[pos + 1] == b'=' { return true; }
+        i = pos + 1;
+    }
+    false
+}
+
+#[inline]
+fn has_texture_call(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if len < 8 { return false; }
+    let limit = len - 8;
+    let mut i = 0;
+    while i <= limit {
+        let pos = find_byte_swar(&bytes[..=limit], i, b't');
+        if pos > limit { return false; }
+        let rem = &bytes[pos..];
+        if rem.starts_with(b"texture(")
+            || rem.starts_with(b"textureLod(")
+            || rem.starts_with(b"texelFetch(")
+        {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
 }
 
 fn lower_main_body_ir(body: &str, outputs: &[ShaderIoVar], samplers: &[UniformVar]) -> Vec<IrOp> {
-    let mut ops = Vec::new();
-    for raw_stmt in body.split(';') {
-        let stmt = raw_stmt.trim();
+    let mut ops = Vec::with_capacity(outputs.len() + 2);
+    let bytes = body.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0;
+    let has_outputs = !outputs.is_empty();
+    let has_samplers = !samplers.is_empty();
+
+    while pos < len {
+        let semi = find_byte_swar(bytes, pos, b';');
+        let stmt = trim_ascii_str(&body[pos..semi]);
+        pos = if semi < len { semi + 1 } else { len };
         if stmt.is_empty() { continue; }
-        if stmt == "discard" || stmt.ends_with(" discard") || stmt.contains("} discard") {
+        let sb = stmt.as_bytes();
+        let slen = sb.len();
+
+        if slen >= 7
+            && ((sb.ends_with(b"discard") && (slen == 7 || sb[slen - 8] == b' '))
+                || contains_bytes(sb, b"} discard"))
+        {
             ops.push(IrOp::Discard);
         }
-        if stmt.contains("gl_Position") && stmt.contains('=') {
-            ops.push(IrOp::WriteBuiltinPosition);
-        }
-        if let Some((lhs, _)) = stmt.split_once('=') {
-            if !stmt.contains("==") {
-                for out_var in outputs {
-                    if lhs.split(|c: char| !c.is_alphanumeric() && c != '_').any(|t| t == out_var.name) {
-                        ops.push(IrOp::WriteOutput { name: out_var.name.clone() });
+
+        let eq_pos = find_byte_swar(sb, 0, b'=');
+        if eq_pos < slen {
+            if slen >= 11 && contains_bytes(sb, b"gl_Position") {
+                ops.push(IrOp::WriteBuiltinPosition);
+            }
+            if has_outputs && !has_double_eq(sb, eq_pos) {
+                let lhs = &sb[..eq_pos];
+                if outputs.len() <= 64 {
+                    let mut hit_mask = 0u64;
+                    let mut k = 0;
+                    while k < lhs.len() {
+                        while k < lhs.len() && (GL_ASCII_LUT[lhs[k] as usize] & GL_IDENT) == 0 {
+                            k += 1;
+                        }
+                        if k >= lhs.len() { break; }
+                        let tok_start = k;
+                        while k < lhs.len() && (GL_ASCII_LUT[lhs[k] as usize] & GL_IDENT) != 0 {
+                            k += 1;
+                        }
+                        let tok = &lhs[tok_start..k];
+                        for (oi, out_var) in outputs.iter().enumerate() {
+                            if (hit_mask & (1u64 << oi)) == 0 && out_var.name.as_bytes() == tok {
+                                hit_mask |= 1u64 << oi;
+                            }
+                        }
+                    }
+                    while hit_mask != 0 {
+                        let oi = hit_mask.trailing_zeros() as usize;
+                        hit_mask &= hit_mask - 1;
+                        ops.push(IrOp::WriteOutput { name: outputs[oi].name.clone() });
+                    }
+                } else {
+                    let lhs_str = &stmt[..eq_pos];
+                    for out_var in outputs {
+                        if lhs_str.split(|c: char| !c.is_alphanumeric() && c != '_').any(|t| t == out_var.name) {
+                            ops.push(IrOp::WriteOutput { name: out_var.name.clone() });
+                        }
                     }
                 }
             }
         }
-        if stmt.contains("texture(") || stmt.contains("textureLod(") || stmt.contains("texelFetch(") {
+
+        if has_samplers && has_texture_call(sb) {
             for samp in samplers {
-                if stmt.contains(&samp.name) {
+                if contains_bytes(sb, samp.name.as_bytes()) {
                     ops.push(IrOp::SampleTexture { sampler: samp.name.clone() });
                 }
             }
@@ -577,107 +1101,365 @@ fn lower_main_body_ir(body: &str, outputs: &[ShaderIoVar], samplers: &[UniformVa
 }
 
 pub fn parse_glsl300(source: &str, stage: ShaderStage) -> Result<Glsl300Shader, GlslError> {
-    let clean = strip_glsl_comments(source);
-    let mut lines = clean.lines();
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut scratch = String::new();
 
-    let mut version_ok = false;
-    for line in lines.by_ref() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() { continue; }
-        if let Some(rest) = trimmed.strip_prefix("#version") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts == ["300", "es"] {
-                version_ok = true;
-                break;
-            }
-            return Err(GlslError::UnsupportedVersion(trimmed.to_string()));
+    // 1. Skip leading whitespace & comments to find the first non-empty line (`#version 300 es`).
+    while pos < len {
+        let b = bytes[pos];
+        if (GL_ASCII_LUT[b as usize] & GL_WS) != 0 {
+            pos += 1;
+            continue;
         }
+        if b == b'/' && pos + 1 < len {
+            let next = bytes[pos + 1];
+            if next == b'/' {
+                pos = find_byte_swar(bytes, pos + 2, b'\n');
+                continue;
+            }
+            if next == b'*' {
+                let (after, _) = skip_block_comment(bytes, pos)?;
+                pos = after;
+                continue;
+            }
+        }
+        break;
+    }
+    if pos >= len {
         return Err(GlslError::MissingVersionDirective);
     }
-    if !version_ok { return Err(GlslError::MissingVersionDirective); }
 
-    let mut remaining = String::new();
-    for line in lines {
-        if !line.trim().starts_with('#') {
-            remaining.push_str(line);
-            remaining.push('\n');
+    // Scan to end of the `#version` logical line (stripping any inline comments on that line).
+    let ver_start = pos;
+    let mut ver_dirty = false;
+    let ver_end;
+    loop {
+        if pos >= len {
+            ver_end = pos;
+            break;
         }
+        let b = bytes[pos];
+        if b == b'\n' {
+            ver_end = pos;
+            pos += 1;
+            break;
+        }
+        if b == b'/' && pos + 1 < len {
+            let next = bytes[pos + 1];
+            if next == b'/' {
+                ver_end = pos;
+                let nl = find_byte_swar(bytes, pos + 2, b'\n');
+                pos = if nl < len { nl + 1 } else { len };
+                break;
+            }
+            if next == b'*' {
+                ver_dirty = true;
+                let (after, saw_nl) = skip_block_comment(bytes, pos)?;
+                if saw_nl {
+                    ver_end = pos;
+                    pos = after;
+                    break;
+                }
+                pos = after;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+
+    let ver_line = if !ver_dirty {
+        trim_ascii_str(&source[ver_start..ver_end])
+    } else {
+        strip_comments_and_pp_into(&source[ver_start..ver_end], &mut scratch, false)?;
+        trim_ascii_str(&scratch)
+    };
+    if let Some(rest) = ver_line.strip_prefix("#version") {
+        let mut cur = rest;
+        let ok = next_ascii_word(&mut cur) == Some("300")
+            && next_ascii_word(&mut cur) == Some("es")
+            && next_ascii_word(&mut cur).is_none();
+        if !ok {
+            return Err(GlslError::UnsupportedVersion(ver_line.to_string()));
+        }
+    } else {
+        return Err(GlslError::MissingVersionDirective);
     }
 
     let (mut default_float_precision, mut default_int_precision) = (None, None);
     let (mut inputs, mut outputs) = (Vec::<ShaderIoVar>::new(), Vec::<ShaderIoVar>::new());
     let (mut uniforms, mut samplers) = (Vec::<UniformVar>::new(), Vec::<UniformVar>::new());
     let mut uniform_blocks = Vec::<Std140Block>::new();
-    let (mut has_main, mut main_body) = (false, String::new());
+    let (mut in_loc_mask, mut out_loc_mask) = (0u64, 0u64);
+    let (mut has_main, mut main_body_span) = (false, None::<(usize, usize, bool)>);
 
-    let bytes = remaining.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() { pos += 1; }
-        if pos >= bytes.len() { break; }
+    let mut at_line_start = true;
+    while pos < len {
+        // Skip whitespace, comments, and `#` directives between top-level declarations.
+        while pos < len {
+            let b = bytes[pos];
+            if (GL_ASCII_LUT[b as usize] & GL_WS) != 0 {
+                if b == b'\n' { at_line_start = true; }
+                pos += 1;
+                continue;
+            }
+            if b == b'/' && pos + 1 < len {
+                let next = bytes[pos + 1];
+                if next == b'/' {
+                    pos = find_byte_swar(bytes, pos + 2, b'\n');
+                    continue;
+                }
+                if next == b'*' {
+                    let (after, saw_nl) = skip_block_comment(bytes, pos)?;
+                    if saw_nl { at_line_start = true; }
+                    pos = after;
+                    continue;
+                }
+            }
+            if b == b'#' && at_line_start {
+                pos = skip_pp_line(bytes, pos)?;
+                at_line_start = true;
+                continue;
+            }
+            break;
+        }
+        if pos >= len { break; }
 
         let start = pos;
         let mut delim = 0u8;
-        while pos < bytes.len() {
-            if bytes[pos] == b';' || bytes[pos] == b'{' { delim = bytes[pos]; break; }
-            pos += 1;
+        let mut header_dirty = false;
+        at_line_start = false;
+        while pos < len {
+            if !at_line_start {
+                pos = find_any4_swar(bytes, pos, b';', b'{', b'/', b'\n');
+                if pos >= len { break; }
+                let b = bytes[pos];
+                if b == b';' || b == b'{' {
+                    delim = b;
+                    break;
+                }
+                if b == b'\n' {
+                    at_line_start = true;
+                    pos += 1;
+                    continue;
+                }
+                // b == b'/'
+                if pos + 1 < len && (bytes[pos + 1] == b'/' || bytes[pos + 1] == b'*') {
+                    header_dirty = true;
+                    if bytes[pos + 1] == b'/' {
+                        pos = find_byte_swar(bytes, pos + 2, b'\n');
+                    } else {
+                        let (after, saw_nl) = skip_block_comment(bytes, pos)?;
+                        if saw_nl { at_line_start = true; }
+                        pos = after;
+                    }
+                } else {
+                    pos += 1;
+                }
+                continue;
+            }
+            let b = bytes[pos];
+            if b == b';' || b == b'{' {
+                delim = b;
+                break;
+            }
+            if (GL_ASCII_LUT[b as usize] & GL_WS) != 0 {
+                pos += 1;
+            } else if b == b'/' && pos + 1 < len && (bytes[pos + 1] == b'/' || bytes[pos + 1] == b'*') {
+                header_dirty = true;
+                if bytes[pos + 1] == b'/' {
+                    pos = find_byte_swar(bytes, pos + 2, b'\n');
+                } else {
+                    let (after, saw_nl) = skip_block_comment(bytes, pos)?;
+                    if saw_nl { at_line_start = true; }
+                    pos = after;
+                }
+            } else if b == b'#' {
+                header_dirty = true;
+                pos = skip_pp_line(bytes, pos)?;
+                at_line_start = true;
+            } else {
+                at_line_start = false;
+                pos += 1;
+            }
         }
         if delim == 0 {
-            let tail = remaining[start..].trim();
+            let tail = if !header_dirty {
+                trim_ascii_str(&source[start..])
+            } else {
+                strip_comments_and_pp_into(&source[start..], &mut scratch, true)?;
+                trim_ascii_str(&scratch)
+            };
             if !tail.is_empty() {
                 return Err(GlslError::SyntaxError(format!("unterminated declaration: {}", tail)));
             }
             break;
         }
-        let header = remaining[start..pos].trim();
+        let header_end = pos;
         pos += 1;
+        at_line_start = false;
+
+        let header = if !header_dirty {
+            trim_ascii_str(&source[start..header_end])
+        } else {
+            strip_comments_and_pp_into(&source[start..header_end], &mut scratch, true)?;
+            trim_ascii_str(&scratch)
+        };
 
         if delim == b'{' {
             let body_start = pos;
             let mut depth = 1usize;
-            while pos < bytes.len() && depth > 0 {
-                if bytes[pos] == b'{' { depth += 1; }
-                else if bytes[pos] == b'}' { depth -= 1; if depth == 0 { break; } }
-                pos += 1;
+            let mut body_dirty = false;
+            while pos < len && depth > 0 {
+                if !at_line_start {
+                    pos = find_any4_swar(bytes, pos, b'{', b'}', b'/', b'\n');
+                    if pos >= len { break; }
+                    let b = bytes[pos];
+                    if b == b'{' {
+                        depth += 1;
+                        pos += 1;
+                    } else if b == b'}' {
+                        depth -= 1;
+                        if depth == 0 { break; }
+                        pos += 1;
+                    } else if b == b'\n' {
+                        at_line_start = true;
+                        pos += 1;
+                    } else if pos + 1 < len && (bytes[pos + 1] == b'/' || bytes[pos + 1] == b'*') {
+                        body_dirty = true;
+                        if bytes[pos + 1] == b'/' {
+                            pos = find_byte_swar(bytes, pos + 2, b'\n');
+                        } else {
+                            let (after, saw_nl) = skip_block_comment(bytes, pos)?;
+                            if saw_nl { at_line_start = true; }
+                            pos = after;
+                        }
+                    } else {
+                        pos += 1;
+                    }
+                    continue;
+                }
+                let b = bytes[pos];
+                if b == b'{' {
+                    depth += 1;
+                    at_line_start = false;
+                    pos += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                    if depth == 0 { break; }
+                    at_line_start = false;
+                    pos += 1;
+                } else if (GL_ASCII_LUT[b as usize] & GL_WS) != 0 {
+                    pos += 1;
+                } else if b == b'/' && pos + 1 < len && (bytes[pos + 1] == b'/' || bytes[pos + 1] == b'*') {
+                    body_dirty = true;
+                    if bytes[pos + 1] == b'/' {
+                        pos = find_byte_swar(bytes, pos + 2, b'\n');
+                    } else {
+                        let (after, saw_nl) = skip_block_comment(bytes, pos)?;
+                        if saw_nl { at_line_start = true; }
+                        pos = after;
+                    }
+                } else if b == b'#' {
+                    body_dirty = true;
+                    pos = skip_pp_line(bytes, pos)?;
+                    at_line_start = true;
+                } else {
+                    at_line_start = false;
+                    pos += 1;
+                }
             }
             if depth != 0 { return Err(GlslError::SyntaxError("unmatched '{'".to_string())); }
-            let body = &remaining[body_start..pos];
+            let body_end = pos;
             pos += 1;
+            at_line_start = false;
 
-            if (header.contains("uniform") && !header.contains('('))
-                || (header.starts_with("layout") && header.contains("uniform"))
-            {
+            let hb = header.as_bytes();
+            let has_uniform = contains_bytes(hb, b"uniform");
+            let has_lparen = find_byte_swar(hb, 0, b'(') < hb.len();
+            if (has_uniform && !has_lparen) || (hb.starts_with(b"layout") && has_uniform) {
                 let semi_start = pos;
-                while pos < bytes.len() && bytes[pos] != b';' { pos += 1; }
-                if pos >= bytes.len() {
+                let mut inst_dirty = false;
+                while pos < len && bytes[pos] != b';' {
+                    let b = bytes[pos];
+                    if b == b'\n' {
+                        at_line_start = true;
+                        pos += 1;
+                    } else if b == b'/' && pos + 1 < len && (bytes[pos + 1] == b'/' || bytes[pos + 1] == b'*') {
+                        inst_dirty = true;
+                        if bytes[pos + 1] == b'/' {
+                            pos = find_byte_swar(bytes, pos + 2, b'\n');
+                        } else {
+                            let (after, saw_nl) = skip_block_comment(bytes, pos)?;
+                            if saw_nl { at_line_start = true; }
+                            pos = after;
+                        }
+                    } else if b == b'#' && at_line_start {
+                        inst_dirty = true;
+                        pos = skip_pp_line(bytes, pos)?;
+                        at_line_start = true;
+                    } else {
+                        if (GL_ASCII_LUT[b as usize] & GL_WS) == 0 {
+                            at_line_start = false;
+                        }
+                        pos += 1;
+                    }
+                }
+                if pos >= len {
                     return Err(GlslError::SyntaxError("missing ';' after uniform block".to_string()));
                 }
-                let inst_str = remaining[semi_start..pos].trim();
+                let inst_end = pos;
                 pos += 1;
-                let instance_name = (!inst_str.is_empty()).then(|| inst_str.to_string());
+                at_line_start = false;
+
                 let (layout, after_layout) = extract_optional_layout(header)?;
-                let tokens: Vec<&str> = after_layout.split_whitespace().collect();
-                if tokens.len() != 2 || tokens[0] != "uniform" {
+                let mut cur = after_layout;
+                let kw = next_ascii_word(&mut cur);
+                let blk_name = next_ascii_word(&mut cur);
+                if kw != Some("uniform") || blk_name.is_none() || next_ascii_word(&mut cur).is_some() {
                     return Err(GlslError::SyntaxError(format!("invalid uniform block '{}'", header)));
                 }
-                let specs = parse_block_fields(body)?;
-                uniform_blocks.push(Std140Block::compute(tokens[1], instance_name, layout.binding, &specs)?);
-            } else if header.contains("main") && header.contains('(') {
+                let blk_name = blk_name.unwrap();
+
+                let instance_name = if !inst_dirty {
+                    let s = trim_ascii_str(&source[semi_start..inst_end]);
+                    (!s.is_empty()).then(|| s.to_string())
+                } else {
+                    let mut tmp = String::new();
+                    strip_comments_and_pp_into(&source[semi_start..inst_end], &mut tmp, true)?;
+                    let s = trim_ascii_str(&tmp);
+                    (!s.is_empty()).then(|| s.to_string())
+                };
+
+                let block = if !body_dirty {
+                    parse_and_compute_block(blk_name, instance_name, layout.binding, &source[body_start..body_end])?
+                } else {
+                    let mut body_clean = String::with_capacity(body_end - body_start);
+                    strip_comments_and_pp_into(&source[body_start..body_end], &mut body_clean, true)?;
+                    parse_and_compute_block(blk_name, instance_name, layout.binding, &body_clean)?
+                };
+                uniform_blocks.push(block);
+            } else if has_lparen && contains_bytes(hb, b"main") {
                 has_main = true;
-                main_body = body.to_string();
+                main_body_span = Some((body_start, body_end, body_dirty));
             }
             continue;
         }
 
         if header.is_empty() { continue; }
         if let Some(rest) = header.strip_prefix("precision") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() != 2 {
+            let mut cur = rest;
+            let (Some(p0), Some(p1), None) = (
+                next_ascii_word(&mut cur),
+                next_ascii_word(&mut cur),
+                next_ascii_word(&mut cur),
+            ) else {
                 return Err(GlslError::InvalidPrecisionDirective(header.to_string()));
-            }
-            let prec = PrecisionQualifier::parse(parts[0])
+            };
+            let prec = PrecisionQualifier::parse(p0)
                 .ok_or_else(|| GlslError::InvalidPrecisionDirective(header.to_string()))?;
-            match parts[1] {
+            match p1 {
                 "float" => default_float_precision = Some(prec),
                 "int" => default_int_precision = Some(prec),
                 "sampler2D" | "sampler3D" | "samplerCube" | "sampler2DArray"
@@ -688,27 +1470,43 @@ pub fn parse_glsl300(source: &str, stage: ShaderStage) -> Result<Glsl300Shader, 
         }
 
         let (layout, rest) = extract_optional_layout(header)?;
-        let tokens: Vec<&str> = rest.split_whitespace().collect();
-        let (mut idx, mut interp, mut storage, mut prec) = (0usize, InterpolationQualifier::Smooth, None, None);
-        while idx < tokens.len() {
-            if let Some(iq) = InterpolationQualifier::parse(tokens[idx]) { interp = iq; idx += 1; }
-            else if matches!(tokens[idx], "in" | "out" | "uniform") { storage = Some(tokens[idx]); idx += 1; }
-            else if let Some(pq) = PrecisionQualifier::parse(tokens[idx]) { prec = Some(pq); idx += 1; }
-            else { break; }
+        let mut cur = rest;
+        let (mut interp, mut storage, mut prec) = (InterpolationQualifier::Smooth, None, None);
+        let mut first_non_qual: Option<&str> = None;
+        while let Some(w) = next_ascii_word(&mut cur) {
+            if let Some(iq) = InterpolationQualifier::parse(w) { interp = iq; }
+            else if matches!(w, "in" | "out" | "uniform") { storage = Some(w); }
+            else if let Some(pq) = PrecisionQualifier::parse(w) { prec = Some(pq); }
+            else { first_non_qual = Some(w); break; }
         }
         if let Some(storage_kw) = storage {
-            if idx + 1 >= tokens.len() {
+            let Some(ty_tok) = first_non_qual else {
+                return Err(GlslError::SyntaxError(format!("incomplete declaration '{}'", header)));
+            };
+            let name_raw = trim_ascii_str(cur);
+            if name_raw.is_empty() {
                 return Err(GlslError::SyntaxError(format!("incomplete declaration '{}'", header)));
             }
-            let ty = GlslType::parse(tokens[idx])
-                .ok_or_else(|| GlslError::SyntaxError(format!("unknown type '{}'", tokens[idx])))?;
-            let (name, array_len) = parse_name_and_array(&tokens[idx + 1..].join(" "))?;
+            let ty = GlslType::parse(ty_tok)
+                .ok_or_else(|| GlslError::SyntaxError(format!("unknown type '{}'", ty_tok)))?;
+            let (name_str, array_len) = parse_name_and_array_borrowed(name_raw)?;
+            let name = name_str.to_string();
             match storage_kw {
                 "in" | "out" => {
                     let is_output = storage_kw == "out";
-                    let list = if is_output { &mut outputs } else { &mut inputs };
+                    let (list, loc_mask) = if is_output {
+                        (&mut outputs, &mut out_loc_mask)
+                    } else {
+                        (&mut inputs, &mut in_loc_mask)
+                    };
                     if let Some(loc) = layout.location {
-                        if list.iter().any(|v| v.location == Some(loc)) {
+                        if loc < 64 {
+                            let bit = 1u64 << loc;
+                            if (*loc_mask & bit) != 0 {
+                                return Err(GlslError::DuplicateLocation { stage, is_output, location: loc });
+                            }
+                            *loc_mask |= bit;
+                        } else if list.iter().any(|v| v.location == Some(loc)) {
                             return Err(GlslError::DuplicateLocation { stage, is_output, location: loc });
                         }
                     }
@@ -730,7 +1528,14 @@ pub fn parse_glsl300(source: &str, stage: ShaderStage) -> Result<Glsl300Shader, 
         return Err(GlslError::MissingFloatPrecision);
     }
 
-    let ir_ops = lower_main_body_ir(&main_body, &outputs, &samplers);
+    let ir_ops = match main_body_span {
+        Some((s, e, false)) => lower_main_body_ir(&source[s..e], &outputs, &samplers),
+        Some((s, e, true)) => {
+            strip_comments_and_pp_into(&source[s..e], &mut scratch, true)?;
+            lower_main_body_ir(&scratch, &outputs, &samplers)
+        }
+        None => Vec::new(),
+    };
     Ok(Glsl300Shader {
         stage, version: 300, default_float_precision, default_int_precision,
         inputs, outputs, uniforms, samplers, uniform_blocks, has_main, ir_ops,
@@ -767,24 +1572,43 @@ pub fn link_program(vertex: &Glsl300Shader, fragment: &Glsl300Shader) -> Result<
     }
 
     let mut attributes = vertex.inputs.clone();
+    let mut used_locs = 0u64;
+    for v in &vertex.inputs {
+        if let Some(loc) = v.location {
+            if loc < 64 { used_locs |= 1u64 << loc; }
+        }
+    }
     let mut next_loc = 0u32;
     for attr in &mut attributes {
         if attr.location.is_none() {
-            while vertex.inputs.iter().any(|v| v.location == Some(next_loc)) { next_loc += 1; }
+            loop {
+                if next_loc < 64 {
+                    if (used_locs & (1u64 << next_loc)) == 0 {
+                        used_locs |= 1u64 << next_loc;
+                        break;
+                    }
+                } else if !vertex.inputs.iter().any(|v| v.location == Some(next_loc)) {
+                    break;
+                }
+                next_loc += 1;
+            }
             attr.location = Some(next_loc);
             next_loc += 1;
         }
     }
 
-    let mut uniforms = vertex.uniforms.clone();
+    let mut uniforms = Vec::with_capacity(vertex.uniforms.len() + fragment.uniforms.len());
+    uniforms.extend(vertex.uniforms.iter().cloned());
     for fu in &fragment.uniforms {
         if !uniforms.iter().any(|u| u.name == fu.name) { uniforms.push(fu.clone()); }
     }
-    let mut samplers = vertex.samplers.clone();
+    let mut samplers = Vec::with_capacity(vertex.samplers.len() + fragment.samplers.len());
+    samplers.extend(vertex.samplers.iter().cloned());
     for fs in &fragment.samplers {
         if !samplers.iter().any(|s| s.name == fs.name) { samplers.push(fs.clone()); }
     }
-    let mut uniform_blocks = vertex.uniform_blocks.clone();
+    let mut uniform_blocks = Vec::with_capacity(vertex.uniform_blocks.len() + fragment.uniform_blocks.len());
+    uniform_blocks.extend(vertex.uniform_blocks.iter().cloned());
     for fb in &fragment.uniform_blocks {
         if let Some(vb) = uniform_blocks.iter().find(|b| b.name == fb.name) {
             if vb.fields != fb.fields || vb.byte_size != fb.byte_size {
@@ -917,7 +1741,7 @@ struct ProgramObject {
     pending_tf_varyings: Vec<String>,
     pending_tf_mode: u32,
     linked: Option<LinkedProgram>,
-    ubo_bindings: BTreeMap<u32, u32>,
+    ubo_bindings: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1204,8 +2028,10 @@ impl WebGl2Context {
         linked.tf_buffer_mode = tf_mode;
 
         let prog = self.programs.get_mut(&program_id).ok_or(WebGl2Error::InvalidObject(program_id))?;
-        for (idx, blk) in linked.uniform_blocks.iter().enumerate() {
-            if let Some(b) = blk.binding { prog.ubo_bindings.insert(idx as u32, b); }
+        prog.ubo_bindings.clear();
+        prog.ubo_bindings.reserve(linked.uniform_blocks.len());
+        for blk in &linked.uniform_blocks {
+            prog.ubo_bindings.push(blk.binding.unwrap_or(0));
         }
         prog.linked = Some(linked);
         Ok(())
@@ -1283,22 +2109,27 @@ impl WebGl2Context {
         }
         let prog = self.programs.get_mut(&program_id).ok_or(WebGl2Error::InvalidObject(program_id))?;
         let linked = prog.linked.as_ref().ok_or(WebGl2Error::InvalidOperation("program not linked"))?;
-        if (block_index as usize) >= linked.uniform_blocks.len() {
+        let idx = block_index as usize;
+        if idx >= linked.uniform_blocks.len() {
             return Err(WebGl2Error::InvalidValue("uniform block index out of range"));
         }
-        prog.ubo_bindings.insert(block_index, binding_point);
+        if idx >= prog.ubo_bindings.len() {
+            prog.ubo_bindings.resize(linked.uniform_blocks.len(), 0);
+        }
+        prog.ubo_bindings[idx] = binding_point;
         Ok(())
     }
 
-    pub fn read_bound_ubo_bytes(&self, program_id: u32, block_name: &str) -> Result<&[u8], WebGl2Error> {
-        let prog = self.programs.get(&program_id).ok_or(WebGl2Error::InvalidObject(program_id))?;
-        let linked = prog.linked.as_ref().ok_or(WebGl2Error::InvalidOperation("program not linked"))?;
-        let block_idx = linked.uniform_blocks.iter().position(|b| b.name == block_name)
-            .ok_or(WebGl2Error::InvalidValue("uniform block not found"))?;
-        let block = &linked.uniform_blocks[block_idx];
-        let bp = prog.ubo_bindings.get(&(block_idx as u32)).copied().unwrap_or(0);
+    #[inline]
+    fn read_bound_ubo_bytes_by_idx<'a>(
+        &'a self,
+        prog: &ProgramObject,
+        block_idx: usize,
+        block: &Std140Block,
+    ) -> Result<&'a [u8], WebGl2Error> {
+        let bp = prog.ubo_bindings.get(block_idx).copied().unwrap_or(0);
         let slot = self.ubo_bindings[bp as usize];
-        let buf_id = slot.buffer.ok_or(WebGl2Error::UniformBufferOutOfBounds {
+        let buf_id = slot.buffer.ok_or_else(|| WebGl2Error::UniformBufferOutOfBounds {
             block_name: block.name.clone(), required_bytes: block.byte_size, buffer_bytes: 0,
         })?;
         let buf = self.buffers.get(&buf_id).ok_or(WebGl2Error::InvalidObject(buf_id))?;
@@ -1310,6 +2141,14 @@ impl WebGl2Context {
             });
         }
         Ok(&buf[slot.offset..slot.offset + block.byte_size])
+    }
+
+    pub fn read_bound_ubo_bytes(&self, program_id: u32, block_name: &str) -> Result<&[u8], WebGl2Error> {
+        let prog = self.programs.get(&program_id).ok_or(WebGl2Error::InvalidObject(program_id))?;
+        let linked = prog.linked.as_ref().ok_or(WebGl2Error::InvalidOperation("program not linked"))?;
+        let block_idx = linked.uniform_blocks.iter().position(|b| b.name == block_name)
+            .ok_or(WebGl2Error::InvalidValue("uniform block not found"))?;
+        self.read_bound_ubo_bytes_by_idx(prog, block_idx, &linked.uniform_blocks[block_idx])
     }
 
     // -- Textures & MRT Framebuffers (FBOs) --
@@ -1582,17 +2421,27 @@ impl WebGl2Context {
             return Err(WebGl2Error::IndexBufferOutOfBounds { required_bytes: index_bytes, buffer_bytes: ibo.len() });
         }
 
-        let mut max_vertex_index = 0u32;
-        for i in 0..(count as usize) {
-            let off = byte_offset + i * idx_size;
-            let val = match index_type {
-                UNSIGNED_BYTE => ibo[off] as u32,
-                UNSIGNED_SHORT => u16::from_le_bytes([ibo[off], ibo[off + 1]]) as u32,
-                UNSIGNED_INT => u32::from_le_bytes([ibo[off], ibo[off + 1], ibo[off + 2], ibo[off + 3]]),
-                _ => unreachable!(),
-            };
-            if val > max_vertex_index { max_vertex_index = val; }
-        }
+        let slice = &ibo[byte_offset..index_bytes];
+        let max_vertex_index = match index_type {
+            UNSIGNED_BYTE => slice.iter().copied().max().unwrap_or(0) as u32,
+            UNSIGNED_SHORT => {
+                let mut m = 0u16;
+                for c in slice.chunks_exact(2) {
+                    let v = u16::from_le_bytes([c[0], c[1]]);
+                    if v > m { m = v; }
+                }
+                m as u32
+            }
+            UNSIGNED_INT => {
+                let mut m = 0u32;
+                for c in slice.chunks_exact(4) {
+                    let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    if v > m { m = v; }
+                }
+                m
+            }
+            _ => unreachable!(),
+        };
         self.validate_vao_bounds(max_vertex_index, instance_count)?;
         Ok(DrawCallReport { mode, vertex_count: count, instance_count, max_vertex_index, active_draw_buffers, tf_vertices_captured: 0 })
     }
@@ -1602,11 +2451,12 @@ impl WebGl2Context {
             return Err(WebGl2Error::InvalidEnum(mode));
         }
         let prog_id = self.active_program.ok_or(WebGl2Error::InvalidOperation("no active shader program"))?;
-        let linked = self.program_info(prog_id).ok_or(WebGl2Error::InvalidOperation("program not linked"))?;
+        let prog = self.programs.get(&prog_id).ok_or(WebGl2Error::InvalidOperation("program not linked"))?;
+        let linked = prog.linked.as_ref().ok_or(WebGl2Error::InvalidOperation("program not linked"))?;
         let status = self.check_framebuffer_status(DRAW_FRAMEBUFFER);
         if status != FRAMEBUFFER_COMPLETE { return Err(WebGl2Error::FramebufferIncomplete(status)); }
-        for blk in &linked.uniform_blocks {
-            let _ = self.read_bound_ubo_bytes(prog_id, &blk.name)?;
+        for (block_idx, blk) in linked.uniform_blocks.iter().enumerate() {
+            let _ = self.read_bound_ubo_bytes_by_idx(prog, block_idx, blk)?;
         }
         Ok(())
     }

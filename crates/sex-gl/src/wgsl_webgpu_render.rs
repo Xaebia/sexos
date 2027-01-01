@@ -206,7 +206,7 @@ impl fmt::Display for WgslError {
 #[inline]
 fn round_up(align: u32, value: u32) -> Option<u32> {
     if align <= 1 { return Some(value); }
-    let rem = value % align;
+    let rem = if align.is_power_of_two() { value & (align - 1) } else { value % align };
     if rem == 0 { Some(value) } else { value.checked_add(align - rem) }
 }
 
@@ -254,78 +254,244 @@ pub fn compute_wgsl_type_layout(
 }
 
 // ============================================================================
-// 4. WGSL Lexer & Recursive-Descent Parser
+// 4. Zero-Alloc Byte-Slice WGSL Lexer & Single-Pass Recursive-Descent Parser
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Token {
-    Ident(String),
+const W_WS: u8 = 1 << 0;
+const W_IDENT_START: u8 = 1 << 1;
+const W_IDENT_CONT: u8 = 1 << 2;
+const W_DIGIT: u8 = 1 << 3;
+const W_HEX: u8 = 1 << 4;
+
+const WGSL_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b' ' as usize] |= W_WS;
+    t[b'\t' as usize] |= W_WS;
+    t[b'\n' as usize] |= W_WS;
+    t[b'\x0C' as usize] |= W_WS;
+    t[b'\r' as usize] |= W_WS;
+    let mut b = b'0';
+    while b <= b'9' {
+        t[b as usize] |= W_IDENT_CONT | W_DIGIT | W_HEX;
+        b += 1;
+    }
+    b = b'A';
+    while b <= b'Z' {
+        t[b as usize] |= W_IDENT_START | W_IDENT_CONT;
+        if b <= b'F' { t[b as usize] |= W_HEX; }
+        b += 1;
+    }
+    b = b'a';
+    while b <= b'z' {
+        t[b as usize] |= W_IDENT_START | W_IDENT_CONT;
+        if b <= b'f' { t[b as usize] |= W_HEX; }
+        b += 1;
+    }
+    t[b'_' as usize] |= W_IDENT_START | W_IDENT_CONT;
+    t
+};
+
+#[inline(always)]
+const fn swar_has_zero_u64(x: u64) -> u64 {
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+#[inline(always)]
+fn swar_first_hit(hit: u64) -> usize {
+    #[cfg(target_endian = "little")]
+    {
+        (hit.trailing_zeros() as usize) >> 3
+    }
+    #[cfg(target_endian = "big")]
+    {
+        (hit.leading_zeros() as usize) >> 3
+    }
+}
+
+#[inline]
+fn find_byte_swar(bytes: &[u8], mut i: usize, needle: u8) -> usize {
+    let len = bytes.len();
+    let mask = u64::from_ne_bytes([needle; 8]);
+    while i + 8 <= len {
+        let chunk = u64::from_ne_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        let hit = swar_has_zero_u64(chunk ^ mask);
+        if hit != 0 {
+            return i + swar_first_hit(hit);
+        }
+        i += 8;
+    }
+    while i < len && bytes[i] != needle {
+        i += 1;
+    }
+    i
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Token<'a> {
+    Ident(&'a str),
     Int(u32),
     At, LParen, RParen, LBrace, RBrace, LAngle, RAngle,
     Colon, Semicolon, Comma, Arrow, Other(char),
 }
 
-fn lex_wgsl(src: &str) -> Result<Vec<Token>, WgslError> {
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    let (mut i, mut tokens) = (0, Vec::new());
+#[derive(Clone, Copy, Default)]
+struct TopAttrs {
+    group: Option<u32>,
+    binding: Option<u32>,
+    stage: Option<ShaderStage>,
+    workgroup_size: Option<[u32; 3]>,
+}
 
-    while i < len {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() { i += 1; continue; }
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < len && bytes[i] != b'\n' { i += 1; }
-            continue;
-        }
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut depth = 1u32;
-            while i < len && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' { depth += 1; i += 2; }
-                else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' { depth -= 1; i += 2; }
-                else { i += 1; }
-            }
-            if depth != 0 { return Err(WgslError::UnexpectedEof); }
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
-            tokens.push(Token::Ident(core::str::from_utf8(&bytes[start..i]).unwrap_or("").into()));
-            continue;
-        }
-        if b.is_ascii_digit() {
-            let start = i;
-            if b == b'0' && i + 1 < len && matches!(bytes[i + 1], b'x' | b'X') {
-                i += 2;
-                let hs = i;
-                while i < len && bytes[i].is_ascii_hexdigit() { i += 1; }
-                let s = core::str::from_utf8(&bytes[hs..i]).unwrap_or("");
-                let val = u32::from_str_radix(s, 16).map_err(|_| WgslError::InvalidInteger(s.into()))?;
-                if i < len && matches!(bytes[i], b'u' | b'i') { i += 1; }
-                tokens.push(Token::Int(val));
+#[derive(Clone, Copy, Default)]
+struct FieldAttrs<'a> {
+    location: Option<u32>,
+    builtin: Option<&'a str>,
+    align: Option<u32>,
+    size: Option<u32>,
+}
+
+#[inline]
+fn parse_wgsl_number(src: &str, bytes: &[u8], mut i: usize) -> Result<(usize, Option<u32>), WgslError> {
+    let len = bytes.len();
+    let start = i;
+    if bytes[i] == b'0' && i + 1 < len && matches!(bytes[i + 1], b'x' | b'X') {
+        i += 2;
+        let hs = i;
+        let mut val = 0u32;
+        let mut overflow = false;
+        while i < len && (WGSL_LUT[bytes[i] as usize] & W_HEX) != 0 {
+            let c = bytes[i];
+            let d = if c <= b'9' {
+                (c - b'0') as u32
             } else {
-                while i < len && bytes[i].is_ascii_digit() { i += 1; }
-                if i < len && bytes[i] == b'.' {
-                    i += 1;
-                    while i < len && bytes[i].is_ascii_digit() { i += 1; }
-                    if i < len && matches!(bytes[i], b'f' | b'h') { i += 1; }
-                    tokens.push(Token::Other('0'));
+                ((c | 0x20) - b'a' + 10) as u32
+            };
+            match val.checked_mul(16).and_then(|v| v.checked_add(d)) {
+                Some(v) => val = v,
+                None => overflow = true,
+            }
+            i += 1;
+        }
+        if hs == i || overflow {
+            return Err(WgslError::InvalidInteger(src[hs..i].into()));
+        }
+        if i < len && matches!(bytes[i], b'u' | b'i') { i += 1; }
+        Ok((i, Some(val)))
+    } else {
+        let mut val = 0u32;
+        let mut overflow = false;
+        while i < len && (WGSL_LUT[bytes[i] as usize] & W_DIGIT) != 0 {
+            let d = (bytes[i] - b'0') as u32;
+            match val.checked_mul(10).and_then(|v| v.checked_add(d)) {
+                Some(v) => val = v,
+                None => overflow = true,
+            }
+            i += 1;
+        }
+        if i < len && bytes[i] == b'.' {
+            i += 1;
+            while i < len && (WGSL_LUT[bytes[i] as usize] & W_DIGIT) != 0 { i += 1; }
+            if i < len && matches!(bytes[i], b'f' | b'h') { i += 1; }
+            return Ok((i, None));
+        }
+        if overflow {
+            return Err(WgslError::InvalidInteger(src[start..i].into()));
+        }
+        if i < len && matches!(bytes[i], b'u' | b'i' | b'f') { i += 1; }
+        Ok((i, Some(val)))
+    }
+}
+
+struct Parser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    peeked: Option<Token<'a>>,
+}
+
+impl<'a> Parser<'a> {
+    #[inline]
+    fn new(src: &'a str) -> Self {
+        Self { src, bytes: src.as_bytes(), pos: 0, peeked: None }
+    }
+
+    #[inline]
+    fn skip_ws_and_comments(&mut self) -> Result<(), WgslError> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut i = self.pos;
+        while i < len {
+            let b = bytes[i];
+            if (WGSL_LUT[b as usize] & W_WS) != 0 {
+                i += 1;
+                continue;
+            }
+            if b == b'/' && i + 1 < len {
+                let next = bytes[i + 1];
+                if next == b'/' {
+                    i = find_byte_swar(bytes, i + 2, b'\n');
                     continue;
                 }
-                let s = core::str::from_utf8(&bytes[start..i]).unwrap_or("");
-                let val = s.parse::<u32>().map_err(|_| WgslError::InvalidInteger(s.into()))?;
-                if i < len && matches!(bytes[i], b'u' | b'i' | b'f') { i += 1; }
-                tokens.push(Token::Int(val));
+                if next == b'*' {
+                    i += 2;
+                    let mut depth = 1u32;
+                    while i < len && depth > 0 {
+                        let c = bytes[i];
+                        if c == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                            depth += 1;
+                            i += 2;
+                        } else if c == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if depth != 0 {
+                        self.pos = i;
+                        return Err(WgslError::UnexpectedEof);
+                    }
+                    continue;
+                }
             }
-            continue;
+            break;
+        }
+        self.pos = i;
+        Ok(())
+    }
+
+    #[inline]
+    fn lex_next(&mut self) -> Result<Option<Token<'a>>, WgslError> {
+        self.skip_ws_and_comments()?;
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut i = self.pos;
+        if i >= len { return Ok(None); }
+        let b = bytes[i];
+        let cls = WGSL_LUT[b as usize];
+        if (cls & W_IDENT_START) != 0 {
+            let start = i;
+            i += 1;
+            while i < len && (WGSL_LUT[bytes[i] as usize] & W_IDENT_CONT) != 0 {
+                i += 1;
+            }
+            self.pos = i;
+            return Ok(Some(Token::Ident(&self.src[start..i])));
+        }
+        if (cls & W_DIGIT) != 0 {
+            let (next_i, int_val) = parse_wgsl_number(self.src, bytes, i)?;
+            self.pos = next_i;
+            return Ok(Some(match int_val {
+                Some(v) => Token::Int(v),
+                None => Token::Other('0'),
+            }));
         }
         if b == b'-' && i + 1 < len && bytes[i + 1] == b'>' {
-            tokens.push(Token::Arrow);
-            i += 2;
-            continue;
+            self.pos = i + 2;
+            return Ok(Some(Token::Arrow));
         }
         let tok = match b {
             b'@' => Token::At, b'(' => Token::LParen, b')' => Token::RParen,
@@ -335,53 +501,54 @@ fn lex_wgsl(src: &str) -> Result<Vec<Token>, WgslError> {
             other if other.is_ascii() => Token::Other(other as char),
             other => return Err(WgslError::UnexpectedChar { ch: other as char, offset: i }),
         };
-        tokens.push(tok);
-        i += 1;
-    }
-    Ok(tokens)
-}
-
-#[derive(Debug, Clone)]
-enum ParsedAttr {
-    Group(u32), Binding(u32), Location(u32), Builtin(String),
-    Align(u32), Size(u32), Vertex, Fragment, Compute, WorkgroupSize([u32; 3]), Other,
-}
-
-struct Parser { tokens: Vec<Token>, pos: usize }
-
-impl Parser {
-    fn new(tokens: Vec<Token>) -> Self { Self { tokens, pos: 0 } }
-    fn peek(&self) -> Option<&Token> { self.tokens.get(self.pos) }
-    fn next(&mut self) -> Option<Token> {
-        let t = self.tokens.get(self.pos).cloned()?;
-        self.pos += 1;
-        Some(t)
+        self.pos = i + 1;
+        Ok(Some(tok))
     }
 
-    fn expect(&mut self, expected: Token, label: &str) -> Result<(), WgslError> {
-        match self.next() {
+    #[inline]
+    fn peek(&mut self) -> Result<Option<Token<'a>>, WgslError> {
+        if self.peeked.is_none() {
+            self.peeked = self.lex_next()?;
+        }
+        Ok(self.peeked)
+    }
+
+    #[inline]
+    fn next_tok(&mut self) -> Result<Option<Token<'a>>, WgslError> {
+        if let Some(t) = self.peeked.take() {
+            return Ok(Some(t));
+        }
+        self.lex_next()
+    }
+
+    #[inline]
+    fn expect(&mut self, expected: Token<'a>, label: &str) -> Result<(), WgslError> {
+        match self.next_tok()? {
             Some(t) if t == expected => Ok(()),
             Some(found) => Err(WgslError::UnexpectedToken { expected: label.into(), found: format!("{:?}", found) }),
             None => Err(WgslError::UnexpectedEof),
         }
     }
 
-    fn expect_ident(&mut self) -> Result<String, WgslError> {
-        match self.next() {
+    #[inline]
+    fn expect_ident_str(&mut self) -> Result<&'a str, WgslError> {
+        match self.next_tok()? {
             Some(Token::Ident(s)) => Ok(s),
             Some(found) => Err(WgslError::UnexpectedToken { expected: "identifier".into(), found: format!("{:?}", found) }),
             None => Err(WgslError::UnexpectedEof),
         }
     }
 
+    #[inline]
     fn expect_int(&mut self) -> Result<u32, WgslError> {
-        match self.next() {
+        match self.next_tok()? {
             Some(Token::Int(v)) => Ok(v),
             Some(found) => Err(WgslError::UnexpectedToken { expected: "integer".into(), found: format!("{:?}", found) }),
             None => Err(WgslError::UnexpectedEof),
         }
     }
 
+    #[inline]
     fn parse_paren_int(&mut self) -> Result<u32, WgslError> {
         self.expect(Token::LParen, "'('")?;
         let v = self.expect_int()?;
@@ -389,25 +556,26 @@ impl Parser {
         Ok(v)
     }
 
+    #[inline]
     fn parse_angle_scalar(&mut self) -> Result<WgslScalar, WgslError> {
         self.expect(Token::LAngle, "'<'")?;
-        let name = self.expect_ident()?;
-        let s = match name.as_str() {
+        let name = self.expect_ident_str()?;
+        let s = match name {
             "f32" => WgslScalar::F32, "f16" => WgslScalar::F16,
             "u32" => WgslScalar::U32, "i32" => WgslScalar::I32, "bool" => WgslScalar::Bool,
-            _ => return Err(WgslError::UnknownType(name)),
+            _ => return Err(WgslError::UnknownType(name.to_string())),
         };
         self.expect(Token::RAngle, "'>'")?;
         Ok(s)
     }
 
-    fn skip_balanced(&mut self, open: Token, close: Token) -> Result<(), WgslError> {
-        self.expect(open.clone(), "opening delimiter")?;
+    fn skip_balanced_parens(&mut self) -> Result<(), WgslError> {
+        self.expect(Token::LParen, "opening delimiter")?;
         let mut depth = 1u32;
         while depth > 0 {
-            match self.next() {
-                Some(t) if t == open => depth += 1,
-                Some(t) if t == close => depth -= 1,
+            match self.next_tok()? {
+                Some(Token::LParen) => depth += 1,
+                Some(Token::RParen) => depth -= 1,
                 Some(_) => {}
                 None => return Err(WgslError::UnexpectedEof),
             }
@@ -415,61 +583,229 @@ impl Parser {
         Ok(())
     }
 
-    fn parse_attributes(&mut self) -> Result<Vec<ParsedAttr>, WgslError> {
-        let mut attrs = Vec::new();
-        while self.peek() == Some(&Token::At) {
-            self.next();
-            let name = self.expect_ident()?;
-            let attr = match name.as_str() {
-                "group" => ParsedAttr::Group(self.parse_paren_int()?),
-                "binding" => ParsedAttr::Binding(self.parse_paren_int()?),
-                "location" => ParsedAttr::Location(self.parse_paren_int()?),
-                "align" => ParsedAttr::Align(self.parse_paren_int()?),
-                "size" => ParsedAttr::Size(self.parse_paren_int()?),
-                "builtin" => {
-                    self.expect(Token::LParen, "'('")?;
-                    let b = self.expect_ident()?;
-                    self.expect(Token::RParen, "')'")?;
-                    ParsedAttr::Builtin(b)
+    /// Fast raw-byte balanced `{ ... }` skipper that preserves exact lexical validation
+    /// (nested comments, integer literals, non-ASCII chars, EOF) with zero allocations.
+    fn skip_balanced_braces(&mut self) -> Result<(), WgslError> {
+        self.expect(Token::LBrace, "opening delimiter")?;
+        debug_assert!(self.peeked.is_none());
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut i = self.pos;
+        let mut depth = 1u32;
+        while i < len && depth > 0 {
+            let b = bytes[i];
+            let cls = WGSL_LUT[b as usize];
+            if (cls & W_WS) != 0 {
+                i += 1;
+            } else if (cls & W_IDENT_START) != 0 {
+                i += 1;
+                while i < len && (WGSL_LUT[bytes[i] as usize] & W_IDENT_CONT) != 0 {
+                    i += 1;
                 }
-                "vertex" => ParsedAttr::Vertex,
-                "fragment" => ParsedAttr::Fragment,
-                "compute" => ParsedAttr::Compute,
-                "workgroup_size" => {
-                    self.expect(Token::LParen, "'('")?;
-                    let x = self.expect_int()?;
-                    let (mut y, mut z) = (1u32, 1u32);
-                    if self.peek() == Some(&Token::Comma) {
-                        self.next();
-                        if self.peek() != Some(&Token::RParen) {
-                            y = self.expect_int()?;
-                            if self.peek() == Some(&Token::Comma) {
-                                self.next();
-                                if self.peek() != Some(&Token::RParen) {
-                                    z = self.expect_int()?;
-                                    if self.peek() == Some(&Token::Comma) { self.next(); }
-                                }
-                            }
+            } else if (cls & W_DIGIT) != 0 {
+                let (next_i, _) = parse_wgsl_number(self.src, bytes, i)?;
+                i = next_i;
+            } else if b == b'{' {
+                depth += 1;
+                i += 1;
+            } else if b == b'}' {
+                depth -= 1;
+                i += 1;
+            } else if b == b'/' && i + 1 < len {
+                let next = bytes[i + 1];
+                if next == b'/' {
+                    i = find_byte_swar(bytes, i + 2, b'\n');
+                } else if next == b'*' {
+                    i += 2;
+                    let mut cdepth = 1u32;
+                    while i < len && cdepth > 0 {
+                        let c = bytes[i];
+                        if c == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                            cdepth += 1;
+                            i += 2;
+                        } else if c == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                            cdepth -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
                         }
                     }
-                    self.expect(Token::RParen, "')'")?;
-                    ParsedAttr::WorkgroupSize([x, y, z])
-                }
-                _ => {
-                    if self.peek() == Some(&Token::LParen) {
-                        self.skip_balanced(Token::LParen, Token::RParen)?;
+                    if cdepth != 0 {
+                        self.pos = i;
+                        return Err(WgslError::UnexpectedEof);
                     }
-                    ParsedAttr::Other
+                } else {
+                    i += 1;
                 }
-            };
-            attrs.push(attr);
+            } else if b.is_ascii() {
+                i += 1;
+            } else {
+                self.pos = i;
+                return Err(WgslError::UnexpectedChar { ch: b as char, offset: i });
+            }
         }
-        Ok(attrs)
+        self.pos = i;
+        if depth != 0 {
+            return Err(WgslError::UnexpectedEof);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn parse_workgroup_size_args(&mut self) -> Result<[u32; 3], WgslError> {
+        self.expect(Token::LParen, "'('")?;
+        let x = self.expect_int()?;
+        let (mut y, mut z) = (1u32, 1u32);
+        if self.peek()? == Some(Token::Comma) {
+            self.next_tok()?;
+            if self.peek()? != Some(Token::RParen) {
+                y = self.expect_int()?;
+                if self.peek()? == Some(Token::Comma) {
+                    self.next_tok()?;
+                    if self.peek()? != Some(Token::RParen) {
+                        z = self.expect_int()?;
+                        if self.peek()? == Some(Token::Comma) { self.next_tok()?; }
+                    }
+                }
+            }
+        }
+        self.expect(Token::RParen, "')'")?;
+        Ok([x, y, z])
+    }
+
+    fn parse_top_attrs(&mut self) -> Result<TopAttrs, WgslError> {
+        let mut out = TopAttrs::default();
+        while self.peek()? == Some(Token::At) {
+            self.next_tok()?;
+            match self.expect_ident_str()? {
+                "group" => out.group = Some(self.parse_paren_int()?),
+                "binding" => out.binding = Some(self.parse_paren_int()?),
+                "location" | "align" | "size" => { let _ = self.parse_paren_int()?; }
+                "builtin" => {
+                    self.expect(Token::LParen, "'('")?;
+                    let _ = self.expect_ident_str()?;
+                    self.expect(Token::RParen, "')'")?;
+                }
+                "vertex" => out.stage = Some(ShaderStage::Vertex),
+                "fragment" => out.stage = Some(ShaderStage::Fragment),
+                "compute" => out.stage = Some(ShaderStage::Compute),
+                "workgroup_size" => out.workgroup_size = Some(self.parse_workgroup_size_args()?),
+                _ => {
+                    if self.peek()? == Some(Token::LParen) {
+                        self.skip_balanced_parens()?;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_field_attrs(&mut self) -> Result<FieldAttrs<'a>, WgslError> {
+        let mut out = FieldAttrs::default();
+        while self.peek()? == Some(Token::At) {
+            self.next_tok()?;
+            match self.expect_ident_str()? {
+                "location" => out.location = Some(self.parse_paren_int()?),
+                "align" => out.align = Some(self.parse_paren_int()?),
+                "size" => out.size = Some(self.parse_paren_int()?),
+                "builtin" => {
+                    self.expect(Token::LParen, "'('")?;
+                    out.builtin = Some(self.expect_ident_str()?);
+                    self.expect(Token::RParen, "')'")?;
+                }
+                "group" | "binding" => { let _ = self.parse_paren_int()?; }
+                "vertex" | "fragment" | "compute" => {}
+                "workgroup_size" => { let _ = self.parse_workgroup_size_args()?; }
+                _ => {
+                    if self.peek()? == Some(Token::LParen) {
+                        self.skip_balanced_parens()?;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_io_attrs(&mut self, locations: &mut Vec<u32>, collect: bool) -> Result<(), WgslError> {
+        while self.peek()? == Some(Token::At) {
+            self.next_tok()?;
+            match self.expect_ident_str()? {
+                "location" => {
+                    let loc = self.parse_paren_int()?;
+                    if collect { locations.push(loc); }
+                }
+                "group" | "binding" | "align" | "size" => { let _ = self.parse_paren_int()?; }
+                "builtin" => {
+                    self.expect(Token::LParen, "'('")?;
+                    let _ = self.expect_ident_str()?;
+                    self.expect(Token::RParen, "')'")?;
+                }
+                "vertex" | "fragment" | "compute" => {}
+                "workgroup_size" => { let _ = self.parse_workgroup_size_args()?; }
+                _ => {
+                    if self.peek()? == Some(Token::LParen) {
+                        self.skip_balanced_parens()?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse a type while skipping heap allocations for non-entry-point helper signatures.
+    fn skip_type_syntax(&mut self) -> Result<(), WgslError> {
+        let name = self.expect_ident_str()?;
+        match name {
+            "vec2" | "vec3" | "vec4" | "mat2x2" | "mat3x3" | "mat4x4"
+            | "atomic" | "texture_2d" | "texture_cube" => {
+                let _ = self.parse_angle_scalar()?;
+            }
+            "array" => {
+                self.expect(Token::LAngle, "'<'")?;
+                self.skip_type_syntax()?;
+                if self.peek()? == Some(Token::Comma) {
+                    self.next_tok()?;
+                    let _ = self.expect_int()?;
+                }
+                self.expect(Token::RAngle, "'>'")?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Parse a type in entry-point signature and return borrowed struct name if it is a struct.
+    fn parse_io_type_struct_name(&mut self) -> Result<Option<&'a str>, WgslError> {
+        let name = self.expect_ident_str()?;
+        match name {
+            "f32" | "f16" | "u32" | "i32" | "bool"
+            | "vec2f" | "vec2h" | "vec2u" | "vec2i"
+            | "vec3f" | "vec3h" | "vec3u" | "vec3i"
+            | "vec4f" | "vec4h" | "vec4u" | "vec4i"
+            | "mat2x2f" | "mat3x3f" | "mat4x4f"
+            | "texture_depth_2d" | "sampler" | "sampler_comparison" => Ok(None),
+            "vec2" | "vec3" | "vec4" | "mat2x2" | "mat3x3" | "mat4x4"
+            | "atomic" | "texture_2d" | "texture_cube" => {
+                let _ = self.parse_angle_scalar()?;
+                Ok(None)
+            }
+            "array" => {
+                self.expect(Token::LAngle, "'<'")?;
+                self.skip_type_syntax()?;
+                if self.peek()? == Some(Token::Comma) {
+                    self.next_tok()?;
+                    let _ = self.expect_int()?;
+                }
+                self.expect(Token::RAngle, "'>'")?;
+                Ok(None)
+            }
+            other => Ok(Some(other)),
+        }
     }
 
     fn parse_type(&mut self) -> Result<WgslType, WgslError> {
-        let name = self.expect_ident()?;
-        Ok(match name.as_str() {
+        let name = self.expect_ident_str()?;
+        Ok(match name {
             "f32" => WgslType::Scalar(WgslScalar::F32),
             "f16" => WgslType::Scalar(WgslScalar::F16),
             "u32" => WgslType::Scalar(WgslScalar::U32),
@@ -499,8 +835,8 @@ impl Parser {
             "array" => {
                 self.expect(Token::LAngle, "'<'")?;
                 let elem = self.parse_type()?;
-                let count = if self.peek() == Some(&Token::Comma) {
-                    self.next();
+                let count = if self.peek()? == Some(Token::Comma) {
+                    self.next_tok()?;
                     Some(self.expect_int()?)
                 } else { None };
                 self.expect(Token::RAngle, "'>'")?;
@@ -511,78 +847,72 @@ impl Parser {
     }
 
     fn parse_struct(&mut self, structs: &mut BTreeMap<String, WgslStructLayout>) -> Result<(), WgslError> {
-        let name = self.expect_ident()?;
-        if structs.contains_key(&name) { return Err(WgslError::DuplicateStruct(name)); }
+        let name = self.expect_ident_str()?;
+        if structs.contains_key(name) { return Err(WgslError::DuplicateStruct(name.to_string())); }
         self.expect(Token::LBrace, "'{'")?;
 
-        let (mut fields, mut offset_cur, mut st_align, mut has_rt) = (Vec::new(), 0u32, 1u32, false);
-        while self.peek() != Some(&Token::RBrace) {
-            let f_attrs = self.parse_attributes()?;
-            let f_name = self.expect_ident()?;
+        let (mut fields, mut offset_cur, mut st_align, mut has_rt) = (Vec::with_capacity(8), 0u32, 1u32, false);
+        while self.peek()? != Some(Token::RBrace) {
+            let f_attrs = self.parse_field_attrs()?;
+            let f_name = self.expect_ident_str()?;
             self.expect(Token::Colon, "':'")?;
             let f_ty = self.parse_type()?;
-            if self.peek() == Some(&Token::Comma) { self.next(); }
+            if self.peek()? == Some(Token::Comma) { self.next_tok()?; }
             if has_rt {
-                return Err(WgslError::RuntimeArrayNotLast { struct_name: name, field_name: f_name });
-            }
-
-            let (mut loc, mut bi, mut ex_a, mut ex_s) = (None, None, None, None);
-            for a in f_attrs {
-                match a {
-                    ParsedAttr::Location(l) => loc = Some(l),
-                    ParsedAttr::Builtin(b) => bi = Some(b),
-                    ParsedAttr::Align(al) => ex_a = Some(al),
-                    ParsedAttr::Size(sz) => ex_s = Some(sz),
-                    _ => {}
-                }
+                return Err(WgslError::RuntimeArrayNotLast {
+                    struct_name: name.to_string(),
+                    field_name: f_name.to_string(),
+                });
             }
 
             let lay = compute_wgsl_type_layout(&f_ty, structs)?;
-            let align = ex_a.map_or(lay.align, |a| a.max(lay.align));
-            let size = ex_s.map_or(lay.size, |s| s.max(lay.size));
-            let offset = round_up(align, offset_cur).ok_or_else(|| WgslError::LayoutOverflow(name.clone()))?;
-            offset_cur = offset.checked_add(size).ok_or_else(|| WgslError::LayoutOverflow(name.clone()))?;
+            let align = f_attrs.align.map_or(lay.align, |a| a.max(lay.align));
+            let size = f_attrs.size.map_or(lay.size, |s| s.max(lay.size));
+            let offset = round_up(align, offset_cur).ok_or_else(|| WgslError::LayoutOverflow(name.to_string()))?;
+            offset_cur = offset.checked_add(size).ok_or_else(|| WgslError::LayoutOverflow(name.to_string()))?;
             st_align = st_align.max(align);
             if lay.is_runtime_sized { has_rt = true; }
 
-            fields.push(WgslStructField { name: f_name, ty: f_ty, offset, size, align, location: loc, builtin: bi });
+            fields.push(WgslStructField {
+                name: f_name.to_string(),
+                ty: f_ty,
+                offset,
+                size,
+                align,
+                location: f_attrs.location,
+                builtin: f_attrs.builtin.map(str::to_string),
+            });
         }
         self.expect(Token::RBrace, "'}'")?;
-        if self.peek() == Some(&Token::Semicolon) { self.next(); }
-        let total = round_up(st_align, offset_cur).ok_or_else(|| WgslError::LayoutOverflow(name.clone()))?;
-        structs.insert(name.clone(), WgslStructLayout {
-            name, fields, align: st_align, size: total, has_runtime_sized_array: has_rt,
+        if self.peek()? == Some(Token::Semicolon) { self.next_tok()?; }
+        let total = round_up(st_align, offset_cur).ok_or_else(|| WgslError::LayoutOverflow(name.to_string()))?;
+        let name_owned = name.to_string();
+        structs.insert(name_owned.clone(), WgslStructLayout {
+            name: name_owned, fields, align: st_align, size: total, has_runtime_sized_array: has_rt,
         });
         Ok(())
     }
 
     fn parse_var_binding(
         &mut self,
-        attrs: &[ParsedAttr],
+        attrs: TopAttrs,
         structs: &BTreeMap<String, WgslStructLayout>,
         bindings: &mut Vec<WgslBinding>,
+        seen_bindings: &mut [u64; MAX_BIND_GROUPS],
     ) -> Result<(), WgslError> {
-        let (mut group, mut binding) = (None, None);
-        for a in attrs {
-            match a {
-                ParsedAttr::Group(g) => group = Some(*g),
-                ParsedAttr::Binding(b) => binding = Some(*b),
-                _ => {}
-            }
-        }
         let (mut space, mut access, mut is_priv) = (WgslAddressSpace::Handle, WgslAccessMode::Read, false);
-        if self.peek() == Some(&Token::LAngle) {
-            self.next();
-            let sp = self.expect_ident()?;
-            match sp.as_str() {
+        if self.peek()? == Some(Token::LAngle) {
+            self.next_tok()?;
+            let sp = self.expect_ident_str()?;
+            match sp {
                 "uniform" => { space = WgslAddressSpace::Uniform; access = WgslAccessMode::Read; }
                 "storage" => {
                     space = WgslAddressSpace::Storage;
                     access = WgslAccessMode::Read;
-                    if self.peek() == Some(&Token::Comma) {
-                        self.next();
-                        let mode = self.expect_ident()?;
-                        access = match mode.as_str() {
+                    if self.peek()? == Some(Token::Comma) {
+                        self.next_tok()?;
+                        let mode = self.expect_ident_str()?;
+                        access = match mode {
                             "read" => WgslAccessMode::Read,
                             "read_write" => WgslAccessMode::ReadWrite,
                             other => return Err(WgslError::UnexpectedToken { expected: "read|read_write".into(), found: other.into() }),
@@ -594,80 +924,90 @@ impl Parser {
             }
             self.expect(Token::RAngle, "'>'")?;
         }
-        let name = self.expect_ident()?;
+        let name = self.expect_ident_str()?;
         self.expect(Token::Colon, "':'")?;
+        if is_priv {
+            self.skip_type_syntax()?;
+            while let Some(t) = self.next_tok()? { if t == Token::Semicolon { break; } }
+            return Ok(());
+        }
         let ty = self.parse_type()?;
-        while let Some(t) = self.next() { if t == Token::Semicolon { break; } }
-        if is_priv { return Ok(()); }
+        while let Some(t) = self.next_tok()? { if t == Token::Semicolon { break; } }
         let _ = compute_wgsl_type_layout(&ty, structs)?;
 
-        if let (Some(g), Some(b)) = (group, binding) {
-            if bindings.iter().any(|x| x.group == g && x.binding == b) {
+        if let (Some(g), Some(b)) = (attrs.group, attrs.binding) {
+            if (g as usize) < MAX_BIND_GROUPS && b < 64 {
+                let bit = 1u64 << b;
+                if (seen_bindings[g as usize] & bit) != 0 {
+                    return Err(WgslError::DuplicateBinding { group: g, binding: b });
+                }
+                seen_bindings[g as usize] |= bit;
+            } else if bindings.iter().any(|x| x.group == g && x.binding == b) {
                 return Err(WgslError::DuplicateBinding { group: g, binding: b });
             }
-            bindings.push(WgslBinding { group: g, binding: b, name, address_space: space, access_mode: access, ty });
+            bindings.push(WgslBinding {
+                group: g, binding: b, name: name.to_string(),
+                address_space: space, access_mode: access, ty,
+            });
         }
         Ok(())
     }
 
     fn parse_fn(
         &mut self,
-        attrs: &[ParsedAttr],
+        attrs: TopAttrs,
         structs: &BTreeMap<String, WgslStructLayout>,
         entry_points: &mut Vec<WgslEntryPoint>,
     ) -> Result<(), WgslError> {
-        let name = self.expect_ident()?;
-        let (mut stage, mut wg_size) = (None, None);
-        for a in attrs {
-            match a {
-                ParsedAttr::Vertex => stage = Some(ShaderStage::Vertex),
-                ParsedAttr::Fragment => stage = Some(ShaderStage::Fragment),
-                ParsedAttr::Compute => stage = Some(ShaderStage::Compute),
-                ParsedAttr::WorkgroupSize(wg) => wg_size = Some(*wg),
-                _ => {}
-            }
-        }
+        let name = self.expect_ident_str()?;
+        let stage = attrs.stage;
+        let wg_size = attrs.workgroup_size;
+        let collect = stage.is_some();
 
         self.expect(Token::LParen, "'('")?;
         let mut input_locations = Vec::new();
-        while self.peek() != Some(&Token::RParen) {
-            let p_attrs = self.parse_attributes()?;
-            let _ = self.expect_ident()?;
+        while self.peek()? != Some(Token::RParen) {
+            self.parse_io_attrs(&mut input_locations, collect)?;
+            let _ = self.expect_ident_str()?;
             self.expect(Token::Colon, "':'")?;
-            let p_ty = self.parse_type()?;
-            for pa in &p_attrs { if let ParsedAttr::Location(l) = pa { input_locations.push(*l); } }
-            if let WgslType::Struct(ref sn) = p_ty {
-                if let Some(st) = structs.get(sn) {
-                    input_locations.extend(st.fields.iter().filter_map(|f| f.location));
+            if collect {
+                if let Some(sn) = self.parse_io_type_struct_name()? {
+                    if let Some(st) = structs.get(sn) {
+                        input_locations.extend(st.fields.iter().filter_map(|f| f.location));
+                    }
                 }
+            } else {
+                self.skip_type_syntax()?;
             }
-            if self.peek() == Some(&Token::Comma) { self.next(); }
+            if self.peek()? == Some(Token::Comma) { self.next_tok()?; }
         }
         self.expect(Token::RParen, "')'")?;
 
         let mut output_locations = Vec::new();
-        if self.peek() == Some(&Token::Arrow) {
-            self.next();
-            let r_attrs = self.parse_attributes()?;
-            for ra in &r_attrs { if let ParsedAttr::Location(l) = ra { output_locations.push(*l); } }
-            let r_ty = self.parse_type()?;
-            if let WgslType::Struct(ref sn) = r_ty {
-                if let Some(st) = structs.get(sn) {
-                    output_locations.extend(st.fields.iter().filter_map(|f| f.location));
+        if self.peek()? == Some(Token::Arrow) {
+            self.next_tok()?;
+            self.parse_io_attrs(&mut output_locations, collect)?;
+            if collect {
+                if let Some(sn) = self.parse_io_type_struct_name()? {
+                    if let Some(st) = structs.get(sn) {
+                        output_locations.extend(st.fields.iter().filter_map(|f| f.location));
+                    }
                 }
+            } else {
+                self.skip_type_syntax()?;
             }
         }
-        self.skip_balanced(Token::LBrace, Token::RBrace)?;
+        self.skip_balanced_braces()?;
 
         if let Some(st) = stage {
             if entry_points.iter().any(|ep| ep.name == name) {
-                return Err(WgslError::DuplicateEntryPoint(name));
+                return Err(WgslError::DuplicateEntryPoint(name.to_string()));
             }
             match st {
                 ShaderStage::Compute => {
-                    let [x, y, z] = wg_size.ok_or_else(|| WgslError::MissingWorkgroupSize(name.clone()))?;
+                    let [x, y, z] = wg_size.ok_or_else(|| WgslError::MissingWorkgroupSize(name.to_string()))?;
                     if x == 0 || y == 0 || z == 0 {
-                        return Err(WgslError::InvalidWorkgroupDimension { entry_point: name, x, y, z });
+                        return Err(WgslError::InvalidWorkgroupDimension { entry_point: name.to_string(), x, y, z });
                     }
                     let inv = (x as u64) * (y as u64) * (z as u64);
                     if x > MAX_COMPUTE_WORKGROUP_SIZE_X || y > MAX_COMPUTE_WORKGROUP_SIZE_Y
@@ -675,18 +1015,18 @@ impl Parser {
                         || inv > MAX_COMPUTE_INVOCATIONS_PER_WORKGROUP as u64
                     {
                         return Err(WgslError::WorkgroupLimitExceeded {
-                            entry_point: name, x, y, z, invocations: inv,
+                            entry_point: name.to_string(), x, y, z, invocations: inv,
                             max_invocations: MAX_COMPUTE_INVOCATIONS_PER_WORKGROUP,
                         });
                     }
                 }
                 ShaderStage::Vertex | ShaderStage::Fragment if wg_size.is_some() => {
-                    return Err(WgslError::WorkgroupSizeOnNonCompute(name));
+                    return Err(WgslError::WorkgroupSizeOnNonCompute(name.to_string()));
                 }
                 _ => {}
             }
             entry_points.push(WgslEntryPoint {
-                name, stage: st, workgroup_size: wg_size, input_locations, output_locations,
+                name: name.to_string(), stage: st, workgroup_size: wg_size, input_locations, output_locations,
             });
         }
         Ok(())
@@ -695,18 +1035,19 @@ impl Parser {
 
 /// Parse and validate a WGSL shader module.
 pub fn parse_wgsl(source: &str) -> Result<WgslModule, WgslError> {
-    let mut parser = Parser::new(lex_wgsl(source)?);
+    let mut parser = Parser::new(source);
     let (mut structs, mut bindings, mut entry_points) = (BTreeMap::new(), Vec::new(), Vec::new());
+    let mut seen_bindings = [0u64; MAX_BIND_GROUPS];
 
-    while parser.peek().is_some() {
-        let attrs = parser.parse_attributes()?;
-        let Some(tok) = parser.next() else { break; };
+    while parser.peek()?.is_some() {
+        let attrs = parser.parse_top_attrs()?;
+        let Some(tok) = parser.next_tok()? else { break; };
         match tok {
-            Token::Ident(ref kw) if kw == "struct" => parser.parse_struct(&mut structs)?,
-            Token::Ident(ref kw) if kw == "var" => parser.parse_var_binding(&attrs, &structs, &mut bindings)?,
-            Token::Ident(ref kw) if kw == "fn" => parser.parse_fn(&attrs, &structs, &mut entry_points)?,
-            Token::Ident(ref kw) if matches!(kw.as_str(), "const" | "override" | "alias") => {
-                while let Some(t) = parser.next() { if t == Token::Semicolon { break; } }
+            Token::Ident("struct") => parser.parse_struct(&mut structs)?,
+            Token::Ident("var") => parser.parse_var_binding(attrs, &structs, &mut bindings, &mut seen_bindings)?,
+            Token::Ident("fn") => parser.parse_fn(attrs, &structs, &mut entry_points)?,
+            Token::Ident("const" | "override" | "alias") => {
+                while let Some(t) = parser.next_tok()? { if t == Token::Semicolon { break; } }
             }
             Token::Semicolon => {}
             other => return Err(WgslError::UnexpectedToken { expected: "top-level item".into(), found: format!("{:?}", other) }),
@@ -1163,17 +1504,77 @@ pub struct ExecutionTelemetry {
     pub surfaces_presented: Vec<SexDisplaySurfacePresent>,
 }
 
+/// Flat sorted vector map for monotonically allocated device resource IDs.
+/// Eliminates `BTreeMap` node allocations and pointer chasing in hot validation paths.
+#[derive(Debug)]
+struct SortedIdMap<K, V>(Vec<(K, V)>);
+
+impl<K, V> Default for SortedIdMap<K, V> {
+    fn default() -> Self { Self(Vec::new()) }
+}
+
+impl<K: Ord + Copy, V> SortedIdMap<K, V> {
+    #[inline]
+    fn insert(&mut self, key: K, val: V) {
+        if let Some((last_k, _)) = self.0.last() {
+            if key > *last_k {
+                self.0.push((key, val));
+                return;
+            }
+        } else {
+            self.0.push((key, val));
+            return;
+        }
+        match self.0.binary_search_by_key(&key, |(k, _)| *k) {
+            Ok(idx) => self.0[idx].1 = val,
+            Err(idx) => self.0.insert(idx, (key, val)),
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &K) -> Option<&V> {
+        let slice = self.0.as_slice();
+        if slice.len() <= 16 {
+            for (k, v) in slice {
+                if k == key { return Some(v); }
+            }
+            None
+        } else {
+            slice.binary_search_by_key(key, |(k, _)| *k).ok().map(|i| &slice[i].1)
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let len = self.0.len();
+        if len <= 16 {
+            for (k, v) in &mut self.0 {
+                if k == key { return Some(v); }
+            }
+            None
+        } else {
+            let idx = self.0.binary_search_by_key(key, |(k, _)| *k).ok()?;
+            Some(&mut self.0[idx].1)
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &K) -> bool {
+        self.get(key).is_some()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct GpuDevice {
     next_id: u32,
-    shaders: BTreeMap<ShaderModuleId, WgslModule>,
-    buffers: BTreeMap<BufferId, GpuBuffer>,
-    textures: BTreeMap<TextureId, GpuTexture>,
-    samplers: BTreeMap<SamplerId, GpuSampler>,
-    bind_group_layouts: BTreeMap<BindGroupLayoutId, GpuBindGroupLayout>,
-    bind_groups: BTreeMap<BindGroupId, GpuBindGroup>,
-    render_pipelines: BTreeMap<RenderPipelineId, GpuRenderPipeline>,
-    compute_pipelines: BTreeMap<ComputePipelineId, GpuComputePipeline>,
+    shaders: SortedIdMap<ShaderModuleId, WgslModule>,
+    buffers: SortedIdMap<BufferId, GpuBuffer>,
+    textures: SortedIdMap<TextureId, GpuTexture>,
+    samplers: SortedIdMap<SamplerId, GpuSampler>,
+    bind_group_layouts: SortedIdMap<BindGroupLayoutId, GpuBindGroupLayout>,
+    bind_groups: SortedIdMap<BindGroupId, GpuBindGroup>,
+    render_pipelines: SortedIdMap<RenderPipelineId, GpuRenderPipeline>,
+    compute_pipelines: SortedIdMap<ComputePipelineId, GpuComputePipeline>,
 }
 
 impl GpuDevice {
@@ -1260,8 +1661,17 @@ impl GpuDevice {
         label: impl Into<String>,
         entries: Vec<GpuBindGroupLayoutEntry>,
     ) -> Result<BindGroupLayoutId, GpuError> {
+        let mut seen_low = 0u64;
         for (i, e) in entries.iter().enumerate() {
-            if entries[..i].iter().any(|p| p.binding == e.binding) {
+            if e.binding < 64 {
+                let bit = 1u64 << e.binding;
+                if (seen_low & bit) != 0 {
+                    return Err(GpuError::BindGroupLayoutMismatch {
+                        group: 0, binding: e.binding, reason: "duplicate binding index in layout".into(),
+                    });
+                }
+                seen_low |= bit;
+            } else if entries[..i].iter().any(|p| p.binding == e.binding) {
                 return Err(GpuError::BindGroupLayoutMismatch {
                     group: 0, binding: e.binding, reason: "duplicate binding index in layout".into(),
                 });
@@ -1342,11 +1752,20 @@ impl GpuDevice {
                 group: layout_ids.len() as u32, binding: 0, reason: format!("exceeds max {} bind groups", MAX_BIND_GROUPS),
             });
         }
+        let mut cached_layouts: [Option<&GpuBindGroupLayout>; MAX_BIND_GROUPS] = [None; MAX_BIND_GROUPS];
         for b in &module.bindings {
-            let lid = *layout_ids.get(b.group as usize).ok_or_else(|| GpuError::BindGroupLayoutMismatch {
+            let g_idx = b.group as usize;
+            let lid = *layout_ids.get(g_idx).ok_or_else(|| GpuError::BindGroupLayoutMismatch {
                 group: b.group, binding: b.binding, reason: format!("missing layout for @group({})", b.group),
             })?;
-            let layout = self.bind_group_layouts.get(&lid).ok_or(GpuError::UnknownBindGroupLayout(lid))?;
+            let layout = match cached_layouts[g_idx] {
+                Some(l) => l,
+                None => {
+                    let l = self.bind_group_layouts.get(&lid).ok_or(GpuError::UnknownBindGroupLayout(lid))?;
+                    cached_layouts[g_idx] = Some(l);
+                    l
+                }
+            };
             let entry = layout.entries.iter().find(|e| e.binding == b.binding).ok_or_else(|| {
                 GpuError::BindGroupLayoutMismatch { group: b.group, binding: b.binding, reason: format!("binding '{}' missing in layout", b.name) }
             })?;
@@ -1451,10 +1870,14 @@ impl GpuDevice {
         telemetry: &mut ExecutionTelemetry,
     ) -> Result<(), GpuError> {
         let mut dims: Option<(u32, u32, u32)> = None;
-        for att in &desc.color_attachments {
+        let mut cached_color_fmts = [TextureFormat::Bgra8UnormSrgb; 8];
+        for (idx, att) in desc.color_attachments.iter().enumerate() {
             let tex = self.textures.get(&att.texture_id).ok_or(GpuError::UnknownTexture(att.texture_id))?;
             if !tex.format.is_color() {
                 return Err(GpuError::RenderPassAttachmentMismatch("non-color format on color attachment".into()));
+            }
+            if idx < cached_color_fmts.len() {
+                cached_color_fmts[idx] = tex.format;
             }
             match dims {
                 None => dims = Some((tex.width, tex.height, tex.sample_count)),
@@ -1472,6 +1895,7 @@ impl GpuDevice {
                 }
             }
         }
+        let mut cached_ds_fmt: Option<TextureFormat> = None;
         if let Some(ds) = &desc.depth_stencil_attachment {
             let tex = self.textures.get(&ds.texture_id).ok_or(GpuError::UnknownTexture(ds.texture_id))?;
             if !tex.format.is_depth_stencil() {
@@ -1482,12 +1906,14 @@ impl GpuDevice {
                     return Err(GpuError::RenderPassAttachmentMismatch("depth attachment size/sample mismatch".into()));
                 }
             }
+            cached_ds_fmt = Some(tex.format);
         }
 
         let mut pipe_opt: Option<&GpuRenderPipeline> = None;
-        let mut groups: BTreeMap<u32, BindGroupId> = BTreeMap::new();
-        let mut vbs: BTreeMap<u32, (BufferId, u64, u64)> = BTreeMap::new();
-        let mut ib: Option<(BufferId, IndexFormat, u64, u64)> = None;
+        let mut groups: [Option<BindGroupLayoutId>; MAX_BIND_GROUPS] = [None; MAX_BIND_GROUPS];
+        let mut groups_valid = false;
+        let mut vbs: [Option<(BufferId, u64, u64)>; MAX_VERTEX_BUFFERS] = [None; MAX_VERTEX_BUFFERS];
+        let mut ib: Option<(&GpuBuffer, IndexFormat, u64, u64)> = None;
 
         for cmd in commands {
             match cmd {
@@ -1502,65 +1928,89 @@ impl GpuDevice {
                         if frag.targets.len() != desc.color_attachments.len() {
                             return Err(GpuError::RenderPassAttachmentMismatch("color target count mismatch".into()));
                         }
-                        for (t, a) in frag.targets.iter().zip(&desc.color_attachments) {
-                            if t.format != self.textures[&a.texture_id].format {
+                        for (idx, (t, a)) in frag.targets.iter().zip(&desc.color_attachments).enumerate() {
+                            let att_fmt = if idx < cached_color_fmts.len() {
+                                cached_color_fmts[idx]
+                            } else {
+                                self.textures.get(&a.texture_id)
+                                    .ok_or(GpuError::UnknownTexture(a.texture_id))?.format
+                            };
+                            if t.format != att_fmt {
                                 return Err(GpuError::RenderPassAttachmentMismatch("color format mismatch".into()));
                             }
                         }
                     }
                     if let Some(pds) = &pipe.descriptor.depth_stencil {
-                        let ads = desc.depth_stencil_attachment.as_ref().ok_or_else(|| {
+                        let ds_fmt = cached_ds_fmt.ok_or_else(|| {
                             GpuError::RenderPassAttachmentMismatch("pipeline requires depth attachment".into())
                         })?;
-                        if pds.format != self.textures[&ads.texture_id].format {
+                        if pds.format != ds_fmt {
                             return Err(GpuError::RenderPassAttachmentMismatch("depth format mismatch".into()));
                         }
                     }
                     pipe_opt = Some(pipe);
+                    groups_valid = false;
                 }
                 RenderCommand::SetBindGroup { group_index, bind_group_id } => {
-                    if !self.bind_groups.contains_key(bind_group_id) { return Err(GpuError::UnknownBindGroup(*bind_group_id)); }
-                    groups.insert(*group_index, *bind_group_id);
+                    let bg = self.bind_groups.get(bind_group_id).ok_or(GpuError::UnknownBindGroup(*bind_group_id))?;
+                    if (*group_index as usize) < MAX_BIND_GROUPS {
+                        groups[*group_index as usize] = Some(bg.layout_id);
+                    }
+                    groups_valid = false;
                 }
                 RenderCommand::SetVertexBuffer { slot, buffer_id, offset, size } => {
                     let buf = self.buffers.get(buffer_id).ok_or(GpuError::UnknownBuffer(*buffer_id))?;
                     let slice = size.unwrap_or_else(|| buf.size.saturating_sub(*offset));
                     self.check_buffer_range(*buffer_id, BufferUsage::VERTEX, "VERTEX", *offset, slice, 1)?;
-                    vbs.insert(*slot, (*buffer_id, *offset, slice));
+                    if (*slot as usize) < MAX_VERTEX_BUFFERS {
+                        vbs[*slot as usize] = Some((*buffer_id, *offset, slice));
+                    }
                 }
                 RenderCommand::SetIndexBuffer { buffer_id, format, offset, size } => {
                     let buf = self.buffers.get(buffer_id).ok_or(GpuError::UnknownBuffer(*buffer_id))?;
                     let slice = size.unwrap_or_else(|| buf.size.saturating_sub(*offset));
-                    self.check_buffer_range(*buffer_id, BufferUsage::INDEX, "INDEX", *offset, slice, format.byte_size())?;
-                    ib = Some((*buffer_id, *format, *offset, slice));
+                    let buf_checked = self.check_buffer_range(*buffer_id, BufferUsage::INDEX, "INDEX", *offset, slice, format.byte_size())?;
+                    ib = Some((buf_checked, *format, *offset, slice));
                 }
                 RenderCommand::SetViewport { .. } | RenderCommand::SetScissorRect { .. } => {}
                 RenderCommand::Draw { vertex_count, instance_count, first_vertex, first_instance } => {
                     let pipe = pipe_opt.ok_or(GpuError::MissingPipeline)?;
-                    self.validate_bound_groups(&pipe.descriptor.bind_group_layouts, &groups)?;
-                    self.validate_draw_bounds(pipe, &vbs, *first_vertex as u64 + *vertex_count as u64, *first_instance as u64 + *instance_count as u64)?;
+                    if !groups_valid {
+                        Self::validate_bound_groups_flat(&pipe.descriptor.bind_group_layouts, &groups)?;
+                        groups_valid = true;
+                    }
+                    Self::validate_draw_bounds_flat(pipe, &vbs, *first_vertex as u64 + *vertex_count as u64, *first_instance as u64 + *instance_count as u64)?;
                     Self::record_draw(pipe, *vertex_count, *instance_count, false, false, telemetry);
                 }
                 RenderCommand::DrawIndexed { index_count, instance_count, first_index, base_vertex, first_instance } => {
                     let pipe = pipe_opt.ok_or(GpuError::MissingPipeline)?;
-                    self.validate_bound_groups(&pipe.descriptor.bind_group_layouts, &groups)?;
-                    let max_v = self.validate_index_range(ib, *first_index, *index_count, *base_vertex)?;
-                    self.validate_draw_bounds(pipe, &vbs, max_v, *first_instance as u64 + *instance_count as u64)?;
+                    if !groups_valid {
+                        Self::validate_bound_groups_flat(&pipe.descriptor.bind_group_layouts, &groups)?;
+                        groups_valid = true;
+                    }
+                    let max_v = Self::validate_index_range_fast(ib, *first_index, *index_count, *base_vertex)?;
+                    Self::validate_draw_bounds_flat(pipe, &vbs, max_v, *first_instance as u64 + *instance_count as u64)?;
                     Self::record_draw(pipe, *index_count, *instance_count, true, false, telemetry);
                 }
                 RenderCommand::DrawIndirect { indirect_buffer_id, indirect_offset } => {
                     let pipe = pipe_opt.ok_or(GpuError::MissingPipeline)?;
-                    self.validate_bound_groups(&pipe.descriptor.bind_group_layouts, &groups)?;
-                    let w = self.read_indirect_u32s(*indirect_buffer_id, *indirect_offset, 4)?;
-                    self.validate_draw_bounds(pipe, &vbs, w[2] as u64 + w[0] as u64, w[3] as u64 + w[1] as u64)?;
+                    if !groups_valid {
+                        Self::validate_bound_groups_flat(&pipe.descriptor.bind_group_layouts, &groups)?;
+                        groups_valid = true;
+                    }
+                    let w = self.read_indirect_u32s::<4>(*indirect_buffer_id, *indirect_offset)?;
+                    Self::validate_draw_bounds_flat(pipe, &vbs, w[2] as u64 + w[0] as u64, w[3] as u64 + w[1] as u64)?;
                     Self::record_draw(pipe, w[0], w[1], false, true, telemetry);
                 }
                 RenderCommand::DrawIndexedIndirect { indirect_buffer_id, indirect_offset } => {
                     let pipe = pipe_opt.ok_or(GpuError::MissingPipeline)?;
-                    self.validate_bound_groups(&pipe.descriptor.bind_group_layouts, &groups)?;
-                    let w = self.read_indirect_u32s(*indirect_buffer_id, *indirect_offset, 5)?;
-                    let max_v = self.validate_index_range(ib, w[2], w[0], w[3] as i32)?;
-                    self.validate_draw_bounds(pipe, &vbs, max_v, w[4] as u64 + w[1] as u64)?;
+                    if !groups_valid {
+                        Self::validate_bound_groups_flat(&pipe.descriptor.bind_group_layouts, &groups)?;
+                        groups_valid = true;
+                    }
+                    let w = self.read_indirect_u32s::<5>(*indirect_buffer_id, *indirect_offset)?;
+                    let max_v = Self::validate_index_range_fast(ib, w[2], w[0], w[3] as i32)?;
+                    Self::validate_draw_bounds_flat(pipe, &vbs, max_v, w[4] as u64 + w[1] as u64)?;
                     Self::record_draw(pipe, w[0], w[1], true, true, telemetry);
                 }
             }
@@ -1571,26 +2021,37 @@ impl GpuDevice {
 
     fn execute_compute_pass(&self, commands: &[ComputeCommand], telemetry: &mut ExecutionTelemetry) -> Result<(), GpuError> {
         let mut pipe_opt: Option<&GpuComputePipeline> = None;
-        let mut groups: BTreeMap<u32, BindGroupId> = BTreeMap::new();
+        let mut groups: [Option<BindGroupLayoutId>; MAX_BIND_GROUPS] = [None; MAX_BIND_GROUPS];
+        let mut groups_valid = false;
 
         for cmd in commands {
             match cmd {
                 ComputeCommand::SetPipeline(pid) => {
                     pipe_opt = Some(self.compute_pipelines.get(pid).ok_or(GpuError::UnknownComputePipeline(*pid))?);
+                    groups_valid = false;
                 }
                 ComputeCommand::SetBindGroup { group_index, bind_group_id } => {
-                    if !self.bind_groups.contains_key(bind_group_id) { return Err(GpuError::UnknownBindGroup(*bind_group_id)); }
-                    groups.insert(*group_index, *bind_group_id);
+                    let bg = self.bind_groups.get(bind_group_id).ok_or(GpuError::UnknownBindGroup(*bind_group_id))?;
+                    if (*group_index as usize) < MAX_BIND_GROUPS {
+                        groups[*group_index as usize] = Some(bg.layout_id);
+                    }
+                    groups_valid = false;
                 }
                 ComputeCommand::DispatchWorkgroups { x, y, z } => {
                     let pipe = pipe_opt.ok_or(GpuError::MissingPipeline)?;
-                    self.validate_bound_groups(&pipe.descriptor.bind_group_layouts, &groups)?;
+                    if !groups_valid {
+                        Self::validate_bound_groups_flat(&pipe.descriptor.bind_group_layouts, &groups)?;
+                        groups_valid = true;
+                    }
                     Self::record_dispatch(pipe, *x, *y, *z, telemetry)?;
                 }
                 ComputeCommand::DispatchWorkgroupsIndirect { indirect_buffer_id, indirect_offset } => {
                     let pipe = pipe_opt.ok_or(GpuError::MissingPipeline)?;
-                    self.validate_bound_groups(&pipe.descriptor.bind_group_layouts, &groups)?;
-                    let w = self.read_indirect_u32s(*indirect_buffer_id, *indirect_offset, 3)?;
+                    if !groups_valid {
+                        Self::validate_bound_groups_flat(&pipe.descriptor.bind_group_layouts, &groups)?;
+                        groups_valid = true;
+                    }
+                    let w = self.read_indirect_u32s::<3>(*indirect_buffer_id, *indirect_offset)?;
                     Self::record_dispatch(pipe, w[0], w[1], w[2], telemetry)?;
                 }
             }
@@ -1599,28 +2060,35 @@ impl GpuDevice {
         Ok(())
     }
 
-    fn validate_bound_groups(&self, required: &[BindGroupLayoutId], bound: &BTreeMap<u32, BindGroupId>) -> Result<(), GpuError> {
-        for (i, expected_layout) in required.iter().enumerate() {
-            let g = i as u32;
-            let bg_id = bound.get(&g).ok_or(GpuError::MissingBindGroup { group: g })?;
-            let bg = self.bind_groups.get(bg_id).ok_or(GpuError::UnknownBindGroup(*bg_id))?;
-            if bg.layout_id != *expected_layout {
-                return Err(GpuError::BindGroupLayoutMismatch { group: g, binding: 0, reason: "bind group layout mismatch".into() });
+    #[inline]
+    fn validate_bound_groups_flat(
+        required: &[BindGroupLayoutId],
+        bound: &[Option<BindGroupLayoutId>; MAX_BIND_GROUPS],
+    ) -> Result<(), GpuError> {
+        for (i, &expected_layout) in required.iter().enumerate() {
+            match bound[i] {
+                None => return Err(GpuError::MissingBindGroup { group: i as u32 }),
+                Some(actual) if actual != expected_layout => {
+                    return Err(GpuError::BindGroupLayoutMismatch {
+                        group: i as u32, binding: 0, reason: "bind group layout mismatch".into(),
+                    });
+                }
+                Some(_) => {}
             }
         }
         Ok(())
     }
 
-    fn validate_draw_bounds(
-        &self,
+    #[inline]
+    fn validate_draw_bounds_flat(
         pipe: &GpuRenderPipeline,
-        vbs: &BTreeMap<u32, (BufferId, u64, u64)>,
+        vbs: &[Option<(BufferId, u64, u64)>; MAX_VERTEX_BUFFERS],
         vertex_end: u64,
         instance_end: u64,
     ) -> Result<(), GpuError> {
         for (slot_i, layout) in pipe.descriptor.vertex.buffers.iter().enumerate() {
             let slot = slot_i as u32;
-            let &(_, _, slice_len) = vbs.get(&slot).ok_or(GpuError::MissingVertexBuffer { slot })?;
+            let (_, _, slice_len) = vbs[slot_i].ok_or(GpuError::MissingVertexBuffer { slot })?;
             let count = match layout.step_mode {
                 VertexStepMode::Vertex => vertex_end,
                 VertexStepMode::Instance => instance_end,
@@ -1633,14 +2101,14 @@ impl GpuDevice {
         Ok(())
     }
 
-    fn validate_index_range(
-        &self,
-        ib: Option<(BufferId, IndexFormat, u64, u64)>,
+    #[inline]
+    fn validate_index_range_fast(
+        ib: Option<(&GpuBuffer, IndexFormat, u64, u64)>,
         first_index: u32,
         index_count: u32,
         base_vertex: i32,
     ) -> Result<u64, GpuError> {
-        let (buf_id, format, base_off, slice_len) = ib.ok_or(GpuError::MissingIndexBuffer)?;
+        let (buf, format, base_off, slice_len) = ib.ok_or(GpuError::MissingIndexBuffer)?;
         let eb = format.byte_size();
         let start = (first_index as u64) * eb;
         let needed = (index_count as u64) * eb;
@@ -1648,28 +2116,68 @@ impl GpuDevice {
             return Err(GpuError::DrawOutOfBounds("index range exceeds bound index buffer".into()));
         }
         if index_count == 0 { return Ok(0); }
-        let buf = self.buffers.get(&buf_id).ok_or(GpuError::UnknownBuffer(buf_id))?;
-        let mut max_end = 0u64;
         let abs = (base_off + start) as usize;
-        for i in 0..(index_count as usize) {
-            let p = abs + i * (eb as usize);
-            let idx = match format {
-                IndexFormat::Uint16 => u16::from_le_bytes([buf.data[p], buf.data[p + 1]]) as i64,
-                IndexFormat::Uint32 => u32::from_le_bytes([buf.data[p], buf.data[p + 1], buf.data[p + 2], buf.data[p + 3]]) as i64,
+        let data = &buf.data[abs..abs + (needed as usize)];
+
+        if base_vertex >= 0 {
+            let max_idx: u64 = match format {
+                IndexFormat::Uint16 => {
+                    let mut m = 0u16;
+                    for c in data.chunks_exact(2) {
+                        let v = u16::from_le_bytes([c[0], c[1]]);
+                        if v > m { m = v; }
+                    }
+                    m as u64
+                }
+                IndexFormat::Uint32 => {
+                    let mut m = 0u32;
+                    for c in data.chunks_exact(4) {
+                        let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        if v > m { m = v; }
+                    }
+                    m as u64
+                }
             };
-            let resolved = idx + (base_vertex as i64);
-            if resolved < 0 { return Err(GpuError::DrawOutOfBounds("negative resolved vertex index".into())); }
-            max_end = max_end.max((resolved as u64) + 1);
+            Ok(max_idx + (base_vertex as u64) + 1)
+        } else {
+            let (min_idx, max_idx): (i64, i64) = match format {
+                IndexFormat::Uint16 => {
+                    let mut lo = u16::MAX;
+                    let mut hi = 0u16;
+                    for c in data.chunks_exact(2) {
+                        let v = u16::from_le_bytes([c[0], c[1]]);
+                        if v < lo { lo = v; }
+                        if v > hi { hi = v; }
+                    }
+                    (lo as i64, hi as i64)
+                }
+                IndexFormat::Uint32 => {
+                    let mut lo = u32::MAX;
+                    let mut hi = 0u32;
+                    for c in data.chunks_exact(4) {
+                        let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        if v < lo { lo = v; }
+                        if v > hi { hi = v; }
+                    }
+                    (lo as i64, hi as i64)
+                }
+            };
+            if min_idx + (base_vertex as i64) < 0 {
+                return Err(GpuError::DrawOutOfBounds("negative resolved vertex index".into()));
+            }
+            Ok(((max_idx + (base_vertex as i64)) as u64) + 1)
         }
-        Ok(max_end)
     }
 
-    fn read_indirect_u32s(&self, buffer_id: BufferId, offset: u64, words: usize) -> Result<Vec<u32>, GpuError> {
-        let buf = self.check_buffer_range(buffer_id, BufferUsage::INDIRECT, "INDIRECT", offset, (words as u64) * 4, 4)?;
-        let mut out = Vec::with_capacity(words);
-        for i in 0..words {
-            let p = (offset as usize) + i * 4;
-            out.push(u32::from_le_bytes([buf.data[p], buf.data[p + 1], buf.data[p + 2], buf.data[p + 3]]));
+    #[inline]
+    fn read_indirect_u32s<const N: usize>(&self, buffer_id: BufferId, offset: u64) -> Result<[u32; N], GpuError> {
+        let buf = self.check_buffer_range(buffer_id, BufferUsage::INDIRECT, "INDIRECT", offset, (N as u64) * 4, 4)?;
+        let base = offset as usize;
+        let slice = &buf.data[base..base + N * 4];
+        let mut out = [0u32; N];
+        for i in 0..N {
+            let p = i * 4;
+            out[i] = u32::from_le_bytes([slice[p], slice[p + 1], slice[p + 2], slice[p + 3]]);
         }
         Ok(out)
     }
