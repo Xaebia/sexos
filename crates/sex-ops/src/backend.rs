@@ -316,7 +316,7 @@ impl OpsBackend for PdxIpcBackend {
     fn start_engine(&mut self, engine: &str, binary: &str, pku_key: u8) -> Result<u32, String> {
         self.ensure_mounted(&self.config.sexinit_ring)?;
         let pd = self.next_pd;
-        self.next_pd += 1;
+        self.next_pd = self.next_pd.saturating_add(1);
         self.dispatched_frames.push(format!(
             "PDX[{}] OP_SPAWN engine={} binary={} pkey={}",
             self.config.sexinit_ring, engine, binary, pku_key
@@ -373,7 +373,7 @@ impl OpsBackend for PdxIpcBackend {
     ) -> Result<u64, String> {
         self.ensure_mounted(&self.config.sexfiles_ring)?;
         let txg = self.next_txg;
-        self.next_txg += 1;
+        self.next_txg = self.next_txg.saturating_add(1);
         self.dispatched_frames.push(format!(
             "PDX[{}] OP_SNAP_CREATE dataset={} id={} reason={}",
             self.config.sexfiles_ring, dataset, snap_id, reason

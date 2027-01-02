@@ -166,11 +166,15 @@ impl PatchworkChannel {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "stable" => Some(Self::Stable),
-            "beta" => Some(Self::Beta),
-            "canary" => Some(Self::Canary),
-            _ => None,
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("stable") {
+            Some(Self::Stable)
+        } else if t.eq_ignore_ascii_case("beta") {
+            Some(Self::Beta)
+        } else if t.eq_ignore_ascii_case("canary") {
+            Some(Self::Canary)
+        } else {
+            None
         }
     }
 
@@ -252,8 +256,7 @@ pub struct FleetManager {
 impl FleetManager {
     /// Initialize the default dual-node `zima` (Home NAS) + `narwal` (Public VPS) fleet.
     pub fn for_host(local_hostname: &str, now_ms: u64) -> Self {
-        let local = local_hostname.trim().to_ascii_lowercase();
-        let is_zima = local != "narwal";
+        let is_zima = !local_hostname.trim().eq_ignore_ascii_case("narwal");
         let base_ver = String::from("0.9.4-sexos-stable");
 
         let nodes = vec![
@@ -432,7 +435,10 @@ impl FleetManager {
         engines_total: usize,
         now_ms: u64,
     ) {
-        self.local_hostname = hostname.to_string();
+        if self.local_hostname != hostname {
+            self.local_hostname.clear();
+            self.local_hostname.push_str(hostname);
+        }
         for node in &mut self.nodes {
             if node.hostname == hostname {
                 node.is_local = true;
@@ -497,7 +503,7 @@ impl FleetManager {
             .iter_mut()
             .find(|j| j.id == id)
             .ok_or_else(|| format!("replication job '{}' not found", id))?;
-        let txg = next_txg.max(job.last_txg + 1);
+        let txg = next_txg.max(job.last_txg.saturating_add(1));
         job.last_txg = txg;
         job.last_snapshot_id = format!("snap-txg-{}", txg);
         job.last_run_ms = now_ms;

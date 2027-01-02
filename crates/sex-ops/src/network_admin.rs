@@ -64,10 +64,13 @@ impl AclAction {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "allow" | "accept" => Some(Self::Allow),
-            "deny" | "drop" => Some(Self::Deny),
-            _ => None,
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("allow") || t.eq_ignore_ascii_case("accept") {
+            Some(Self::Allow)
+        } else if t.eq_ignore_ascii_case("deny") || t.eq_ignore_ascii_case("drop") {
+            Some(Self::Deny)
+        } else {
+            None
         }
     }
 }
@@ -100,7 +103,7 @@ impl DnsStats {
         if self.total_queries == 0 {
             return 0;
         }
-        ((self.blocked_queries.saturating_mul(1000)) / self.total_queries).min(1000) as u32
+        (((self.blocked_queries as u128) * 1000) / (self.total_queries as u128)).min(1000) as u32
     }
 }
 
@@ -372,7 +375,7 @@ impl NetworkAdminState {
         now_ms: u64,
     ) -> JoinToken {
         let seq = self.next_token_seq;
-        self.next_token_seq += 1;
+        self.next_token_seq = self.next_token_seq.saturating_add(1);
         let hash = fnv1a_token(user, seq, now_ms);
         let token_str = format!("leeloo-preauth-{:016x}", hash);
         let id = format!("tok-{}", seq);
@@ -414,7 +417,7 @@ impl NetworkAdminState {
             return Err(String::from("ACL rule requires non-empty src and dst"));
         }
         let id = format!("acl-{}", self.next_acl_seq);
-        self.next_acl_seq += 1;
+        self.next_acl_seq = self.next_acl_seq.saturating_add(1);
         let rule = AclRule {
             id,
             action,
@@ -473,7 +476,7 @@ impl NetworkAdminState {
             record_type.trim()
         };
         let id = format!("rw-{}", self.next_rewrite_seq);
-        self.next_rewrite_seq += 1;
+        self.next_rewrite_seq = self.next_rewrite_seq.saturating_add(1);
         let rw = DnsRewrite {
             id,
             pattern: p.to_string(),
@@ -498,25 +501,41 @@ impl NetworkAdminState {
 
     /// Match a hostname against enabled custom `sexdns` rewrites (exact match first, then `*.suffix`).
     pub fn match_rewrite(&self, hostname: &str) -> Option<&DnsRewrite> {
-        let host = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
-        if let Some(exact) = self
-            .rewrites
-            .iter()
-            .find(|r| r.enabled && r.pattern.to_ascii_lowercase() == host)
-        {
-            return Some(exact);
+        let host = hostname.trim().trim_end_matches('.');
+        if host.is_empty() {
+            return None;
         }
-        self.rewrites.iter().find(|r| {
+        let host_bytes = host.as_bytes();
+        let mut first_wildcard: Option<&DnsRewrite> = None;
+
+        for r in &self.rewrites {
             if !r.enabled {
-                return false;
+                continue;
             }
-            if let Some(suffix) = r.pattern.strip_prefix("*.") {
-                let s = suffix.to_ascii_lowercase();
-                host.ends_with(&format!(".{}", s)) || host == s
-            } else {
-                false
+            if r.pattern.len() == host.len() && r.pattern.eq_ignore_ascii_case(host) {
+                return Some(r);
             }
-        })
+            if first_wildcard.is_none() {
+                if let Some(suffix) = r.pattern.strip_prefix("*.") {
+                    if !suffix.is_empty() {
+                        let slen = suffix.len();
+                        let matched = if host.len() == slen {
+                            host.eq_ignore_ascii_case(suffix)
+                        } else if host.len() > slen {
+                            let dot_pos = host.len() - slen - 1;
+                            host_bytes[dot_pos] == b'.'
+                                && host[dot_pos + 1..].eq_ignore_ascii_case(suffix)
+                        } else {
+                            false
+                        };
+                        if matched {
+                            first_wildcard = Some(r);
+                        }
+                    }
+                }
+            }
+        }
+        first_wildcard
     }
 }
 
