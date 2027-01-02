@@ -48,23 +48,30 @@ pub(crate) fn sin_cos_f64(x: f64) -> (f64, f64) {
         return (f64::NAN, f64::NAN);
     }
 
-    // Reduce to [-pi, pi], guarding huge magnitudes against i64 cast saturation.
+    // Reduce to [-pi, pi], guarding huge magnitudes with bounded O(log |x|) binary range
+    // reduction (<= 1024 iterations for any finite f64, immune to i64 cast saturation).
     let mut r = if x.abs() <= 1.0e15 {
         let k = (x / TWO_PI) as i64;
         x - (k as f64) * TWO_PI
     } else {
-        // Range-reduce large finite angles in chunks of 2^40 * 2pi.
         let mut v = x;
-        let big = (1u64 << 40) as f64 * TWO_PI;
-        while v.abs() > 1.0e15 {
-            let q = (v / big) as i64 as f64;
-            if q == 0.0 {
+        let half_abs = v.abs() * 0.5;
+        let mut step = TWO_PI;
+        while step <= half_abs {
+            step *= 2.0;
+        }
+        while v.abs() > PI {
+            if v >= step {
+                v -= step;
+            } else if v <= -step {
+                v += step;
+            }
+            if step <= TWO_PI {
                 break;
             }
-            v -= q * big;
+            step *= 0.5;
         }
-        let k = (v / TWO_PI) as i64;
-        v - (k as f64) * TWO_PI
+        v
     };
     if r > PI {
         r -= TWO_PI;
@@ -1838,5 +1845,31 @@ mod tests {
             spec_tiled.data.iter().all(|&v| v.is_finite() && (v - (-1.5)).abs() < 1.0e-5),
             "expected finite -1.5 floor for tiled NaN input"
         );
+    }
+
+    #[test]
+    fn sin_cos_f64_extreme_magnitudes_terminate_and_stay_on_unit_circle() {
+        for &x in &[
+            1.0e16_f64,
+            -1.0e16,
+            1.0e38,
+            -1.0e38,
+            1.0e50,
+            -1.0e50,
+            f64::MAX,
+            f64::MIN,
+        ] {
+            let (s, c) = sin_cos_f64(x);
+            assert!(s.is_finite() && c.is_finite(), "non-finite for x={x:e}: ({s}, {c})");
+            let norm_sq = s * s + c * c;
+            assert!(
+                (norm_sq - 1.0).abs() < 1.0e-9,
+                "unit circle drift for x={x:e}: s^2+c^2={norm_sq}"
+            );
+        }
+        let (sn, cn) = sin_cos_f64(f64::NAN);
+        assert!(sn.is_nan() && cn.is_nan());
+        let (si, ci) = sin_cos_f64(f64::INFINITY);
+        assert!(si.is_nan() && ci.is_nan());
     }
 }
