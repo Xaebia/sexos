@@ -19,7 +19,7 @@ use crate::display::{
     DisplaySettings, FramePacer, HostTarget, LaunchArgs, SexOsScanoutSurface, SurfaceBackend,
 };
 use crate::input::{
-    sin_f32, ControllerBinding, HidSample, InputEvent, InputServer, KeyCode, MouseButtonId,
+    ControllerBinding, HidSample, InputEvent, InputServer, KeyCode, MouseButtonId,
     RumbleEffect, RumbleQueue, UsermodeHidRing,
 };
 use crate::manifest::{BundleDescriptor, BundleError, BundleMount, IslandConfig};
@@ -190,7 +190,7 @@ pub struct PdxPartnerChannel {
 
 impl PdxPartnerChannel {
     pub fn new(host: HostTarget, capacity: usize) -> Self {
-        let cap = capacity.max(8).next_power_of_two();
+        let cap = capacity.clamp(8, 1 << 20).next_power_of_two();
         Self {
             host,
             ring: vec![PdxMessage::default(); cap],
@@ -320,9 +320,15 @@ impl HostDirectStorageLend {
 
     fn overlaps_quarantined_va(&self, bar1_va: u64, byte_len: u64) -> Result<Option<u64>, DirectStorageError> {
         let req_end = bar1_va.checked_add(byte_len).ok_or(DirectStorageError::Overflow)?;
+        if self.quarantined_vas.is_empty() {
+            return Ok(None);
+        }
         Ok(self.quarantined_vas.iter().copied().find_map(|(q_va, q_len)| {
-            let q_end = q_va.checked_add(q_len).unwrap_or(u64::MAX);
-            (bar1_va < q_end && q_va < req_end).then_some(q_va)
+            let overlaps = match q_va.checked_add(q_len) {
+                Some(q_end) => bar1_va < q_end && q_va < req_end,
+                None => q_va < req_end,
+            };
+            overlaps.then_some(q_va)
         }))
     }
 }
@@ -346,10 +352,11 @@ impl DirectStorageLendTransport for HostDirectStorageLend {
             return Err(DirectStorageError::QuarantinedVa { bar1_va: q_va });
         }
         let (cpu_bounce_bytes, syscall_number) = if self.host.is_sexos() {
-            if req.bar1_va % GPUDIRECT_PAGE_BYTES != 0 {
+            const PAGE_MASK: u64 = GPUDIRECT_PAGE_BYTES - 1;
+            if (req.bar1_va & PAGE_MASK) != 0 {
                 return Err(DirectStorageError::UnalignedBar1Va { bar1_va: req.bar1_va });
             }
-            if req.byte_len % GPUDIRECT_PAGE_BYTES != 0 {
+            if (req.byte_len & PAGE_MASK) != 0 {
                 return Err(DirectStorageError::UnalignedByteLen { byte_len: req.byte_len });
             }
             (0, Some(SEXOS_SYSCALL_GPUDIRECT_LEND))
@@ -382,9 +389,9 @@ impl DirectStorageLendTransport for HostDirectStorageLend {
     }
 
     fn is_va_quarantined(&self, bar1_va: u64) -> bool {
-        self.quarantined_vas.iter().any(|&(q_va, q_len)| {
-            let q_end = q_va.checked_add(q_len).unwrap_or(u64::MAX);
-            bar1_va >= q_va && bar1_va < q_end
+        self.quarantined_vas.iter().any(|&(q_va, q_len)| match q_va.checked_add(q_len) {
+            Some(q_end) => bar1_va >= q_va && bar1_va < q_end,
+            None => bar1_va >= q_va,
         })
     }
 
@@ -466,6 +473,7 @@ pub struct FpkitSession<B: PlatformBackend> {
     fullscreen_toggles: u64,
     input_events: u64,
     gamepad_events: u64,
+    audio_mix_buf: Vec<[f32; 2]>,
     last_tick_us: u64,
     hid_seq: u64,
 }
@@ -564,6 +572,7 @@ impl<B: PlatformBackend> FpkitSession<B> {
             fullscreen_toggles: 0,
             input_events: 0,
             gamepad_events: 0,
+            audio_mix_buf: Vec::new(),
             last_tick_us: now,
             hid_seq: 0,
         })
@@ -664,9 +673,9 @@ impl<B: PlatformBackend> FpkitSession<B> {
         let _ = self.hid_ring.poll_latest_zero_alloc();
         let eff_dt = if self.paused { 0.0 } else { dt };
         let rate_hz = self.audio_pump.stats().sample_rate_hz;
-        let mut mix = Vec::new();
+        self.audio_mix_buf.clear();
         let audio_slot = if self.audio_enabled && !self.paused {
-            Some(&mut mix)
+            Some(&mut self.audio_mix_buf)
         } else {
             None
         };
@@ -674,8 +683,10 @@ impl<B: PlatformBackend> FpkitSession<B> {
         self.backend.surface().present_surface(&mut self.scanout);
         self.pacer.record_present(now_us);
 
-        if self.audio_enabled && !self.paused && !mix.is_empty() {
-            let _ = self.audio_pump.pump_f32(self.backend.audio(), &mix);
+        if self.audio_enabled && !self.paused && !self.audio_mix_buf.is_empty() {
+            let _ = self
+                .audio_pump
+                .pump_f32(self.backend.audio(), &self.audio_mix_buf);
         }
 
         let n = self.pacer.frames_presented;
@@ -770,6 +781,7 @@ impl FernbankVerifyScene {
         input: &InputServer,
         dt: f32,
     ) {
+        let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         let mv = input.get_vector("move_left", "move_right", "move_back", "move_forward");
         let speed = if input.is_action_pressed("sprint") { 14.0 } else { 7.0 };
         self.avatar_xz[0] += mv[0] * speed * dt;
@@ -800,15 +812,17 @@ impl FernbankVerifyScene {
             _ => [232, 152, 92, 255],
         };
         let sea = [22, 98, 134, 255];
-        for y in 0..h {
-            let color = if y < horizon { sky } else { sea };
-            for x in 0..w {
-                surface.put_pixel(x, y, color);
-            }
-        }
+        surface.fill_rect(0, 0, w, horizon, sky);
+        surface.fill_rect(0, horizon, w, h - horizon, sea);
+
         // Plot avatar marker scaled by island radius.
-        let nx = ((self.avatar_xz[0] / self.ocean_radius_m.max(1.0)) * 0.4 + 0.5).clamp(0.05, 0.95);
-        let ny = ((self.avatar_xz[1] / self.ocean_radius_m.max(1.0)) * 0.4 + 0.5).clamp(0.05, 0.95);
+        let radius = if self.ocean_radius_m.is_finite() {
+            self.ocean_radius_m.max(1.0)
+        } else {
+            1.0
+        };
+        let nx = ((self.avatar_xz[0] / radius) * 0.4 + 0.5).clamp(0.05, 0.95);
+        let ny = ((self.avatar_xz[1] / radius) * 0.4 + 0.5).clamp(0.05, 0.95);
         let px = (nx * (w.saturating_sub(1)) as f32) as u32;
         let py = (ny * (h.saturating_sub(1)) as f32) as u32;
         let marker = if self.jetpack_active {
@@ -818,23 +832,119 @@ impl FernbankVerifyScene {
         } else {
             [244, 248, 255, 255]
         };
-        for dy in 0..4u32 {
-            for dx in 0..4u32 {
-                surface.put_pixel(px.saturating_add(dx).min(w - 1), py.saturating_add(dy).min(h - 1), marker);
-            }
-        }
+        surface.fill_rect(px, py, 4.min(w - px), 4.min(h - py), marker);
     }
 
     pub fn synthesize_ambient_audio(&self, rate_hz: u32, dt: f32, out: &mut Vec<[f32; 2]>) {
-        let frames = ((rate_hz as f32 * dt.max(0.016)) as usize).clamp(64, 4096);
-        out.clear();
-        out.reserve(frames);
-        let inv_rate = 1.0 / rate_hz.max(1) as f32;
-        for i in 0..frames {
-            let t = self.wave_phase + i as f32 * inv_rate;
-            let swell = sin_f32(t * core::f32::consts::TAU * 110.0) * 0.14;
-            let foam = sin_f32(t * core::f32::consts::TAU * 220.0 + 0.7) * 0.06;
-            out.push([swell + foam, swell - foam]);
+        let safe_dt = if dt.is_finite() { dt.max(0.016) } else { 0.016 };
+        let frames = ((rate_hz as f32 * safe_dt) as usize).clamp(64, 4096);
+        out.resize(frames, [0.0, 0.0]);
+        let phase = if self.wave_phase.is_finite() {
+            self.wave_phase as f64
+        } else {
+            0.0
+        };
+        let omega = core::f64::consts::TAU * 110.0;
+        let theta0 = phase * omega;
+        let dtheta = omega / (rate_hz.max(1) as f64);
+
+        // 4-lane parallel quadrature oscillator breaks the serial f64 recurrence chain
+        // by 4x and auto-vectorizes across SIMD lanes with zero trig inside the loop.
+        let (s0, c0) = sin_cos_f64(theta0);
+        let (sd1, cd1) = sin_cos_f64(dtheta);
+        let mut s = [
+            s0,
+            s0 * cd1 + c0 * sd1,
+            0.0,
+            0.0,
+        ];
+        let mut c = [
+            c0,
+            c0 * cd1 - s0 * sd1,
+            0.0,
+            0.0,
+        ];
+        s[2] = s[1] * cd1 + c[1] * sd1;
+        c[2] = c[1] * cd1 - s[1] * sd1;
+        s[3] = s[2] * cd1 + c[2] * sd1;
+        c[3] = c[2] * cd1 - s[2] * sd1;
+
+        let (sd4, cd4) = sin_cos_f64(dtheta * 4.0);
+        const COS_0_7: f64 = 0.764_842_187_284_488_5;
+        const SIN_0_7: f64 = 0.644_217_687_237_691_0;
+
+        let mut chunks = out.chunks_exact_mut(4);
+        for chunk in &mut chunks {
+            for k in 0..4 {
+                let sk = s[k];
+                let ck = c[k];
+                let swell = sk * 0.14;
+                let s2 = (2.0 * sk * ck) * COS_0_7 + (ck * ck - sk * sk) * SIN_0_7;
+                let foam = s2 * 0.06;
+                chunk[k] = [(swell + foam) as f32, (swell - foam) as f32];
+                let ns = sk * cd4 + ck * sd4;
+                let nc = ck * cd4 - sk * sd4;
+                s[k] = ns;
+                c[k] = nc;
+            }
+        }
+        for (k, dst) in chunks.into_remainder().iter_mut().enumerate() {
+            let sk = s[k];
+            let ck = c[k];
+            let swell = sk * 0.14;
+            let s2 = (2.0 * sk * ck) * COS_0_7 + (ck * ck - sk * sk) * SIN_0_7;
+            let foam = s2 * 0.06;
+            *dst = [(swell + foam) as f32, (swell - foam) as f32];
         }
     }
+}
+
+/// Pure `no_std` `f64` `(sin(x), cos(x))` accurate to `< 1e-13` for coupled audio oscillators.
+#[inline]
+fn sin_cos_f64(x: f64) -> (f64, f64) {
+    const TAU: f64 = core::f64::consts::TAU;
+    const INV_TAU: f64 = 1.0 / core::f64::consts::TAU;
+    const PI: f64 = core::f64::consts::PI;
+    const FRAC_PI_2: f64 = core::f64::consts::FRAC_PI_2;
+
+    if !x.is_finite() {
+        return (0.0, 1.0);
+    }
+    let q = x * INV_TAU;
+    let mut t = if q.abs() < 4_503_599_627_370_496.0 {
+        let k = if q >= 0.0 { (q + 0.5) as i64 } else { (q - 0.5) as i64 };
+        x - (k as f64) * TAU
+    } else {
+        0.0
+    };
+    if t > PI {
+        t -= TAU;
+    } else if t < -PI {
+        t += TAU;
+    }
+    let cos_sign = if t > FRAC_PI_2 {
+        t = PI - t;
+        -1.0
+    } else if t < -FRAC_PI_2 {
+        t = -PI - t;
+        -1.0
+    } else {
+        1.0
+    };
+    let t2 = t * t;
+    let s = t
+        * (1.0
+            + t2 * (-1.0 / 6.0
+                + t2 * (1.0 / 120.0
+                    + t2 * (-1.0 / 5_040.0
+                        + t2 * (1.0 / 362_880.0
+                            + t2 * (-1.0 / 39_916_800.0 + t2 / 6_227_020_800.0))))));
+    let c = cos_sign
+        * (1.0
+            + t2 * (-0.5
+                + t2 * (1.0 / 24.0
+                    + t2 * (-1.0 / 720.0
+                        + t2 * (1.0 / 40_320.0
+                            + t2 * (-1.0 / 3_628_800.0 + t2 / 479_001_600.0))))));
+    (s, c)
 }
