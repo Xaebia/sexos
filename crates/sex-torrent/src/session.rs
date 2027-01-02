@@ -42,9 +42,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use sha1::{Digest, Sha1};
 
+use alloc::vec;
 use crate::extension::{self, ExtHandshake, MetadataAssembler, MetadataMsg, MetadataProgress, PexMsg, PexPeer, PexState, RemoteExt};
-use crate::peer::{allowed_fast_set, peek_info_hash, Bitfield, BlockRef, Handshake, Message, PeerConfig, PeerConn, PeerError, PeerEvent, PeerKey, RateMeter, Reserved, WireError};
-use crate::picker::{BlockOutcome, Picker, Playhead};
+use crate::peer::{allowed_fast_set, peek_info_hash, Bitfield, BlockRef, Handshake, Message, PeerConfig, PeerConn, PeerError, PeerEvent, PeerKey, RateMeter, Reserved, WireError, BLOCK_SIZE};
+use crate::picker::{BlockOutcome, Playhead, MAX_REQUESTERS};
 use crate::resume::ResumeData;
 use crate::storage::{Allocation, BlockDone, DiskOp, LayoutError, ReadStart, Storage, TorrentLayout};
 use crate::{InfoHashes, Millis, PeerAddr, PeerId};
@@ -235,9 +236,719 @@ struct PeerSlot {
     upload_only: bool,
 }
 
+const NOT_LINKED: u32 = u32::MAX;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FBlock { Free, Requested(Vec<(PeerKey, Millis)>), Received(PeerKey) }
+
+#[derive(Clone, Debug)]
+struct FPartial { blocks: Vec<FBlock>, received: u32 }
+
+impl FPartial {
+    fn free_blocks(&self) -> bool { self.blocks.iter().any(|b| *b == FBlock::Free) }
+    fn idle(&self) -> bool { self.blocks.iter().all(|b| *b == FBlock::Free) }
+}
+
+/// Calls `f(piece)` for every set bit in `bf` using 64-bit word scanning and `leading_zeros`.
+#[inline]
+fn for_each_set_bit(bf: &Bitfield, mut f: impl FnMut(u32)) {
+    let bytes = bf.as_bytes();
+    let len = bf.len();
+    let mut chunks = bytes.chunks_exact(8);
+    let mut base = 0u32;
+    for c in &mut chunks {
+        let mut w = u64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        while w != 0 {
+            let lz = w.leading_zeros();
+            let p = base + lz;
+            if p >= len { return; }
+            f(p);
+            w ^= 0x8000_0000_0000_0000u64 >> lz;
+        }
+        base += 64;
+    }
+    for &byte in chunks.remainder() {
+        let mut b = byte;
+        while b != 0 {
+            let lz = b.leading_zeros();
+            let p = base + lz;
+            if p >= len { return; }
+            f(p);
+            b ^= 0x80u8 >> lz;
+        }
+        base += 8;
+    }
+}
+
+#[inline]
+fn bit_in_bytes(bytes: &[u8], p: u32) -> bool {
+    let byte = (p >> 3) as usize;
+    bytes.get(byte).is_some_and(|&b| b & (0x80u8 >> (p & 7)) != 0)
+}
+
+/// O(1)-availability-bucket piece picker with 64-bit word-bitset scanning.
+/// Eliminates the O(log N) BTreeSet rebalance churn on peer bitfield ingestion.
+struct FastPicker {
+    num_pieces: u32,
+    piece_length: u32,
+    short: BTreeMap<u32, u32>,
+    have: Bitfield,
+    wanted_words: Vec<u64>,
+    avail: Vec<u32>,
+    seeds: u32,
+    prio: Vec<u8>,
+    pos: Vec<u32>,
+    buckets: [Vec<Vec<u32>>; 7],
+    min_avail: [usize; 7],
+    fresh_count: u32,
+    partial: BTreeMap<u32, FPartial>,
+    deadlines: BTreeSet<(Millis, u32)>,
+    deadline_of: BTreeMap<u32, Millis>,
+    playhead: Option<Playhead>,
+    playhead_pieces: BTreeSet<u32>,
+    sequential: bool,
+    seq_cursor: u32,
+    wanted_left: u32,
+}
+
+impl FastPicker {
+    fn new(
+        num_pieces: u32,
+        piece_length: u32,
+        short: BTreeMap<u32, u32>,
+        have: Bitfield,
+        priorities: &[u8],
+        random: &mut dyn FnMut() -> u32,
+    ) -> FastPicker {
+        let have = if have.len() == num_pieces { have } else { Bitfield::new(num_pieces) };
+        let n = num_pieces as usize;
+        let words = n.div_ceil(64);
+        let mut p = FastPicker {
+            num_pieces,
+            piece_length,
+            short,
+            have,
+            wanted_words: vec![0u64; words],
+            avail: vec![0u32; n],
+            seeds: 0,
+            prio: (0..n).map(|i| priorities.get(i).copied().unwrap_or(1).min(7)).collect(),
+            pos: vec![NOT_LINKED; n],
+            buckets: core::array::from_fn(|_| Vec::new()),
+            min_avail: [0; 7],
+            fresh_count: 0,
+            partial: BTreeMap::new(),
+            deadlines: BTreeSet::new(),
+            deadline_of: BTreeMap::new(),
+            playhead: None,
+            playhead_pieces: BTreeSet::new(),
+            sequential: false,
+            seq_cursor: 0,
+            wanted_left: 0,
+        };
+        for i in 0..num_pieces {
+            if p.prio[i as usize] > 0 && !p.have.get(i) {
+                p.wanted_left += 1;
+                p.set_wanted_word_bit(i, true);
+                p.link(i);
+            }
+        }
+        // Deterministic Fisher-Yates shuffle on initial avail-0 buckets for tie-break diversity in O(N).
+        for b_arr in &mut p.buckets {
+            if let Some(b0) = b_arr.first_mut() {
+                let len = b0.len();
+                for i in (1..len).rev() {
+                    let j = (random() as usize) % (i + 1);
+                    if i != j {
+                        b0.swap(i, j);
+                        let pi = b0[i] as usize;
+                        let pj = b0[j] as usize;
+                        p.pos[pi] = i as u32;
+                        p.pos[pj] = j as u32;
+                    }
+                }
+            }
+        }
+        p
+    }
+
+    #[inline]
+    fn set_wanted_word_bit(&mut self, piece: u32, set: bool) {
+        let wi = (piece >> 6) as usize;
+        if let Some(w) = self.wanted_words.get_mut(wi) {
+            let mask = 0x8000_0000_0000_0000u64 >> (piece & 63);
+            if set { *w |= mask; } else { *w &= !mask; }
+        }
+    }
+
+    #[inline]
+    fn unlink(&mut self, piece: u32) {
+        let idx = piece as usize;
+        let cur = self.pos[idx];
+        if cur == NOT_LINKED { return; }
+        let pr = self.prio[idx];
+        if pr == 0 {
+            self.pos[idx] = NOT_LINKED;
+            return;
+        }
+        let pi = (7 - pr) as usize;
+        let a = self.avail[idx] as usize;
+        let bucket = &mut self.buckets[pi][a];
+        let pos = cur as usize;
+        let last = bucket.len() - 1;
+        if pos != last {
+            let moved = bucket[last];
+            bucket[pos] = moved;
+            self.pos[moved as usize] = cur;
+        }
+        bucket.pop();
+        self.pos[idx] = NOT_LINKED;
+        self.fresh_count -= 1;
+    }
+
+    #[inline]
+    fn link(&mut self, piece: u32) {
+        let idx = piece as usize;
+        if self.pos[idx] != NOT_LINKED || self.have.get(piece) || self.partial.contains_key(&piece) {
+            return;
+        }
+        let pr = self.prio[idx];
+        if pr == 0 { return; }
+        let pi = (7 - pr) as usize;
+        let a = self.avail[idx] as usize;
+        let list = &mut self.buckets[pi];
+        if list.len() <= a {
+            list.resize_with(a + 1, Vec::new);
+        }
+        let bucket = &mut list[a];
+        let pos = bucket.len() as u32;
+        bucket.push(piece);
+        self.pos[idx] = pos;
+        if a < self.min_avail[pi] {
+            self.min_avail[pi] = a;
+        }
+        self.fresh_count += 1;
+    }
+
+    #[inline]
+    fn num_pieces(&self) -> u32 { self.num_pieces }
+    #[inline]
+    fn have(&self) -> &Bitfield { &self.have }
+    #[inline]
+    fn has(&self, piece: u32) -> bool { self.have.get(piece) }
+    #[inline]
+    fn piece_size(&self, piece: u32) -> u32 {
+        if piece >= self.num_pieces { 0 } else { self.short.get(&piece).copied().unwrap_or(self.piece_length) }
+    }
+    #[inline]
+    fn blocks_in(&self, piece: u32) -> u32 { self.piece_size(piece).div_ceil(BLOCK_SIZE) }
+    #[inline]
+    fn block(&self, piece: u32, i: u32) -> BlockRef {
+        let begin = i * BLOCK_SIZE;
+        BlockRef { piece, begin, len: (self.piece_size(piece) - begin).min(BLOCK_SIZE) }
+    }
+    #[inline]
+    fn wanted_left(&self) -> u32 { self.wanted_left }
+    #[inline]
+    fn is_finished(&self) -> bool { self.wanted_left == 0 }
+    #[inline]
+    fn is_seed(&self) -> bool { self.have.all() }
+    #[inline]
+    fn wanted(&self, piece: u32) -> bool {
+        piece < self.num_pieces && !self.have.get(piece) && (self.prio[piece as usize] > 0 || self.deadline_of.contains_key(&piece))
+    }
+
+    /// Fast 64-bit word-AND interest check.
+    #[inline]
+    fn peer_has_wanted(&self, bf: &Bitfield) -> bool {
+        if !self.deadlines.is_empty() && self.deadlines.iter().any(|(_, p)| bf.get(*p)) {
+            return true;
+        }
+        if self.wanted_left == 0 || bf.len() != self.num_pieces || bf.none() {
+            return false;
+        }
+        if bf.all() {
+            return true;
+        }
+        let bytes = bf.as_bytes();
+        let mut chunks = bytes.chunks_exact(8);
+        let mut wi = 0usize;
+        for c in &mut chunks {
+            let pw = u64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            if (pw & self.wanted_words[wi]) != 0 {
+                return true;
+            }
+            wi += 1;
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            let pw = u64::from_be_bytes(tail);
+            if (pw & self.wanted_words[wi]) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn inc(&mut self, piece: u32) {
+        if piece >= self.num_pieces { return; }
+        let idx = piece as usize;
+        let old_a = self.avail[idx];
+        let new_a = old_a.saturating_add(1);
+        if old_a == new_a { return; }
+        let cur = self.pos[idx];
+        if cur != NOT_LINKED {
+            let pi = (7 - self.prio[idx]) as usize;
+            let oa = old_a as usize;
+            let na = new_a as usize;
+            let list = &mut self.buckets[pi];
+            let last = list[oa].len() - 1;
+            let pos = cur as usize;
+            if pos != last {
+                let moved = list[oa][last];
+                list[oa][pos] = moved;
+                self.pos[moved as usize] = cur;
+            }
+            list[oa].pop();
+            if list.len() <= na {
+                list.resize_with(na + 1, Vec::new);
+            }
+            let new_pos = list[na].len() as u32;
+            list[na].push(piece);
+            self.pos[idx] = new_pos;
+        }
+        self.avail[idx] = new_a;
+    }
+
+    #[inline]
+    fn dec(&mut self, piece: u32) {
+        if piece >= self.num_pieces { return; }
+        let idx = piece as usize;
+        let old_a = self.avail[idx];
+        if old_a == 0 { return; }
+        let new_a = old_a - 1;
+        let cur = self.pos[idx];
+        if cur != NOT_LINKED {
+            let pi = (7 - self.prio[idx]) as usize;
+            let oa = old_a as usize;
+            let na = new_a as usize;
+            let list = &mut self.buckets[pi];
+            let last = list[oa].len() - 1;
+            let pos = cur as usize;
+            if pos != last {
+                let moved = list[oa][last];
+                list[oa][pos] = moved;
+                self.pos[moved as usize] = cur;
+            }
+            list[oa].pop();
+            let new_pos = list[na].len() as u32;
+            list[na].push(piece);
+            self.pos[idx] = new_pos;
+            if na < self.min_avail[pi] {
+                self.min_avail[pi] = na;
+            }
+        }
+        self.avail[idx] = new_a;
+    }
+
+    fn add_peer_pieces(&mut self, have: &Bitfield) {
+        if have.len() != self.num_pieces { return; }
+        if have.all() {
+            self.seeds = self.seeds.saturating_add(1);
+        } else {
+            for_each_set_bit(have, |p| self.inc(p));
+        }
+    }
+
+    fn remove_peer_pieces(&mut self, have: &Bitfield, as_seed: bool) {
+        if as_seed {
+            self.seeds = self.seeds.saturating_sub(1);
+        } else if have.len() == self.num_pieces {
+            for_each_set_bit(have, |p| self.dec(p));
+        }
+    }
+
+    fn seed_lost_piece(&mut self, have_after: &Bitfield) {
+        self.seeds = self.seeds.saturating_sub(1);
+        if have_after.len() == self.num_pieces {
+            for_each_set_bit(have_after, |p| self.inc(p));
+        }
+    }
+
+    fn set_priority(&mut self, piece: u32, prio: u8) {
+        if piece >= self.num_pieces { return; }
+        let prio = prio.min(7);
+        let idx = piece as usize;
+        let old = self.prio[idx];
+        if old == prio { return; }
+        self.unlink(piece);
+        if !self.have.get(piece) {
+            if old == 0 {
+                self.wanted_left += 1;
+                self.set_wanted_word_bit(piece, true);
+            }
+            if prio == 0 {
+                self.wanted_left -= 1;
+                self.set_wanted_word_bit(piece, false);
+            }
+        }
+        self.prio[idx] = prio;
+        self.link(piece);
+        if prio > 0 { self.seq_cursor = self.seq_cursor.min(piece); }
+    }
+
+    fn set_priorities(&mut self, prios: &[u8]) {
+        for p in 0..self.num_pieces {
+            self.set_priority(p, prios.get(p as usize).copied().unwrap_or(0));
+        }
+    }
+
+    fn set_sequential(&mut self, on: bool) { self.sequential = on; self.seq_cursor = 0; }
+
+    fn set_deadline(&mut self, piece: u32, at: Millis) {
+        if piece >= self.num_pieces || self.have.get(piece) { return; }
+        self.clear_deadline(piece);
+        self.deadlines.insert((at, piece));
+        self.deadline_of.insert(piece, at);
+    }
+
+    fn clear_deadline(&mut self, piece: u32) {
+        if let Some(t) = self.deadline_of.remove(&piece) {
+            self.deadlines.remove(&(t, piece));
+        }
+        self.playhead_pieces.remove(&piece);
+    }
+
+    fn clear_deadlines(&mut self) {
+        self.deadlines.clear();
+        self.deadline_of.clear();
+        self.playhead_pieces.clear();
+        self.playhead = None;
+    }
+
+    fn set_playhead(&mut self, ph: Playhead, now: Millis) {
+        self.playhead = Some(ph);
+        self.apply_playhead(now);
+    }
+
+    fn seek(&mut self, position: u32, now: Millis) {
+        if let Some(ph) = self.playhead.as_mut() { ph.position = position; }
+        self.apply_playhead(now);
+    }
+
+    fn apply_playhead(&mut self, now: Millis) {
+        let Some(ph) = self.playhead else { return };
+        for p in core::mem::take(&mut self.playhead_pieces) {
+            if let Some(t) = self.deadline_of.remove(&p) {
+                self.deadlines.remove(&(t, p));
+            }
+        }
+        let last = ph.last.min(self.num_pieces.saturating_sub(1));
+        if ph.first > last { return; }
+        let mut want: Vec<(u32, Millis)> = Vec::new();
+        let header_end = ph.first.saturating_add(ph.header).min(last.saturating_add(1));
+        for p in ph.first..header_end { want.push((p, now)); }
+        let footer_start = last.saturating_add(1).saturating_sub(ph.footer).max(ph.first);
+        if ph.footer > 0 {
+            for p in footer_start..=last { want.push((p, now)); }
+        }
+        let pos = ph.position.clamp(ph.first, last);
+        let end = pos.saturating_add(ph.window).min(last.saturating_add(1));
+        for (i, p) in (pos..end).enumerate() {
+            want.push((p, now.saturating_add(1).saturating_add((i as u64).saturating_mul(ph.step))));
+        }
+        for (p, t) in want {
+            if self.have.get(p) || self.deadline_of.get(&p).is_some_and(|old| *old <= t) { continue; }
+            self.set_deadline(p, t);
+            self.playhead_pieces.insert(p);
+        }
+    }
+
+    fn take(&mut self, p: u32, peer: PeerKey, now: Millis, dup: bool, max: usize, out: &mut Vec<BlockRef>) {
+        if out.len() >= max || !self.wanted(p) { return; }
+        if !self.partial.contains_key(&p) {
+            self.unlink(p);
+            let n = self.blocks_in(p) as usize;
+            self.partial.insert(p, FPartial { blocks: vec![FBlock::Free; n], received: 0 });
+        }
+        let mut taken = Vec::new();
+        if let Some(part) = self.partial.get_mut(&p) {
+            for (i, b) in part.blocks.iter_mut().enumerate() {
+                if out.len() + taken.len() >= max { break; }
+                match b {
+                    FBlock::Free => { *b = FBlock::Requested(vec![(peer, now)]); taken.push(i as u32); }
+                    FBlock::Requested(who) if dup && who.len() < MAX_REQUESTERS && !who.iter().any(|(k, _)| *k == peer) => {
+                        who.push((peer, now));
+                        taken.push(i as u32);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for i in taken { out.push(self.block(p, i)); }
+    }
+
+    #[inline]
+    fn in_end_game(&self) -> bool {
+        self.wanted_left > 0 && self.fresh_count == 0 && self.partial.values().all(|p| !p.free_blocks())
+    }
+
+    fn pick(&mut self, peer: PeerKey, has: &Bitfield, max: usize, only: Option<&[u32]>, now: Millis) -> Vec<BlockRef> {
+        let mut out = Vec::new();
+        if max == 0 || has.len() != self.num_pieces { return out; }
+        if matches!(only, Some([])) { return out; }
+        let bytes = has.as_bytes();
+        let peer_all = has.all();
+        let ok = |p: u32| (peer_all || bit_in_bytes(bytes, p)) && only.is_none_or(|o| o.contains(&p));
+
+        // 1. Deadlines.
+        if !self.deadlines.is_empty() {
+            let dl: Vec<(Millis, u32)> = self.deadlines.iter().copied().collect();
+            for (t, p) in dl {
+                if out.len() >= max { return out; }
+                if ok(p) { self.take(p, peer, now, t <= now, max, &mut out); }
+            }
+        }
+
+        // 2. Sequential using 64-bit word-bitset scanning with leading_zeros().
+        if self.sequential && self.wanted_left > 0 {
+            let start_word = (self.seq_cursor >> 6) as usize;
+            let num_words = self.wanted_words.len();
+            let mut chosen: Vec<u32> = Vec::new();
+            let mut est_blocks = out.len();
+            for wi in start_word..num_words {
+                let mut ww = self.wanted_words[wi];
+                if ww == 0 {
+                    if wi == (self.seq_cursor >> 6) as usize {
+                        self.seq_cursor = ((wi as u32 + 1) << 6).min(self.num_pieces);
+                    }
+                    continue;
+                }
+                if wi == start_word {
+                    let shift = self.seq_cursor & 63;
+                    if shift > 0 {
+                        ww &= !0u64 >> shift;
+                    }
+                }
+                let pw = if peer_all {
+                    !0u64
+                } else {
+                    let off = wi * 8;
+                    let mut arr = [0u8; 8];
+                    let take = (bytes.len() - off).min(8);
+                    arr[..take].copy_from_slice(&bytes[off..off + take]);
+                    u64::from_be_bytes(arr)
+                };
+                let mut cand = ww & pw;
+                while cand != 0 && est_blocks < max {
+                    let lz = cand.leading_zeros();
+                    let p = ((wi as u32) << 6) + lz;
+                    if p >= self.num_pieces { break; }
+                    if only.is_none_or(|o| o.contains(&p)) {
+                        chosen.push(p);
+                        est_blocks += self.blocks_in(p) as usize;
+                    }
+                    cand ^= 0x8000_0000_0000_0000u64 >> lz;
+                }
+                if est_blocks >= max { break; }
+            }
+            for p in chosen {
+                if out.len() >= max { return out; }
+                self.take(p, peer, now, false, max, &mut out);
+            }
+        }
+
+        // 3. Partial pieces: highest priority, then most received.
+        if !self.partial.is_empty() && out.len() < max {
+            let mut parts: Vec<(u8, u32, u32)> = Vec::new();
+            for (&p, part) in &self.partial {
+                if part.free_blocks() && ok(p) {
+                    parts.push((7 - self.prio[p as usize], u32::MAX - part.received, p));
+                }
+            }
+            if parts.len() > 1 { parts.sort_unstable(); }
+            for (_, _, p) in parts {
+                if out.len() >= max { return out; }
+                self.take(p, peer, now, false, max, &mut out);
+            }
+        }
+
+        // 4. Rarest first via O(1) priority × availability buckets.
+        if out.len() < max && self.fresh_count > 0 {
+            let mut chosen: Vec<u32> = Vec::new();
+            let mut est_blocks = out.len();
+            if let Some(allowed) = only {
+                let mut cands: Vec<(u8, u32, u32)> = Vec::new();
+                for &p in allowed {
+                    if p < self.num_pieces && self.pos[p as usize] != NOT_LINKED && (peer_all || bit_in_bytes(bytes, p)) {
+                        cands.push((7 - self.prio[p as usize], self.avail[p as usize], p));
+                    }
+                }
+                cands.sort_unstable();
+                for (_, _, p) in cands {
+                    if est_blocks >= max { break; }
+                    chosen.push(p);
+                    est_blocks += self.blocks_in(p) as usize;
+                }
+            } else {
+                'outer: for pi in 0..7 {
+                    let mut a = self.min_avail[pi];
+                    let list = &self.buckets[pi];
+                    while a < list.len() && list[a].is_empty() { a += 1; }
+                    self.min_avail[pi] = a;
+                    for bucket in list.iter().skip(a) {
+                        for &p in bucket {
+                            if peer_all || bit_in_bytes(bytes, p) {
+                                chosen.push(p);
+                                est_blocks += self.blocks_in(p) as usize;
+                                if est_blocks >= max { break 'outer; }
+                            }
+                        }
+                    }
+                }
+            }
+            for p in chosen {
+                if out.len() >= max { return out; }
+                self.take(p, peer, now, false, max, &mut out);
+            }
+        }
+
+        // 5. End game: nothing unrequested is left anywhere.
+        if out.is_empty() && self.in_end_game() {
+            let ps: Vec<u32> = self.partial.keys().copied().filter(|&p| ok(p)).collect();
+            for p in ps {
+                if out.len() >= max { break; }
+                self.take(p, peer, now, true, max, &mut out);
+            }
+        }
+        out
+    }
+
+    fn locate(&self, b: &BlockRef) -> Option<usize> {
+        if b.piece >= self.num_pieces || b.begin % BLOCK_SIZE != 0 { return None; }
+        let i = b.begin / BLOCK_SIZE;
+        (i < self.blocks_in(b.piece) && self.block(b.piece, i) == *b).then_some(i as usize)
+    }
+
+    fn on_block(&mut self, peer: PeerKey, b: &BlockRef) -> BlockOutcome {
+        let Some(i) = self.locate(b) else { return BlockOutcome::NotWanted };
+        if self.have.get(b.piece) { return BlockOutcome::NotWanted; }
+        if !self.partial.contains_key(&b.piece) {
+            if !self.wanted(b.piece) { return BlockOutcome::NotWanted; }
+            self.unlink(b.piece);
+            let n = self.blocks_in(b.piece) as usize;
+            self.partial.entry(b.piece).or_insert(FPartial { blocks: vec![FBlock::Free; n], received: 0 });
+        }
+        let Some(part) = self.partial.get_mut(&b.piece) else { return BlockOutcome::NotWanted };
+        let cancel = match &part.blocks[i] {
+            FBlock::Received(_) => return BlockOutcome::Duplicate,
+            FBlock::Requested(who) => who.iter().map(|(k, _)| *k).filter(|k| *k != peer).collect(),
+            FBlock::Free => Vec::new(),
+        };
+        part.blocks[i] = FBlock::Received(peer);
+        part.received += 1;
+        BlockOutcome::Accepted { piece_complete: part.received as usize == part.blocks.len(), cancel }
+    }
+
+    fn on_request_lost(&mut self, peer: PeerKey, b: &BlockRef) {
+        let Some(i) = self.locate(b) else { return };
+        let Some(part) = self.partial.get_mut(&b.piece) else { return };
+        if let FBlock::Requested(who) = &mut part.blocks[i] {
+            who.retain(|(k, _)| *k != peer);
+            if who.is_empty() { part.blocks[i] = FBlock::Free; }
+        }
+        self.drop_if_idle(b.piece);
+    }
+
+    fn drop_if_idle(&mut self, p: u32) {
+        if self.partial.get(&p).is_some_and(|x| x.idle()) {
+            self.partial.remove(&p);
+            self.link(p);
+        }
+    }
+
+    fn peer_gone(&mut self, peer: PeerKey) {
+        let mut idle: Vec<u32> = Vec::new();
+        for (&p, part) in &mut self.partial {
+            let mut touched = false;
+            for b in part.blocks.iter_mut() {
+                if let FBlock::Requested(who) = b {
+                    let before = who.len();
+                    who.retain(|(k, _)| *k != peer);
+                    if who.is_empty() && before > 0 {
+                        *b = FBlock::Free;
+                        touched = true;
+                    }
+                }
+            }
+            if touched && part.idle() {
+                idle.push(p);
+            }
+        }
+        for p in idle {
+            self.partial.remove(&p);
+            self.link(p);
+        }
+    }
+
+    fn piece_passed(&mut self, piece: u32) {
+        if piece >= self.num_pieces || self.have.get(piece) { return; }
+        self.unlink(piece);
+        self.partial.remove(&piece);
+        self.have.set(piece);
+        self.set_wanted_word_bit(piece, false);
+        if self.prio[piece as usize] > 0 { self.wanted_left = self.wanted_left.saturating_sub(1); }
+        self.clear_deadline(piece);
+    }
+
+    fn piece_failed(&mut self, piece: u32) -> Vec<PeerKey> {
+        let mut who = Vec::new();
+        if let Some(part) = self.partial.remove(&piece) {
+            for b in part.blocks {
+                if let FBlock::Received(k) = b {
+                    if !who.contains(&k) { who.push(k); }
+                }
+            }
+        }
+        self.link(piece);
+        who
+    }
+
+    fn piece_lost(&mut self, piece: u32) {
+        if piece >= self.num_pieces || !self.have.get(piece) { return; }
+        self.have.clear(piece);
+        if self.prio[piece as usize] > 0 {
+            self.wanted_left += 1;
+            self.set_wanted_word_bit(piece, true);
+        }
+        self.link(piece);
+    }
+
+    fn restore_block(&mut self, piece: u32, block: u32) {
+        if !self.wanted(piece) || block >= self.blocks_in(piece) { return; }
+        if !self.partial.contains_key(&piece) {
+            self.unlink(piece);
+            let n = self.blocks_in(piece) as usize;
+            self.partial.insert(piece, FPartial { blocks: vec![FBlock::Free; n], received: 0 });
+        }
+        if let Some(part) = self.partial.get_mut(&piece) {
+            if !matches!(part.blocks[block as usize], FBlock::Received(_)) {
+                part.blocks[block as usize] = FBlock::Received(PeerKey::MAX);
+                part.received += 1;
+            }
+        }
+    }
+
+    fn unfinished(&self) -> Vec<(u32, Vec<bool>)> {
+        self.partial.iter().map(|(p, part)| (*p, part.blocks.iter().map(|b| matches!(b, FBlock::Received(_))).collect())).collect()
+    }
+}
+
 struct Meta {
     storage: Storage,
-    picker: Picker,
+    picker: FastPicker,
     verifier: Option<Box<dyn PieceVerifier>>,
 }
 
@@ -357,7 +1068,7 @@ impl Torrent {
         self.file_prio = storage.file_priorities().to_vec();
         let have = have.filter(|h| h.len() == n).unwrap_or_else(|| Bitfield::new(n));
         let mut rng = self.rng;
-        let mut picker = Picker::new(n, storage.layout.piece_length, storage.layout.short_pieces(), have, &storage.piece_priorities(), &mut || rand_step(&mut rng));
+        let mut picker = FastPicker::new(n, storage.layout.piece_length, storage.layout.short_pieces(), have, &storage.piece_priorities(), &mut || rand_step(&mut rng));
         self.rng = rng;
         picker.set_sequential(self.sequential);
         self.out.extend(storage.allocate(self.cfg.allocation).into_iter().map(Action::Disk));
@@ -448,13 +1159,38 @@ impl Torrent {
         let room = self.cfg.max_connections.saturating_sub(self.peers.len() + self.connecting.len()).min(self.cfg.connects_per_tick);
         if room == 0 { return; }
         let seeding = self.is_finished();
-        let mut cands: Vec<(u32, PeerAddr)> = self.known.iter()
-            .filter(|(a, k)| !k.connected && !k.banned && k.next_try <= now && !(seeding && k.seed) && !self.connecting.contains_key(*a))
-            .map(|(a, k)| (k.failures, *a)).collect();
-        cands.sort_unstable();
-        for (_, a) in cands.into_iter().take(room) {
+        // Known peers are stored in ascending PeerAddr order; pick the lowest `room` (failures, addr)
+        // with an early exit as soon as `room` zero-failure peers are found (zero full-map sort).
+        let mut best: Vec<(u32, PeerAddr)> = Vec::with_capacity(room);
+        let mut zero_count = 0usize;
+        for (&a, k) in &self.known {
+            if k.connected || k.banned || k.next_try > now || (seeding && k.seed) || self.connecting.contains_key(&a) {
+                continue;
+            }
+            if k.failures == 0 {
+                if best.len() < room {
+                    best.push((0, a));
+                } else {
+                    let pos = best.iter().position(|(f, _)| *f > 0);
+                    if let Some(i) = pos {
+                        best.remove(i);
+                        best.push((0, a));
+                    }
+                }
+                zero_count += 1;
+                if zero_count == room { break; }
+            } else if best.len() < room {
+                best.push((k.failures, a));
+            } else if let Some((wi, &(wf, wa))) = best.iter().enumerate().max_by_key(|(_, x)| *x) {
+                if (k.failures, a) < (wf, wa) {
+                    best[wi] = (k.failures, a);
+                }
+            }
+        }
+        if best.len() > 1 { best.sort_unstable(); }
+        for (_, a) in best {
             self.connecting.insert(a, now);
-            if let Some(k) = self.known.get_mut(&a) { k.next_try = now + 60_000; }
+            if let Some(k) = self.known.get_mut(&a) { k.next_try = now.saturating_add(60_000); }
             self.out.push(Action::Connect { addr: a });
         }
     }
@@ -464,7 +1200,7 @@ impl Torrent {
         self.connecting.remove(&addr);
         if let Some(k) = self.known.get_mut(&addr) {
             k.failures += 1;
-            k.next_try = now + (30_000u64 << k.failures.min(6));
+            k.next_try = now.saturating_add(30_000u64 << k.failures.min(6));
             if k.failures >= 5 { self.known.remove(&addr); }
         }
         self.finish(now)
@@ -589,28 +1325,54 @@ impl Torrent {
 
     fn update_interest(&mut self, key: PeerKey, now: Millis) {
         let Some(s) = self.peers.get_mut(&key) else { return };
-        let want = match self.meta.as_ref() { Some(m) => s.conn.have.ones().any(|p| m.picker.wanted(p)), None => false };
+        let want = match self.meta.as_ref() { Some(m) => m.picker.peer_has_wanted(&s.conn.have), None => false };
         s.conn.set_interested(want, now);
     }
 
-    /// Requests as many blocks as the peer's pipeline has room for.
+    /// Requests as many blocks as the peer's pipeline has room for (zero-clone allowed_fast).
     fn fill(&mut self, key: PeerKey, now: Millis) {
         if self.state != TorrentState::Downloading { return; }
         let Some(m) = self.meta.as_mut() else { return };
         let Some(s) = self.peers.get_mut(&key) else { return };
         if !s.conn.is_open() || !s.conn.am_interested { return; }
-        let only = if s.conn.peer_choking { if s.conn.allowed_fast_in.is_empty() { return; } Some(s.conn.allowed_fast_in.clone()) } else { None };
+        let only = if s.conn.peer_choking {
+            if s.conn.allowed_fast_in.is_empty() { return; }
+            Some(s.conn.allowed_fast_in.as_slice())
+        } else {
+            None
+        };
         let room = s.conn.request_room(now);
         if room == 0 { return; }
-        let blocks = m.picker.pick(key, &s.conn.have, room, only.as_deref(), now);
+        let blocks = m.picker.pick(key, &s.conn.have, room, only, now);
         let none = blocks.is_empty();
         for b in blocks { s.conn.request(b, now); }
-        if none && s.conn.outstanding.is_empty() && !s.conn.peer_choking { self.update_interest(key, now); }
+        if none && s.conn.outstanding.is_empty() && !s.conn.peer_choking {
+            let want = m.picker.peer_has_wanted(&s.conn.have);
+            s.conn.set_interested(want, now);
+        }
     }
 
     fn fill_all(&mut self, now: Millis) {
-        let keys: Vec<PeerKey> = self.peers.keys().copied().collect();
-        for k in keys { self.fill(k, now); }
+        if self.state != TorrentState::Downloading { return; }
+        let Some(m) = self.meta.as_mut() else { return };
+        for (&key, s) in self.peers.iter_mut() {
+            if !s.conn.is_open() || !s.conn.am_interested { continue; }
+            let only = if s.conn.peer_choking {
+                if s.conn.allowed_fast_in.is_empty() { continue; }
+                Some(s.conn.allowed_fast_in.as_slice())
+            } else {
+                None
+            };
+            let room = s.conn.request_room(now);
+            if room == 0 { continue; }
+            let blocks = m.picker.pick(key, &s.conn.have, room, only, now);
+            let none = blocks.is_empty();
+            for b in blocks { s.conn.request(b, now); }
+            if none && s.conn.outstanding.is_empty() && !s.conn.peer_choking {
+                let want = m.picker.peer_has_wanted(&s.conn.have);
+                s.conn.set_interested(want, now);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ download path
@@ -683,11 +1445,15 @@ impl Torrent {
         self.finished = true;
         self.out.push(Action::Finished);
         let seed = self.meta.as_ref().is_some_and(|m| m.picker.is_seed());
-        let keys: Vec<PeerKey> = self.peers.keys().copied().collect();
-        for k in keys {
-            let Some(s) = self.peers.get_mut(&k) else { continue };
+        let mut to_close: Vec<PeerKey> = Vec::new();
+        for (&k, s) in self.peers.iter_mut() {
             s.conn.set_interested(false, now);
-            if seed && (s.conn.is_seed() || s.upload_only) { self.remove_peer(k, Some(CloseReason::NotUseful)); }
+            if seed && (s.conn.is_seed() || s.upload_only) {
+                to_close.push(k);
+            }
+        }
+        for k in to_close {
+            self.remove_peer(k, Some(CloseReason::NotUseful));
         }
     }
 
@@ -877,31 +1643,47 @@ impl Torrent {
     /// queued, checking, or no peers and nobody to call).
     pub fn next_wakeup(&self) -> Option<Millis> {
         if !self.active() { return None; }
-        if !self.peers.is_empty() || !self.connecting.is_empty() { return Some(self.last_tick + self.cfg.tick); }
+        if !self.peers.is_empty() || !self.connecting.is_empty() { return Some(self.last_tick.saturating_add(self.cfg.tick)); }
         let room = self.peers.len() < self.cfg.max_connections;
         let seeding = self.is_finished();
         let next = self.known.values().filter(|k| room && !k.connected && !k.banned && !(seeding && k.seed)).map(|k| k.next_try).min()?;
-        Some(next.max(self.last_tick + self.cfg.tick))
+        Some(next.max(self.last_tick.saturating_add(self.cfg.tick)))
     }
 
     pub fn on_tick(&mut self, now: Millis) -> Vec<Action> {
         self.last_tick = now;
         if !self.active() { return self.finish(now); }
-        let keys: Vec<PeerKey> = self.peers.keys().copied().collect();
-        for k in &keys {
-            let Some(s) = self.peers.get_mut(k) else { continue };
-            match s.conn.on_tick(now) {
-                Err(e) => self.remove_peer(*k, Some(CloseReason::Peer(e))),
-                Ok(lost) => { if let Some(m) = self.meta.as_mut() { for b in &lost { m.picker.on_request_lost(*k, b); } } }
+        if !self.peers.is_empty() {
+            let timeout = self.cfg.metadata_timeout;
+            let mut to_close: Vec<(PeerKey, PeerError)> = Vec::new();
+            for (&k, s) in self.peers.iter_mut() {
+                match s.conn.on_tick(now) {
+                    Err(e) => { to_close.push((k, e)); continue; }
+                    Ok(lost) => {
+                        if let Some(m) = self.meta.as_mut() {
+                            for b in &lost { m.picker.on_request_lost(k, b); }
+                        }
+                    }
+                }
+                if let Some(a) = self.metadata.as_mut() {
+                    if s.ext.ut_metadata != 0 && a.size() != 0 {
+                        while a.outstanding(k) < 2 {
+                            let Some(p) = a.next_request(k, now, timeout) else { break };
+                            s.conn.send_extended(s.ext.ut_metadata, &MetadataMsg::Request(p).encode(), now);
+                        }
+                    }
+                }
             }
-            self.request_metadata(*k, now);
+            for (k, e) in to_close {
+                self.remove_peer(k, Some(CloseReason::Peer(e)));
+            }
+            self.send_pex(now);
         }
-        self.send_pex(now);
         if now >= self.next_unchoke {
             let rotate = now >= self.next_optimistic;
             self.recalc_unchoke(rotate, now);
-            self.next_unchoke = now + self.cfg.unchoke_interval;
-            if rotate { self.next_optimistic = now + self.cfg.optimistic_interval; }
+            self.next_unchoke = now.saturating_add(self.cfg.unchoke_interval);
+            if rotate { self.next_optimistic = now.saturating_add(self.cfg.optimistic_interval); }
         }
         self.connect_more(now);
         self.fill_all(now);
@@ -915,9 +1697,13 @@ impl Torrent {
             let flags = if s.conn.is_seed() || s.upload_only { extension::PEX_SEED } else { 0 };
             Some((*k, PexPeer { addr: PeerAddr { ip: s.addr.ip, port }, flags }))
         }).collect();
+        let mut others: Vec<PexPeer> = Vec::with_capacity(list.len());
         for (k, s) in self.peers.iter_mut() {
             if s.ext.ut_pex == 0 { continue; }
-            let others: Vec<PexPeer> = list.iter().filter(|(o, _)| o != k).map(|(_, p)| *p).collect();
+            others.clear();
+            for (o, p) in &list {
+                if o != k { others.push(*p); }
+            }
             if let Some(msg) = s.pex.build(&others, now) { s.conn.send_extended(s.ext.ut_pex, &msg.encode(), now); }
         }
     }
@@ -925,23 +1711,32 @@ impl Torrent {
     fn recalc_unchoke(&mut self, rotate: bool, now: Millis) {
         let seeding = self.is_finished() || self.meta.is_none();
         let mut cands: Vec<(u64, u32, PeerKey)> = Vec::new();
-        let keys: Vec<PeerKey> = self.peers.keys().copied().collect();
-        for k in &keys {
-            let r = self.rand();
-            let Some(s) = self.peers.get(k) else { continue };
+        for (&k, s) in &self.peers {
             if !s.conn.is_open() || !s.conn.peer_interested || (!seeding && s.conn.snubbed) { continue; }
             let rate = if seeding { s.conn.up.rate(now) } else { s.conn.down.rate(now) };
-            cands.push((rate, r, *k));
+            let r = rand_step(&mut self.rng);
+            cands.push((rate, r, k));
         }
-        cands.sort_unstable_by(|a, b| b.cmp(a));
-        let regular: Vec<PeerKey> = cands.iter().take(self.cfg.unchoke_slots).map(|c| c.2).collect();
-        let valid = self.optimistic.is_some_and(|o| cands.iter().any(|c| c.2 == o) && !regular.contains(&o));
-        if rotate || !valid {
-            let rest: Vec<PeerKey> = cands.iter().map(|c| c.2).filter(|k| !regular.contains(k)).collect();
-            self.optimistic = if rest.is_empty() { None } else { Some(rest[self.rand() as usize % rest.len()]) };
+        let slots = self.cfg.unchoke_slots;
+        if cands.len() > slots {
+            cands.select_nth_unstable_by(slots, |a, b| b.cmp(a));
+            cands[..slots].sort_unstable_by(|a, b| b.cmp(a));
+            let valid = self.optimistic.is_some_and(|o| cands[slots..].iter().any(|c| c.2 == o));
+            if rotate || !valid {
+                let rest = cands.len() - slots;
+                self.optimistic = Some(cands[slots + (self.rand() as usize % rest)].2);
+            }
+        } else {
+            self.optimistic = None;
         }
-        for (k, s) in self.peers.iter_mut() {
-            if regular.contains(k) || self.optimistic == Some(*k) { s.conn.unchoke(now); } else { s.conn.choke(now); }
+        let regular_slice = &cands[..slots.min(cands.len())];
+        let opt = self.optimistic;
+        for (&k, s) in self.peers.iter_mut() {
+            if opt == Some(k) || regular_slice.iter().any(|c| c.2 == k) {
+                s.conn.unchoke(now);
+            } else {
+                s.conn.choke(now);
+            }
         }
     }
 
@@ -964,8 +1759,12 @@ impl Torrent {
             m.picker.set_priorities(&m.storage.piece_priorities());
             self.file_prio = m.storage.file_priorities().to_vec();
             if !m.picker.is_finished() { self.finished = false; } else if !self.finished { self.on_finished(now); }
-            let keys: Vec<PeerKey> = self.peers.keys().copied().collect();
-            for k in keys { self.update_interest(k, now); }
+            if let Some(m) = self.meta.as_ref() {
+                for s in self.peers.values_mut() {
+                    let want = m.picker.peer_has_wanted(&s.conn.have);
+                    s.conn.set_interested(want, now);
+                }
+            }
         } else if let Some(p) = self.file_prio.get_mut(file) { *p = prio.min(7); }
         self.settle();
         self.fill_all(now);
@@ -1001,8 +1800,10 @@ impl Torrent {
     /// The playhead piece for a byte offset in a file (for players that seek by byte).
     pub fn piece_at(&self, file: usize, offset: u64) -> Option<u32> {
         let l = self.layout()?;
+        if l.piece_length == 0 { return None; }
         let f = l.files.get(file)?;
-        Some(((f.offset + offset.min(f.length.saturating_sub(1))) / l.piece_length as u64) as u32)
+        let abs = f.offset.checked_add(offset.min(f.length.saturating_sub(1)))?;
+        u32::try_from(abs / l.piece_length as u64).ok()
     }
     /// Writes out the write cache (call before saving resume data).
     pub fn flush_cache(&mut self, now: Millis) -> Vec<Action> {
@@ -1038,7 +1839,7 @@ impl Torrent {
 
     pub fn stats(&self, now: Millis) -> TorrentStats {
         let (n, have, left) = match &self.meta {
-            Some(m) => (m.picker.num_pieces(), m.picker.have().count(), (m.picker.wanted_left() as u64 * m.storage.layout.piece_length as u64).min(m.storage.layout.total_length)),
+            Some(m) => (m.picker.num_pieces(), m.picker.have().count(), (m.picker.wanted_left() as u64).saturating_mul(m.storage.layout.piece_length as u64).min(m.storage.layout.total_length)),
             None => (0, 0, 0),
         };
         let dr = self.down.rate(now);
@@ -1109,7 +1910,7 @@ impl Session {
         let first = t.take_actions();
         if let Some(a) = t.alt_hash() { self.alias.insert(a, key); }
         let pos = self.next_pos;
-        self.next_pos += 1;
+        self.next_pos = self.next_pos.saturating_add(1);
         self.order.insert(pos, key);
         // The newcomer is last in the queue: it runs only if its queue has room, which
         // keeps adding O(log n).
@@ -1130,7 +1931,7 @@ impl Session {
         let Some(mut e) = self.torrents.remove(key) else { return Vec::new() };
         if let Some(w) = e.wake { self.timers.remove(&(w, *key)); }
         self.order.remove(&e.pos);
-        self.alias.retain(|_, v| v != key);
+        if let Some(a) = e.t.alt_hash() { self.alias.remove(&a); }
         let acts = e.t.pause(now);
         self.owner.retain(|_, v| v != key);
         let mut out: Vec<SessionAction> = acts.into_iter().filter(|a| matches!(a, Action::Close { .. })).map(|action| SessionAction { torrent: *key, action }).collect();
@@ -1248,7 +2049,7 @@ impl Session {
             out.extend(self.with(&key, now, |t, now| t.on_tick(now)));
             // A torrent that stays due (its clock did not move) waits for the next tick.
             if let Some(e) = self.torrents.get_mut(&key) {
-                if e.wake.is_some_and(|w| w <= now) { let w = now + 1; if let Some(old) = e.wake { self.timers.remove(&(old, key)); } self.timers.insert((w, key)); e.wake = Some(w); }
+                if e.wake.is_some_and(|w| w <= now) { let w = now.saturating_add(1); if let Some(old) = e.wake { self.timers.remove(&(old, key)); } self.timers.insert((w, key)); e.wake = Some(w); }
             }
         }
         out
