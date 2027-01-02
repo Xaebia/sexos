@@ -39,7 +39,7 @@ use core::cmp::Ordering;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
-use crate::bencode::{self, Item, Value};
+use crate::bencode;
 use crate::{Ip, Millis, PeerAddr};
 
 /// A node id (also the key space of info-hashes).
@@ -76,41 +76,163 @@ pub const MAX_RPCS: usize = 2048;
 
 fn fam(a: &PeerAddr) -> usize { match a.ip { Ip::V4(_) => 0, Ip::V6(_) => 1 } }
 
-fn xor(a: &NodeId, b: &NodeId) -> NodeId {
-    let mut o = [0u8; 20];
-    for i in 0..20 { o[i] = a[i] ^ b[i]; }
-    o
+#[inline(always)]
+fn xor_words(a: &NodeId, b: &NodeId) -> (u64, u64, u32) {
+    let d0 = u64::from_be_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]])
+        ^ u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let d1 = u64::from_be_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]])
+        ^ u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let d2 = u32::from_be_bytes([a[16], a[17], a[18], a[19]])
+        ^ u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
+    (d0, d1, d2)
 }
 
 /// Compares the XOR distances of `a` and `b` to `target`.
-pub fn distance_cmp(target: &NodeId, a: &NodeId, b: &NodeId) -> Ordering { xor(target, a).cmp(&xor(target, b)) }
+#[inline]
+pub fn distance_cmp(target: &NodeId, a: &NodeId, b: &NodeId) -> Ordering {
+    let da0 = u64::from_be_bytes([
+        target[0] ^ a[0], target[1] ^ a[1], target[2] ^ a[2], target[3] ^ a[3],
+        target[4] ^ a[4], target[5] ^ a[5], target[6] ^ a[6], target[7] ^ a[7],
+    ]);
+    let db0 = u64::from_be_bytes([
+        target[0] ^ b[0], target[1] ^ b[1], target[2] ^ b[2], target[3] ^ b[3],
+        target[4] ^ b[4], target[5] ^ b[5], target[6] ^ b[6], target[7] ^ b[7],
+    ]);
+    match da0.cmp(&db0) {
+        Ordering::Equal => {}
+        ord => return ord,
+    }
+    let da1 = u64::from_be_bytes([
+        target[8] ^ a[8], target[9] ^ a[9], target[10] ^ a[10], target[11] ^ a[11],
+        target[12] ^ a[12], target[13] ^ a[13], target[14] ^ a[14], target[15] ^ a[15],
+    ]);
+    let db1 = u64::from_be_bytes([
+        target[8] ^ b[8], target[9] ^ b[9], target[10] ^ b[10], target[11] ^ b[11],
+        target[12] ^ b[12], target[13] ^ b[13], target[14] ^ b[14], target[15] ^ b[15],
+    ]);
+    match da1.cmp(&db1) {
+        Ordering::Equal => {}
+        ord => return ord,
+    }
+    let da2 = u32::from_be_bytes([
+        target[16] ^ a[16], target[17] ^ a[17], target[18] ^ a[18], target[19] ^ a[19],
+    ]);
+    let db2 = u32::from_be_bytes([
+        target[16] ^ b[16], target[17] ^ b[17], target[18] ^ b[18], target[19] ^ b[19],
+    ]);
+    da2.cmp(&db2)
+}
 
 /// Number of leading bits `a` and `b` share (160 when equal).
+#[inline]
 pub fn common_prefix(a: &NodeId, b: &NodeId) -> usize {
-    for i in 0..20 {
-        let x = a[i] ^ b[i];
-        if x != 0 { return i * 8 + x.leading_zeros() as usize; }
+    let (d0, d1, d2) = xor_words(a, b);
+    if d0 != 0 {
+        return d0.leading_zeros() as usize;
+    }
+    if d1 != 0 {
+        return 64 + d1.leading_zeros() as usize;
+    }
+    if d2 != 0 {
+        return 128 + d2.leading_zeros() as usize;
     }
     160
 }
 
 // ---------------------------------------------------------------------------------
-// BEP 42: node ids bound to the external IP
+// BEP 42: node ids bound to the external IP (slice-by-8 Castagnoli CRC32-C)
 // ---------------------------------------------------------------------------------
 
-/// CRC32-C (Castagnoli), as BEP 42 uses it.
-pub fn crc32c(data: &[u8]) -> u32 {
-    sex_disk::crc32::crc32c(data)
+const fn make_crc32c_tables() -> [[u32; 256]; 8] {
+    let mut t = [[0u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0x82F6_3B78 } else { c >> 1 };
+            k += 1;
+        }
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut s = 1;
+    while s < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = t[s - 1][i];
+            t[s][i] = (prev >> 8) ^ t[0][(prev & 0xff) as usize];
+            i += 1;
+        }
+        s += 1;
+    }
+    t
 }
 
+static CRC32C_T: [[u32; 256]; 8] = make_crc32c_tables();
+
+/// CRC32-C (Castagnoli), as BEP 42 uses it (slice-by-8, zero unsafe).
+pub fn crc32c(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        let lo = crc ^ u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        crc = CRC32C_T[7][(lo & 0xff) as usize]
+            ^ CRC32C_T[6][((lo >> 8) & 0xff) as usize]
+            ^ CRC32C_T[5][((lo >> 16) & 0xff) as usize]
+            ^ CRC32C_T[4][(lo >> 24) as usize]
+            ^ CRC32C_T[3][(hi & 0xff) as usize]
+            ^ CRC32C_T[2][((hi >> 8) & 0xff) as usize]
+            ^ CRC32C_T[1][((hi >> 16) & 0xff) as usize]
+            ^ CRC32C_T[0][(hi >> 24) as usize];
+    }
+    let rem = chunks.remainder();
+    let mut idx = 0;
+    if rem.len() >= 4 {
+        let lo = crc ^ u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
+        crc = CRC32C_T[3][(lo & 0xff) as usize]
+            ^ CRC32C_T[2][((lo >> 8) & 0xff) as usize]
+            ^ CRC32C_T[1][((lo >> 16) & 0xff) as usize]
+            ^ CRC32C_T[0][(lo >> 24) as usize];
+        idx = 4;
+    }
+    for &b in &rem[idx..] {
+        crc = CRC32C_T[0][((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+#[inline]
 fn bep42_prefix(ip: &Ip, r: u8) -> u32 {
-    let mut buf = [0u8; 8];
-    let n = match ip {
-        Ip::V4(a) => { for i in 0..4 { buf[i] = a[i] & [0x03, 0x0f, 0x3f, 0xff][i]; } 4 }
-        Ip::V6(a) => { for i in 0..8 { buf[i] = a[i] & [0x01, 0x03, 0x07, 0x0f, 0x1f, 0x3f, 0x7f, 0xff][i]; } 8 }
-    };
-    buf[0] |= (r & 7) << 5;
-    crc32c(&buf[..n])
+    let rbits = (r & 7) << 5;
+    match ip {
+        Ip::V4(a) => {
+            let lo = !0u32 ^ u32::from_le_bytes([(a[0] & 0x03) | rbits, a[1] & 0x0f, a[2] & 0x3f, a[3]]);
+            !(CRC32C_T[3][(lo & 0xff) as usize]
+                ^ CRC32C_T[2][((lo >> 8) & 0xff) as usize]
+                ^ CRC32C_T[1][((lo >> 16) & 0xff) as usize]
+                ^ CRC32C_T[0][(lo >> 24) as usize])
+        }
+        Ip::V6(a) => {
+            let lo = !0u32
+                ^ u32::from_le_bytes([
+                    (a[0] & 0x01) | rbits,
+                    a[1] & 0x03,
+                    a[2] & 0x07,
+                    a[3] & 0x0f,
+                ]);
+            let hi = u32::from_le_bytes([a[4] & 0x1f, a[5] & 0x3f, a[6] & 0x7f, a[7]]);
+            !(CRC32C_T[7][(lo & 0xff) as usize]
+                ^ CRC32C_T[6][((lo >> 8) & 0xff) as usize]
+                ^ CRC32C_T[5][((lo >> 16) & 0xff) as usize]
+                ^ CRC32C_T[4][(lo >> 24) as usize]
+                ^ CRC32C_T[3][(hi & 0xff) as usize]
+                ^ CRC32C_T[2][((hi >> 8) & 0xff) as usize]
+                ^ CRC32C_T[1][((hi >> 16) & 0xff) as usize]
+                ^ CRC32C_T[0][(hi >> 24) as usize])
+        }
+    }
 }
 
 /// A BEP 42 node id for our external `ip`: `r` is a random byte (kept in the last byte),
@@ -198,137 +320,539 @@ const MAX_TOKEN: usize = 64;
 const MAX_NODES: usize = 32;
 const MAX_VALUES_IN: usize = 256;
 
-fn compact_nodes(nodes: &[(NodeId, PeerAddr)]) -> Vec<u8> {
-    let mut v = Vec::new();
-    for (id, a) in nodes { v.extend_from_slice(id); v.extend_from_slice(&a.compact()); }
-    v
+#[inline]
+fn push_decimal(out: &mut Vec<u8>, n: i64) {
+    if n < 0 { out.push(b'-'); }
+    let mut m = n.unsigned_abs();
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop { i -= 1; buf[i] = b'0' + (m % 10) as u8; m /= 10; if m == 0 { break; } }
+    out.extend_from_slice(&buf[i..]);
+}
+
+#[inline]
+fn push_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    push_decimal(out, b.len() as i64);
+    out.push(b':');
+    out.extend_from_slice(b);
+}
+
+#[inline]
+fn push_int(out: &mut Vec<u8>, n: i64) {
+    out.push(b'i');
+    push_decimal(out, n);
+    out.push(b'e');
+}
+
+#[inline]
+fn push_compact_addr(out: &mut Vec<u8>, a: &PeerAddr) {
+    match a.ip {
+        Ip::V4(ip) => { out.extend_from_slice(&ip); }
+        Ip::V6(ip) => { out.extend_from_slice(&ip); }
+    }
+    out.extend_from_slice(&a.port.to_be_bytes());
+}
+
+#[inline]
+fn push_addr_bstr(out: &mut Vec<u8>, a: &PeerAddr) {
+    match a.ip {
+        Ip::V4(ip) => {
+            out.extend_from_slice(b"6:");
+            out.extend_from_slice(&ip);
+        }
+        Ip::V6(ip) => {
+            out.extend_from_slice(b"18:");
+            out.extend_from_slice(&ip);
+        }
+    }
+    out.extend_from_slice(&a.port.to_be_bytes());
+}
+
+fn push_nodes_bstr(out: &mut Vec<u8>, nodes: &[(NodeId, PeerAddr)], six: bool) {
+    let stride = if six { 38 } else { 26 };
+    push_decimal(out, (nodes.len() * stride) as i64);
+    out.push(b':');
+    for (id, a) in nodes {
+        out.extend_from_slice(id);
+        push_compact_addr(out, a);
+    }
+}
+
+#[inline]
+fn parse_addr(b: &[u8]) -> Option<PeerAddr> {
+    match b.len() {
+        6 => Some(PeerAddr {
+            ip: Ip::V4([b[0], b[1], b[2], b[3]]),
+            port: u16::from_be_bytes([b[4], b[5]]),
+        }),
+        18 => {
+            let mut ip = [0u8; 16];
+            ip.copy_from_slice(&b[..16]);
+            Some(PeerAddr {
+                ip: Ip::V6(ip),
+                port: u16::from_be_bytes([b[16], b[17]]),
+            })
+        }
+        _ => None,
+    }
 }
 
 fn parse_nodes(b: &[u8], six: bool) -> Vec<(NodeId, PeerAddr)> {
     let n = if six { 38 } else { 26 };
-    b.chunks_exact(n).take(MAX_NODES).filter_map(|c| {
-        let mut id = [0u8; 20];
-        id.copy_from_slice(&c[..20]);
-        let a = PeerAddr::parse_compact(&c[20..], six).into_iter().next()?;
-        (a.port != 0).then_some((id, a))
-    }).collect()
-}
-
-fn parse_addr(b: &[u8]) -> Option<PeerAddr> {
-    match b.len() { 6 => PeerAddr::parse_compact(b, false).into_iter().next(), 18 => PeerAddr::parse_compact(b, true).into_iter().next(), _ => None }
-}
-
-fn id20(v: Option<&Value<'_>>) -> Option<NodeId> { v?.bytes().and_then(|b| <[u8; 20]>::try_from(b).ok()) }
-
-impl Krpc {
-    /// Encodes canonically (sorted keys), the form in BEP 5's examples.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut top: BTreeMap<Vec<u8>, Item> = BTreeMap::new();
-        top.insert(b"t".to_vec(), Item::Bytes(self.t.clone()));
-        match &self.body {
-            Body::Query { id, query, want_v4, want_v6 } => {
-                let mut a: BTreeMap<Vec<u8>, Item> = BTreeMap::new();
-                a.insert(b"id".to_vec(), Item::Bytes(id.to_vec()));
-                let method: &str = match query {
-                    Query::Ping => "ping",
-                    Query::FindNode { target } => { a.insert(b"target".to_vec(), Item::Bytes(target.to_vec())); "find_node" }
-                    Query::GetPeers { info_hash } => { a.insert(b"info_hash".to_vec(), Item::Bytes(info_hash.to_vec())); "get_peers" }
-                    Query::AnnouncePeer { info_hash, port, implied_port, token } => {
-                        a.insert(b"info_hash".to_vec(), Item::Bytes(info_hash.to_vec()));
-                        a.insert(b"port".to_vec(), Item::Int(*port as i64));
-                        if *implied_port { a.insert(b"implied_port".to_vec(), Item::Int(1)); }
-                        a.insert(b"token".to_vec(), Item::Bytes(token.clone()));
-                        "announce_peer"
-                    }
-                };
-                if *want_v4 || *want_v6 {
-                    let mut w = Vec::new();
-                    if *want_v4 { w.push(Item::from("n4")); }
-                    if *want_v6 { w.push(Item::from("n6")); }
-                    a.insert(b"want".to_vec(), Item::List(w));
-                }
-                top.insert(b"y".to_vec(), "q".into());
-                top.insert(b"q".to_vec(), method.into());
-                top.insert(b"a".to_vec(), Item::Dict(a));
-            }
-            Body::Response(r) => {
-                let mut d: BTreeMap<Vec<u8>, Item> = BTreeMap::new();
-                d.insert(b"id".to_vec(), Item::Bytes(r.id.to_vec()));
-                if !r.nodes.is_empty() { d.insert(b"nodes".to_vec(), Item::Bytes(compact_nodes(&r.nodes))); }
-                if !r.nodes6.is_empty() { d.insert(b"nodes6".to_vec(), Item::Bytes(compact_nodes(&r.nodes6))); }
-                if !r.values.is_empty() { d.insert(b"values".to_vec(), Item::List(r.values.iter().map(|p| Item::Bytes(p.compact())).collect())); }
-                if let Some(t) = &r.token { d.insert(b"token".to_vec(), Item::Bytes(t.clone())); }
-                top.insert(b"y".to_vec(), "r".into());
-                top.insert(b"r".to_vec(), Item::Dict(d));
-            }
-            Body::Error { code, message } => {
-                top.insert(b"y".to_vec(), "e".into());
-                top.insert(b"e".to_vec(), Item::List(vec![Item::Int(*code), message.as_str().into()]));
-            }
+    let cap = (b.len() / n).min(MAX_NODES);
+    let mut out = Vec::with_capacity(cap);
+    for c in b.chunks_exact(n).take(MAX_NODES) {
+        let Some(a) = parse_addr(&c[20..]) else { continue };
+        if a.port != 0 {
+            let mut id = [0u8; 20];
+            id.copy_from_slice(&c[..20]);
+            out.push((id, a));
         }
-        if self.ro { top.insert(b"ro".to_vec(), Item::Int(1)); }
-        if let Some(ip) = &self.ip { top.insert(b"ip".to_vec(), Item::Bytes(ip.compact())); }
-        if let Some(v) = &self.v { top.insert(b"v".to_vec(), Item::Bytes(v.clone())); }
-        Item::Dict(top).encode()
+    }
+    out
+}
+
+#[inline]
+fn bytes20(b: &[u8]) -> Option<NodeId> { <[u8; 20]>::try_from(b).ok() }
+
+/// Single-pass zero-AST bencode cursor for strict KRPC decoding.
+struct KrpcDec<'a> {
+    input: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> KrpcDec<'a> {
+    #[inline]
+    fn peek(&self) -> Option<u8> { self.input.get(self.pos).copied() }
+
+    #[inline]
+    fn integer(&mut self, end: u8) -> Option<i64> {
+        let neg = self.peek()? == b'-';
+        if neg { self.pos += 1; }
+        let digits = self.pos;
+        let mut n: i64 = 0;
+        loop {
+            let c = self.peek()?;
+            if c == end { break; }
+            if !c.is_ascii_digit() { return None; }
+            let d = (c - b'0') as i64;
+            n = if neg {
+                n.checked_mul(10)?.checked_sub(d)?
+            } else {
+                n.checked_mul(10)?.checked_add(d)?
+            };
+            self.pos += 1;
+        }
+        let len = self.pos - digits;
+        if len == 0 || (len > 1 && self.input[digits] == b'0') || (neg && n == 0) {
+            return None;
+        }
+        self.pos += 1;
+        Some(n)
     }
 
-    /// Decodes strictly. On failure returns the transaction id (only for a query, which
-    /// deserves an error answer) and the KRPC error code to answer with.
+    #[inline]
+    fn byte_string(&mut self) -> Option<&'a [u8]> {
+        let len = self.integer(b':')?;
+        if len < 0 { return None; }
+        let len = len as usize;
+        if self.input.len() - self.pos < len { return None; }
+        let s = &self.input[self.pos..self.pos + len];
+        self.pos += len;
+        Some(s)
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > bencode::MAX_DEPTH { return None; }
+        match self.peek()? {
+            b'i' => {
+                self.pos += 1;
+                let _ = self.integer(b'e')?;
+            }
+            b'0'..=b'9' => {
+                let _ = self.byte_string()?;
+            }
+            b'l' => {
+                self.pos += 1;
+                while self.peek()? != b'e' {
+                    self.skip_value(depth + 1)?;
+                }
+                self.pos += 1;
+            }
+            b'd' => {
+                self.pos += 1;
+                while self.peek()? != b'e' {
+                    if !self.peek()?.is_ascii_digit() { return None; }
+                    let _ = self.byte_string()?;
+                    self.skip_value(depth + 1)?;
+                }
+                self.pos += 1;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn opt_bytes(&mut self, depth: usize) -> Option<Option<&'a [u8]>> {
+        if depth > bencode::MAX_DEPTH { return None; }
+        if self.peek()?.is_ascii_digit() {
+            Some(Some(self.byte_string()?))
+        } else {
+            self.skip_value(depth)?;
+            Some(None)
+        }
+    }
+
+    #[inline]
+    fn opt_int(&mut self, depth: usize) -> Option<Option<i64>> {
+        if depth > bencode::MAX_DEPTH { return None; }
+        if self.peek()? == b'i' {
+            self.pos += 1;
+            Some(Some(self.integer(b'e')?))
+        } else {
+            self.skip_value(depth)?;
+            Some(None)
+        }
+    }
+}
+
+#[derive(Default)]
+struct RawArgs<'a> {
+    seen_id: bool, id: Option<&'a [u8]>,
+    seen_target: bool, target: Option<&'a [u8]>,
+    seen_ih: bool, info_hash: Option<&'a [u8]>,
+    seen_port: bool, port: Option<i64>,
+    seen_implied: bool, implied_port: Option<i64>,
+    seen_token: bool, token: Option<&'a [u8]>,
+    seen_want: bool, want_v4: bool, want_v6: bool,
+}
+
+#[derive(Default)]
+struct RawReply<'a> {
+    seen_id: bool, id: Option<&'a [u8]>,
+    seen_nodes: bool, nodes: Option<&'a [u8]>,
+    seen_nodes6: bool, nodes6: Option<&'a [u8]>,
+    seen_values: bool, values: Vec<PeerAddr>,
+    seen_token: bool, token: Option<&'a [u8]>,
+}
+
+impl Krpc {
+    fn estimated_len(&self) -> usize {
+        let base = 40 + self.t.len() + self.v.as_ref().map_or(0, |v| 8 + v.len()) + if self.ip.is_some() { 24 } else { 0 };
+        match &self.body {
+            Body::Query { query, .. } => base + match query {
+                Query::Ping => 48,
+                Query::FindNode { .. } | Query::GetPeers { .. } => 84,
+                Query::AnnouncePeer { token, .. } => 112 + token.len(),
+            },
+            Body::Response(r) => {
+                base + 40
+                    + r.nodes.len() * 26
+                    + r.nodes6.len() * 38
+                    + r.values.len() * 22
+                    + r.token.as_ref().map_or(0, |t| 12 + t.len())
+            }
+            Body::Error { message, .. } => base + 32 + message.len(),
+        }
+    }
+
+    /// Encodes canonically (sorted keys), the form in BEP 5's examples, in a single allocation.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.estimated_len());
+        self.encode_into(&mut out);
+        out
+    }
+
+    /// Appends canonical KRPC bencode directly into `out` (zero intermediate allocations).
+    /// Top-level sorted key order: `a`, `e`, `ip`, `q`, `r`, `ro`, `t`, `v`, `y`.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.push(b'd');
+        if let Body::Query { id, query, want_v4, want_v6 } = &self.body {
+            // "a" sub-dict sorted key order: id, implied_port, info_hash, port, target, token, want
+            out.extend_from_slice(b"1:ad2:id20:");
+            out.extend_from_slice(id);
+            match query {
+                Query::Ping => {}
+                Query::FindNode { target } => {
+                    out.extend_from_slice(b"6:target20:");
+                    out.extend_from_slice(target);
+                }
+                Query::GetPeers { info_hash } => {
+                    out.extend_from_slice(b"9:info_hash20:");
+                    out.extend_from_slice(info_hash);
+                }
+                Query::AnnouncePeer { info_hash, port, implied_port, token } => {
+                    if *implied_port {
+                        out.extend_from_slice(b"12:implied_porti1e");
+                    }
+                    out.extend_from_slice(b"9:info_hash20:");
+                    out.extend_from_slice(info_hash);
+                    out.extend_from_slice(b"4:port");
+                    push_int(out, *port as i64);
+                    out.extend_from_slice(b"5:token");
+                    push_bytes(out, token);
+                }
+            }
+            if *want_v4 || *want_v6 {
+                out.extend_from_slice(b"4:wantl");
+                if *want_v4 { out.extend_from_slice(b"2:n4"); }
+                if *want_v6 { out.extend_from_slice(b"2:n6"); }
+                out.push(b'e');
+            }
+            out.push(b'e');
+        }
+        if let Body::Error { code, message } = &self.body {
+            out.extend_from_slice(b"1:el");
+            push_int(out, *code);
+            push_bytes(out, message.as_bytes());
+            out.push(b'e');
+        }
+        if let Some(ip) = &self.ip {
+            out.extend_from_slice(b"2:ip");
+            push_addr_bstr(out, ip);
+        }
+        if let Body::Query { query, .. } = &self.body {
+            match query {
+                Query::Ping => out.extend_from_slice(b"1:q4:ping"),
+                Query::FindNode { .. } => out.extend_from_slice(b"1:q9:find_node"),
+                Query::GetPeers { .. } => out.extend_from_slice(b"1:q9:get_peers"),
+                Query::AnnouncePeer { .. } => out.extend_from_slice(b"1:q13:announce_peer"),
+            }
+        }
+        if let Body::Response(r) = &self.body {
+            // "r" sub-dict sorted key order: id, nodes, nodes6, token, values
+            out.extend_from_slice(b"1:rd2:id20:");
+            out.extend_from_slice(&r.id);
+            if !r.nodes.is_empty() {
+                out.extend_from_slice(b"5:nodes");
+                push_nodes_bstr(out, &r.nodes, false);
+            }
+            if !r.nodes6.is_empty() {
+                out.extend_from_slice(b"6:nodes6");
+                push_nodes_bstr(out, &r.nodes6, true);
+            }
+            if let Some(t) = &r.token {
+                out.extend_from_slice(b"5:token");
+                push_bytes(out, t);
+            }
+            if !r.values.is_empty() {
+                out.extend_from_slice(b"6:valuesl");
+                for p in &r.values {
+                    push_addr_bstr(out, p);
+                }
+                out.push(b'e');
+            }
+            out.push(b'e');
+        }
+        if self.ro {
+            out.extend_from_slice(b"2:roi1e");
+        }
+        out.extend_from_slice(b"1:t");
+        push_bytes(out, &self.t);
+        if let Some(v) = &self.v {
+            out.extend_from_slice(b"1:v");
+            push_bytes(out, v);
+        }
+        match &self.body {
+            Body::Query { .. } => out.extend_from_slice(b"1:y1:qe"),
+            Body::Response(_) => out.extend_from_slice(b"1:y1:re"),
+            Body::Error { .. } => out.extend_from_slice(b"1:y1:ee"),
+        }
+    }
+
+    /// Decodes strictly in a single zero-AST pass. On failure returns the transaction id
+    /// (only for a query, which deserves an error answer) and the KRPC error code.
     pub fn decode(bytes: &[u8]) -> Result<Krpc, (Option<Vec<u8>>, i64)> {
-        let bad = (None, ERR_PROTOCOL);
-        if bytes.len() > MAX_PACKET { return Err(bad); }
-        let v = bencode::decode(bytes).map_err(|_| bad.clone())?;
-        v.dict().ok_or(bad.clone())?;
-        let t = v.get(b"t").and_then(|t| t.bytes()).filter(|t| t.len() <= MAX_T).ok_or(bad.clone())?.to_vec();
-        let y = v.get(b"y").and_then(|y| y.bytes()).ok_or(bad.clone())?;
-        let ro = v.get(b"ro").and_then(|r| r.int()) == Some(1);
-        let ip = v.get(b"ip").and_then(|i| i.bytes()).and_then(parse_addr);
-        let ver = v.get(b"v").and_then(|x| x.bytes()).filter(|x| x.len() <= 16).map(|x| x.to_vec());
+        let bad = || (None, ERR_PROTOCOL);
+        if bytes.len() > MAX_PACKET { return Err(bad()); }
+        let mut d = KrpcDec { input: bytes, pos: 0 };
+        if d.peek() != Some(b'd') { return Err(bad()); }
+        d.pos += 1;
+
+        let (mut seen_t, mut t_raw) = (false, None::<&[u8]>);
+        let (mut seen_y, mut y_raw) = (false, None::<&[u8]>);
+        let (mut seen_q, mut q_raw) = (false, None::<&[u8]>);
+        let (mut seen_ro, mut ro_val) = (false, None::<i64>);
+        let (mut seen_ip, mut ip_raw) = (false, None::<&[u8]>);
+        let (mut seen_v, mut v_raw) = (false, None::<&[u8]>);
+        let (mut seen_a, mut a_is_dict, mut raw_a) = (false, false, RawArgs::default());
+        let (mut seen_r, mut r_is_dict, mut raw_r) = (false, false, RawReply::default());
+        let (mut seen_e, mut err_code, mut err_msg) = (false, ERR_GENERIC, &[][..]);
+
+        while d.peek().ok_or_else(bad)? != b'e' {
+            if !d.peek().ok_or_else(bad)?.is_ascii_digit() { return Err(bad()); }
+            let key = d.byte_string().ok_or_else(bad)?;
+            match key {
+                b"t" if !seen_t => { seen_t = true; t_raw = d.opt_bytes(1).ok_or_else(bad)?; }
+                b"y" if !seen_y => { seen_y = true; y_raw = d.opt_bytes(1).ok_or_else(bad)?; }
+                b"q" if !seen_q => { seen_q = true; q_raw = d.opt_bytes(1).ok_or_else(bad)?; }
+                b"ro" if !seen_ro => { seen_ro = true; ro_val = d.opt_int(1).ok_or_else(bad)?; }
+                b"ip" if !seen_ip => { seen_ip = true; ip_raw = d.opt_bytes(1).ok_or_else(bad)?; }
+                b"v" if !seen_v => { seen_v = true; v_raw = d.opt_bytes(1).ok_or_else(bad)?; }
+                b"a" if !seen_a => {
+                    seen_a = true;
+                    if d.peek() == Some(b'd') {
+                        a_is_dict = true;
+                        d.pos += 1;
+                        while d.peek().ok_or_else(bad)? != b'e' {
+                            if !d.peek().ok_or_else(bad)?.is_ascii_digit() { return Err(bad()); }
+                            let ak = d.byte_string().ok_or_else(bad)?;
+                            match ak {
+                                b"id" if !raw_a.seen_id => { raw_a.seen_id = true; raw_a.id = d.opt_bytes(2).ok_or_else(bad)?; }
+                                b"target" if !raw_a.seen_target => { raw_a.seen_target = true; raw_a.target = d.opt_bytes(2).ok_or_else(bad)?; }
+                                b"info_hash" if !raw_a.seen_ih => { raw_a.seen_ih = true; raw_a.info_hash = d.opt_bytes(2).ok_or_else(bad)?; }
+                                b"port" if !raw_a.seen_port => { raw_a.seen_port = true; raw_a.port = d.opt_int(2).ok_or_else(bad)?; }
+                                b"implied_port" if !raw_a.seen_implied => { raw_a.seen_implied = true; raw_a.implied_port = d.opt_int(2).ok_or_else(bad)?; }
+                                b"token" if !raw_a.seen_token => { raw_a.seen_token = true; raw_a.token = d.opt_bytes(2).ok_or_else(bad)?; }
+                                b"want" if !raw_a.seen_want => {
+                                    raw_a.seen_want = true;
+                                    if d.peek() == Some(b'l') {
+                                        d.pos += 1;
+                                        let mut idx = 0usize;
+                                        while d.peek().ok_or_else(bad)? != b'e' {
+                                            if idx < 8 {
+                                                match d.opt_bytes(3).ok_or_else(bad)? {
+                                                    Some(b"n4") => raw_a.want_v4 = true,
+                                                    Some(b"n6") => raw_a.want_v6 = true,
+                                                    _ => {}
+                                                }
+                                            } else {
+                                                d.skip_value(3).ok_or_else(bad)?;
+                                            }
+                                            idx += 1;
+                                        }
+                                        d.pos += 1;
+                                    } else {
+                                        d.skip_value(2).ok_or_else(bad)?;
+                                    }
+                                }
+                                _ => { d.skip_value(2).ok_or_else(bad)?; }
+                            }
+                        }
+                        d.pos += 1;
+                    } else {
+                        d.skip_value(1).ok_or_else(bad)?;
+                    }
+                }
+                b"r" if !seen_r => {
+                    seen_r = true;
+                    if d.peek() == Some(b'd') {
+                        r_is_dict = true;
+                        d.pos += 1;
+                        while d.peek().ok_or_else(bad)? != b'e' {
+                            if !d.peek().ok_or_else(bad)?.is_ascii_digit() { return Err(bad()); }
+                            let rk = d.byte_string().ok_or_else(bad)?;
+                            match rk {
+                                b"id" if !raw_r.seen_id => { raw_r.seen_id = true; raw_r.id = d.opt_bytes(2).ok_or_else(bad)?; }
+                                b"nodes" if !raw_r.seen_nodes => { raw_r.seen_nodes = true; raw_r.nodes = d.opt_bytes(2).ok_or_else(bad)?; }
+                                b"nodes6" if !raw_r.seen_nodes6 => { raw_r.seen_nodes6 = true; raw_r.nodes6 = d.opt_bytes(2).ok_or_else(bad)?; }
+                                b"token" if !raw_r.seen_token => { raw_r.seen_token = true; raw_r.token = d.opt_bytes(2).ok_or_else(bad)?; }
+                                b"values" if !raw_r.seen_values => {
+                                    raw_r.seen_values = true;
+                                    if d.peek() == Some(b'l') {
+                                        d.pos += 1;
+                                        let mut idx = 0usize;
+                                        while d.peek().ok_or_else(bad)? != b'e' {
+                                            if idx < MAX_VALUES_IN {
+                                                if let Some(a) = d.opt_bytes(3).ok_or_else(bad)?.and_then(parse_addr) {
+                                                    if a.port != 0 && !raw_r.values.contains(&a) {
+                                                        raw_r.values.push(a);
+                                                    }
+                                                }
+                                            } else {
+                                                d.skip_value(3).ok_or_else(bad)?;
+                                            }
+                                            idx += 1;
+                                        }
+                                        d.pos += 1;
+                                    } else {
+                                        d.skip_value(2).ok_or_else(bad)?;
+                                    }
+                                }
+                                _ => { d.skip_value(2).ok_or_else(bad)?; }
+                            }
+                        }
+                        d.pos += 1;
+                    } else {
+                        d.skip_value(1).ok_or_else(bad)?;
+                    }
+                }
+                b"e" if !seen_e => {
+                    seen_e = true;
+                    if d.peek() == Some(b'l') {
+                        d.pos += 1;
+                        let mut idx = 0usize;
+                        while d.peek().ok_or_else(bad)? != b'e' {
+                            if idx == 0 {
+                                if let Some(c) = d.opt_int(2).ok_or_else(bad)? { err_code = c; }
+                            } else if idx == 1 {
+                                if let Some(m) = d.opt_bytes(2).ok_or_else(bad)? { err_msg = m; }
+                            } else {
+                                d.skip_value(2).ok_or_else(bad)?;
+                            }
+                            idx += 1;
+                        }
+                        d.pos += 1;
+                    } else {
+                        d.skip_value(1).ok_or_else(bad)?;
+                    }
+                }
+                _ => { d.skip_value(1).ok_or_else(bad)?; }
+            }
+        }
+        d.pos += 1;
+        if d.pos != bytes.len() { return Err(bad()); }
+
+        let t = t_raw.filter(|t| t.len() <= MAX_T).ok_or_else(bad)?.to_vec();
+        let y = y_raw.ok_or_else(bad)?;
+        let ro = ro_val == Some(1);
+        let ip = ip_raw.and_then(parse_addr);
+        let ver = v_raw.filter(|x| x.len() <= 16).map(|x| x.to_vec());
+
         let body = match y {
             b"q" => {
                 let qerr = |code| (Some(t.clone()), code);
-                let method = v.get(b"q").and_then(|q| q.bytes()).ok_or(qerr(ERR_PROTOCOL))?;
-                let a = v.get(b"a").filter(|a| a.dict().is_some()).ok_or(qerr(ERR_PROTOCOL))?;
-                let id = id20(a.get(b"id")).ok_or(qerr(ERR_PROTOCOL))?;
-                let (mut want_v4, mut want_v6) = (false, false);
-                for w in a.get(b"want").and_then(|w| w.list()).unwrap_or(&[]).iter().take(8) {
-                    match w.bytes() { Some(b"n4") => want_v4 = true, Some(b"n6") => want_v6 = true, _ => {} }
-                }
+                let method = q_raw.ok_or_else(|| qerr(ERR_PROTOCOL))?;
+                if !a_is_dict { return Err(qerr(ERR_PROTOCOL)); }
+                let id = raw_a.id.and_then(bytes20).ok_or_else(|| qerr(ERR_PROTOCOL))?;
                 let query = match method {
                     b"ping" => Query::Ping,
-                    b"find_node" => Query::FindNode { target: id20(a.get(b"target")).ok_or(qerr(ERR_PROTOCOL))? },
-                    b"get_peers" => Query::GetPeers { info_hash: id20(a.get(b"info_hash")).ok_or(qerr(ERR_PROTOCOL))? },
+                    b"find_node" => Query::FindNode {
+                        target: raw_a.target.and_then(bytes20).ok_or_else(|| qerr(ERR_PROTOCOL))?,
+                    },
+                    b"get_peers" => Query::GetPeers {
+                        info_hash: raw_a.info_hash.and_then(bytes20).ok_or_else(|| qerr(ERR_PROTOCOL))?,
+                    },
                     b"announce_peer" => {
-                        let info_hash = id20(a.get(b"info_hash")).ok_or(qerr(ERR_PROTOCOL))?;
-                        let implied_port = a.get(b"implied_port").and_then(|i| i.int()).is_some_and(|i| i != 0);
-                        let port = a.get(b"port").and_then(|p| p.int()).and_then(|p| u16::try_from(p).ok());
-                        let port = match (port, implied_port) { (Some(p), _) => p, (None, true) => 0, (None, false) => return Err(qerr(ERR_PROTOCOL)) };
-                        let token = a.get(b"token").and_then(|t| t.bytes()).filter(|t| t.len() <= MAX_TOKEN).ok_or(qerr(ERR_PROTOCOL))?.to_vec();
+                        let info_hash = raw_a.info_hash.and_then(bytes20).ok_or_else(|| qerr(ERR_PROTOCOL))?;
+                        let implied_port = raw_a.implied_port.is_some_and(|i| i != 0);
+                        let port = raw_a.port.and_then(|p| u16::try_from(p).ok());
+                        let port = match (port, implied_port) {
+                            (Some(p), _) => p,
+                            (None, true) => 0,
+                            (None, false) => return Err(qerr(ERR_PROTOCOL)),
+                        };
+                        let token = raw_a.token.filter(|t| t.len() <= MAX_TOKEN).ok_or_else(|| qerr(ERR_PROTOCOL))?.to_vec();
                         Query::AnnouncePeer { info_hash, port, implied_port, token }
                     }
                     _ => return Err(qerr(ERR_METHOD)),
                 };
-                Body::Query { id, query, want_v4, want_v6 }
+                Body::Query { id, query, want_v4: raw_a.want_v4, want_v6: raw_a.want_v6 }
             }
             b"r" => {
-                let r = v.get(b"r").filter(|r| r.dict().is_some()).ok_or(bad.clone())?;
-                let id = id20(r.get(b"id")).ok_or(bad.clone())?;
-                let nodes = r.get(b"nodes").and_then(|n| n.bytes()).map(|b| parse_nodes(b, false)).unwrap_or_default();
-                let nodes6 = r.get(b"nodes6").and_then(|n| n.bytes()).map(|b| parse_nodes(b, true)).unwrap_or_default();
-                let mut values = Vec::new();
-                for x in r.get(b"values").and_then(|x| x.list()).unwrap_or(&[]).iter().take(MAX_VALUES_IN) {
-                    if let Some(a) = x.bytes().and_then(parse_addr) { if a.port != 0 && !values.contains(&a) { values.push(a); } }
-                }
-                let token = r.get(b"token").and_then(|t| t.bytes()).filter(|t| t.len() <= MAX_TOKEN).map(|t| t.to_vec());
-                Body::Response(Reply { id, nodes, nodes6, values, token })
+                if !r_is_dict { return Err(bad()); }
+                let id = raw_r.id.and_then(bytes20).ok_or_else(bad)?;
+                let nodes = raw_r.nodes.map(|b| parse_nodes(b, false)).unwrap_or_default();
+                let nodes6 = raw_r.nodes6.map(|b| parse_nodes(b, true)).unwrap_or_default();
+                let token = raw_r.token.filter(|t| t.len() <= MAX_TOKEN).map(|t| t.to_vec());
+                Body::Response(Reply { id, nodes, nodes6, values: raw_r.values, token })
             }
-            b"e" => {
-                let e = v.get(b"e").and_then(|e| e.list()).unwrap_or(&[]);
-                let code = e.first().and_then(|c| c.int()).unwrap_or(ERR_GENERIC);
-                let msg = e.get(1).and_then(|m| m.bytes()).unwrap_or(b"");
-                Body::Error { code, message: String::from_utf8_lossy(&msg[..msg.len().min(256)]).into_owned() }
-            }
-            _ => return Err(bad),
+            b"e" => Body::Error {
+                code: err_code,
+                message: String::from_utf8_lossy(&err_msg[..err_msg.len().min(256)]).into_owned(),
+            },
+            _ => return Err(bad()),
         };
         Ok(Krpc { t, body, ro, ip, v: ver })
     }
@@ -363,18 +887,63 @@ struct Bucket { nodes: Vec<NodeEntry>, repl: Vec<NodeEntry>, changed: Millis }
 /// A routing table: buckets indexed by how many leading bits a node shares with our id;
 /// the last bucket holds everything closer and is the only one that splits.
 #[derive(Clone, Debug)]
-pub struct Table { own: NodeId, buckets: Vec<Bucket> }
+pub struct Table { own: NodeId, buckets: Vec<Bucket>, addrs: BTreeSet<PeerAddr>, node_count: usize }
+
+fn push_bucket_closest(bucket: &Bucket, target: &NodeId, n: usize, out: &mut Vec<(NodeId, PeerAddr)>) {
+    let start = out.len();
+    let rem = n - start;
+    if rem == 0 { return; }
+    let mut stack = [([0u8; 20], PeerAddr { ip: Ip::V4([0; 4]), port: 0 }); K];
+    let mut count = 0usize;
+    let mut overflow = Vec::new();
+    for e in &bucket.nodes {
+        if e.bad() { continue; }
+        if count < K {
+            stack[count] = (e.id, e.addr);
+        } else {
+            if overflow.is_empty() {
+                overflow.reserve(bucket.nodes.len());
+                overflow.extend_from_slice(&stack);
+            }
+            overflow.push((e.id, e.addr));
+        }
+        count += 1;
+    }
+    if count == 0 { return; }
+    if overflow.is_empty() {
+        let slice = &mut stack[..count];
+        if count > 1 {
+            slice.sort_unstable_by(|a, b| distance_cmp(target, &a.0, &b.0));
+        }
+        out.extend_from_slice(&slice[..count.min(rem)]);
+    } else {
+        if count > rem {
+            overflow.select_nth_unstable_by(rem - 1, |a, b| distance_cmp(target, &a.0, &b.0));
+            overflow.truncate(rem);
+        }
+        overflow.sort_unstable_by(|a, b| distance_cmp(target, &a.0, &b.0));
+        out.extend_from_slice(&overflow);
+    }
+}
 
 impl Table {
-    pub fn new(own: NodeId, now: Millis) -> Self { Table { own, buckets: vec![Bucket { nodes: Vec::new(), repl: Vec::new(), changed: now }] } }
+    pub fn new(own: NodeId, now: Millis) -> Self {
+        Table {
+            own,
+            buckets: vec![Bucket { nodes: Vec::new(), repl: Vec::new(), changed: now }],
+            addrs: BTreeSet::new(),
+            node_count: 0,
+        }
+    }
     pub fn own_id(&self) -> NodeId { self.own }
     /// Nodes in the table (not counting replacements).
-    pub fn len(&self) -> usize { self.buckets.iter().map(|b| b.nodes.len()).sum() }
-    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn len(&self) -> usize { self.node_count }
+    pub fn is_empty(&self) -> bool { self.node_count == 0 }
     pub fn bucket_count(&self) -> usize { self.buckets.len() }
     /// Every node.
     pub fn nodes(&self) -> impl Iterator<Item = &NodeEntry> { self.buckets.iter().flat_map(|b| b.nodes.iter()) }
 
+    #[inline]
     fn idx(&self, id: &NodeId) -> usize { common_prefix(&self.own, id).min(self.buckets.len() - 1) }
 
     /// Adds or refreshes a node. `verified`: it answered our query.
@@ -386,7 +955,7 @@ impl Table {
             if verified { e.last_reply = Some(now); e.fails = 0; e.pinged = None; self.buckets[i].changed = now; }
             return;
         }
-        if self.nodes().any(|e| e.addr == addr) { return; }
+        if self.addrs.contains(&addr) { return; }
         let entry = NodeEntry { id, addr, last_reply: verified.then_some(now), fails: 0, pinged: None };
         loop {
             let len = self.buckets.len();
@@ -396,12 +965,17 @@ impl Table {
                 b.repl.retain(|e| e.id != id);
                 b.nodes.push(entry);
                 b.changed = now;
+                self.addrs.insert(addr);
+                self.node_count += 1;
                 return;
             }
             if i == len - 1 && len < 160 { self.split(now); continue; }
             if let Some(p) = b.nodes.iter().position(|e| e.bad()) {
+                let old_addr = b.nodes[p].addr;
                 b.nodes[p] = entry;
                 b.changed = now;
+                self.addrs.remove(&old_addr);
+                self.addrs.insert(addr);
                 return;
             }
             b.repl.retain(|e| e.id != id && e.addr != addr);
@@ -429,20 +1003,65 @@ impl Table {
         let Some(p) = b.nodes.iter().position(|e| e.id == *id && e.addr == *addr) else { return };
         b.nodes[p].fails = b.nodes[p].fails.saturating_add(1);
         let f = b.nodes[p].fails;
-        if f >= 3 && !b.repl.is_empty() {
-            let r = b.repl.pop().unwrap_or_else(|| b.nodes[p].clone());
-            b.nodes[p] = r;
-        } else if f >= 5 {
+        if f >= 3 {
+            let mut promoted = None;
+            while let Some(r) = b.repl.pop() {
+                if !self.addrs.contains(&r.addr) {
+                    promoted = Some(r);
+                    break;
+                }
+            }
+            if let Some(r) = promoted {
+                let old_addr = b.nodes[p].addr;
+                let new_addr = r.addr;
+                b.nodes[p] = r;
+                self.addrs.remove(&old_addr);
+                self.addrs.insert(new_addr);
+                return;
+            }
+        }
+        if f >= 5 {
+            let old_addr = b.nodes[p].addr;
             b.nodes.remove(p);
+            self.addrs.remove(&old_addr);
+            self.node_count = self.node_count.saturating_sub(1);
         }
     }
 
-    /// Up to `n` non-bad nodes closest to `target`.
+    /// Up to `n` non-bad nodes closest to `target`, in exact XOR-distance order via
+    /// Kademlia XOR-trie bucket traversal (zero full-table scan or sort).
     pub fn closest(&self, target: &NodeId, n: usize) -> Vec<(NodeId, PeerAddr)> {
-        let mut v: Vec<(NodeId, PeerAddr)> = self.nodes().filter(|e| !e.bad()).map(|e| (e.id, e.addr)).collect();
-        v.sort_by(|a, b| distance_cmp(target, &a.0, &b.0));
-        v.truncate(n);
-        v
+        if n == 0 || self.node_count == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(n.min(self.node_count));
+        let last = self.buckets.len() - 1;
+        let mut far = [0u8; 160];
+        let mut far_len = 0usize;
+        for i in 0..last {
+            let byte = i >> 3;
+            let mask = 0x80u8 >> (i & 7);
+            if ((self.own[byte] ^ target[byte]) & mask) != 0 {
+                push_bucket_closest(&self.buckets[i], target, n, &mut out);
+                if out.len() >= n {
+                    return out;
+                }
+            } else {
+                far[far_len] = i as u8;
+                far_len += 1;
+            }
+        }
+        push_bucket_closest(&self.buckets[last], target, n, &mut out);
+        if out.len() >= n {
+            return out;
+        }
+        for &idx in far[..far_len].iter().rev() {
+            push_bucket_closest(&self.buckets[idx as usize], target, n, &mut out);
+            if out.len() >= n {
+                return out;
+            }
+        }
+        out
     }
 
     /// A random id falling in bucket `i` (for refreshes).
@@ -841,7 +1460,7 @@ impl Dht {
         let v = self.store.entry(info_hash).or_default();
         v.retain(|(p, _)| *p != peer);
         if v.len() >= MAX_PEERS_PER_TORRENT { v.remove(0); }
-        v.push((peer, now + PEER_TTL));
+        v.push((peer, now.saturating_add(PEER_TTL)));
     }
 
     fn expire_store(&mut self, now: Millis) {
@@ -874,14 +1493,19 @@ impl Dht {
     /// Timers: query timeouts, token rotation, peer expiry, pings, bucket refresh,
     /// re-bootstrap. Call about once a second.
     pub fn on_tick(&mut self, now: Millis) -> Vec<Out> {
-        let expired: Vec<u16> = self.rpcs.iter().filter(|(_, r)| now >= r.sent + RPC_TIMEOUT).map(|(k, _)| *k).collect();
+        let mut expired: Vec<u16> = Vec::new();
+        for (&k, r) in &self.rpcs {
+            if now >= r.sent.saturating_add(RPC_TIMEOUT) {
+                expired.push(k);
+            }
+        }
         for k in expired {
             let Some(rpc) = self.rpcs.remove(&k) else { continue };
             let f = fam(&rpc.to);
             if let Some(id) = rpc.id { self.tables[f].on_timeout(&id, &rpc.to); }
             if let PendKind::Lookup(lid, lf) = rpc.kind { self.lookup_reply(lid, lf, rpc.to, None, now); }
         }
-        if now >= self.secret_at + TOKEN_ROTATE {
+        if now >= self.secret_at.saturating_add(TOKEN_ROTATE) {
             self.secrets[1] = self.secrets[0];
             self.secrets[0] = self.rng.bytes::<20>();
             self.secret_at = now;
@@ -889,10 +1513,10 @@ impl Dht {
         // Ping questionable nodes, a few per tick.
         for f in 0..2 {
             if !self.enabled(f) { continue; }
-            let mut pings = Vec::new();
-            for b in self.tables[f].buckets.iter_mut() {
+            let mut pings: Vec<(NodeId, PeerAddr)> = Vec::new();
+            'outer: for b in self.tables[f].buckets.iter_mut() {
                 for e in b.nodes.iter_mut() {
-                    if pings.len() >= 4 { break; }
+                    if pings.len() >= 4 { break 'outer; }
                     let stale = e.last_reply.map_or(true, |t| now.saturating_sub(t) >= NODE_FRESH);
                     if stale && e.pinged.map_or(true, |p| now.saturating_sub(p) >= 60_000) {
                         e.pinged = Some(now);
@@ -902,7 +1526,7 @@ impl Dht {
             }
             for (id, addr) in pings { self.send_query(addr, Some(id), Query::Ping, PendKind::Ping, now); }
         }
-        if now >= self.last_maint + 60_000 {
+        if now >= self.last_maint.saturating_add(60_000) {
             self.last_maint = now;
             self.expire_store(now);
             for f in 0..2 {
@@ -915,7 +1539,7 @@ impl Dht {
                     self.tables[f].buckets[i].changed = now;
                     if !self.tables[f].is_empty() { self.start_lookup(target, false, None, false, now); }
                 }
-                if self.tables[f].len() < K && !self.routers[f].is_empty() && now >= self.last_bootstrap + 60_000 {
+                if self.tables[f].len() < K && !self.routers[f].is_empty() && now >= self.last_bootstrap.saturating_add(60_000) {
                     self.last_bootstrap = now;
                     let own = self.tables[f].own;
                     self.start_lookup(own, false, None, false, now);
