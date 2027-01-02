@@ -234,9 +234,15 @@ impl PrefillPlanner {
 
         let cap = effective_batch_tokens as u64;
         let page_tokens = cfg.kv_page_tokens as u64;
-        let est_chunks = usize::try_from(prompt_len.div_ceil(cap))
+        let steady_step = if cfg.align_kv_pages && cap > page_tokens {
+            ((cap / page_tokens) * page_tokens).max(1)
+        } else {
+            cap
+        };
+        let est_chunks = usize::try_from(prompt_len.div_ceil(steady_step))
             .map_err(|_| PrefillError::ArithmeticOverflow)?
-            .saturating_add(2);
+            .checked_add(2)
+            .ok_or(PrefillError::ArithmeticOverflow)?;
         let mut chunks = Vec::new();
         chunks.try_reserve_exact(est_chunks).map_err(|_| PrefillError::AllocationFailed)?;
         let mut cursor = start_pos;
@@ -282,7 +288,7 @@ impl PrefillPlanner {
             }
 
             let kv_page_start = cursor / page_tokens;
-            let kv_page_end = (cursor + take - 1) / page_tokens;
+            let kv_page_end = (cursor + (take - 1)) / page_tokens;
             chunks.push(PrefillChunk {
                 token_offset: offset,
                 start_pos: cursor,
@@ -314,18 +320,21 @@ impl PrefillPlanner {
 #[inline]
 fn inv_sqrt_f32(x: f32) -> f32 {
     // Fast portable sqrt via Newton-Raphson in pure core (zero libm/std dependency).
-    if x <= 0.0 {
+    if !x.is_finite() || x <= 0.0 {
         return 0.0;
     }
     let mut g = f32::from_bits((0x5f37_5a86u32).wrapping_sub(x.to_bits() >> 1));
     for _ in 0..4 {
         g = g * (1.5 - 0.5 * x * g * g);
     }
-    g
+    if g.is_finite() { g } else { 0.0 }
 }
 
 #[inline]
 fn exp_f32(x: f32) -> f32 {
+    if x.is_nan() {
+        return 0.0;
+    }
     // Range-reduced exp(x) = 2^k * exp(r) in pure core for causal softmax reference.
     let xc = x.clamp(-88.0, 88.0);
     const LN2: f32 = core::f32::consts::LN_2;
@@ -344,35 +353,291 @@ fn exp_f32(x: f32) -> f32 {
 
 /// Host reference RMSNorm across `rows` vectors of length `dim`.
 pub fn ref_rmsnorm_rows(out: &mut [f32], x: &[f32], weight: &[f32], rows: usize, dim: usize, eps: f32) {
+    if rows == 0 || dim == 0 {
+        return;
+    }
+    let Some(total) = rows.checked_mul(dim) else {
+        return;
+    };
+    if x.len() < total || out.len() < total || weight.len() < dim {
+        return;
+    }
+    let eps_safe = if eps.is_finite() && eps >= 0.0 { eps } else { 0.0 };
+    let inv_dim = 1.0 / (dim as f32);
+    let weight = &weight[..dim];
     for r in 0..rows {
-        let row = &x[r * dim..(r + 1) * dim];
+        let base = r * dim;
+        let row = &x[base..base + dim];
         let mut ss = 0.0f32;
         for &v in row {
             ss += v * v;
         }
-        let scale = inv_sqrt_f32(ss / dim as f32 + eps);
-        let dst = &mut out[r * dim..(r + 1) * dim];
-        for i in 0..dim {
-            dst[i] = row[i] * scale * weight[i];
+        let scale = inv_sqrt_f32(ss * inv_dim + eps_safe);
+        let dst = &mut out[base..base + dim];
+        for ((d, &xv), &wv) in dst.iter_mut().zip(row).zip(weight) {
+            *d = xv * scale * wv;
         }
     }
 }
 
 /// Tiled batched GEMM: `out[m, n] = a[m, k] * w^T[n, k]` where `w` is `[n, k]` row-major.
-/// Processes `a` in tiles of `tile_m` rows (16/32/64) to match GPU tensor-core tile scheduling.
+/// Processes `a` in tiles of `tile_m` rows (16/32/64) to match GPU tensor-core tile scheduling,
+/// using a 4x4 register-blocked microkernel that preserves exact `c = 0..k` summation order.
 pub fn ref_matmul_tiled(out: &mut [f32], a: &[f32], w: &[f32], m: usize, k: usize, n: usize, tile_m: usize) {
+    if m == 0 || k == 0 || n == 0 {
+        return;
+    }
+    let (Some(a_len), Some(w_len), Some(o_len)) = (m.checked_mul(k), n.checked_mul(k), m.checked_mul(n)) else {
+        return;
+    };
+    if a.len() < a_len || w.len() < w_len || out.len() < o_len {
+        return;
+    }
     let tm = tile_m.max(1);
     for t0 in (0..m).step_by(tm) {
         let t_end = (t0 + tm).min(m);
-        for row_w in 0..n {
-            let w_row = &w[row_w * k..(row_w + 1) * k];
-            for tok in t0..t_end {
-                let a_row = &a[tok * k..(tok + 1) * k];
+        let mut tok = t0;
+        // 4 tokens x 4 output rows register-blocked inner loop (exact c = 0..k order).
+        while tok + 4 <= t_end {
+            let a0 = &a[tok * k..(tok + 1) * k];
+            let a1 = &a[(tok + 1) * k..(tok + 2) * k];
+            let a2 = &a[(tok + 2) * k..(tok + 3) * k];
+            let a3 = &a[(tok + 3) * k..(tok + 4) * k];
+            let mut row_w = 0;
+            while row_w + 4 <= n {
+                let w0 = &w[row_w * k..(row_w + 1) * k];
+                let w1 = &w[(row_w + 1) * k..(row_w + 2) * k];
+                let w2 = &w[(row_w + 2) * k..(row_w + 3) * k];
+                let w3 = &w[(row_w + 3) * k..(row_w + 4) * k];
+                let mut c0 = [0.0f32; 4];
+                let mut c1 = [0.0f32; 4];
+                let mut c2 = [0.0f32; 4];
+                let mut c3 = [0.0f32; 4];
+                for c in 0..k {
+                    let av0 = a0[c];
+                    let av1 = a1[c];
+                    let av2 = a2[c];
+                    let av3 = a3[c];
+                    let wv = [w0[c], w1[c], w2[c], w3[c]];
+                    for j in 0..4 {
+                        c0[j] += av0 * wv[j];
+                        c1[j] += av1 * wv[j];
+                        c2[j] += av2 * wv[j];
+                        c3[j] += av3 * wv[j];
+                    }
+                }
+                let o0 = tok * n + row_w;
+                out[o0..o0 + 4].copy_from_slice(&c0);
+                let o1 = (tok + 1) * n + row_w;
+                out[o1..o1 + 4].copy_from_slice(&c1);
+                let o2 = (tok + 2) * n + row_w;
+                out[o2..o2 + 4].copy_from_slice(&c2);
+                let o3 = (tok + 3) * n + row_w;
+                out[o3..o3 + 4].copy_from_slice(&c3);
+                row_w += 4;
+            }
+            while row_w < n {
+                let w0 = &w[row_w * k..(row_w + 1) * k];
+                let (mut c0, mut c1, mut c2, mut c3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                for c in 0..k {
+                    let wv = w0[c];
+                    c0 += a0[c] * wv;
+                    c1 += a1[c] * wv;
+                    c2 += a2[c] * wv;
+                    c3 += a3[c] * wv;
+                }
+                out[tok * n + row_w] = c0;
+                out[(tok + 1) * n + row_w] = c1;
+                out[(tok + 2) * n + row_w] = c2;
+                out[(tok + 3) * n + row_w] = c3;
+                row_w += 1;
+            }
+            tok += 4;
+        }
+        // Remaining 1..3 tokens: 4-row weight blocking.
+        while tok < t_end {
+            let a0 = &a[tok * k..(tok + 1) * k];
+            let o_row = &mut out[tok * n..(tok + 1) * n];
+            let mut row_w = 0;
+            while row_w + 4 <= n {
+                let w0 = &w[row_w * k..(row_w + 1) * k];
+                let w1 = &w[(row_w + 1) * k..(row_w + 2) * k];
+                let w2 = &w[(row_w + 2) * k..(row_w + 3) * k];
+                let w3 = &w[(row_w + 3) * k..(row_w + 4) * k];
+                let (mut c0, mut c1, mut c2, mut c3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                for c in 0..k {
+                    let av = a0[c];
+                    c0 += av * w0[c];
+                    c1 += av * w1[c];
+                    c2 += av * w2[c];
+                    c3 += av * w3[c];
+                }
+                o_row[row_w] = c0;
+                o_row[row_w + 1] = c1;
+                o_row[row_w + 2] = c2;
+                o_row[row_w + 3] = c3;
+                row_w += 4;
+            }
+            while row_w < n {
+                let w0 = &w[row_w * k..(row_w + 1) * k];
                 let mut acc = 0.0f32;
                 for c in 0..k {
-                    acc += a_row[c] * w_row[c];
+                    acc += a0[c] * w0[c];
                 }
-                out[tok * n + row_w] = acc;
+                o_row[row_w] = acc;
+                row_w += 1;
+            }
+            tok += 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ref_causal_attention_into(
+    out: &mut [f32],
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    start_pos: usize,
+    seq_len: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    scores: &mut Vec<f32>,
+) {
+    if seq_len == 0 || heads == 0 || kv_heads == 0 || head_dim == 0 {
+        return;
+    }
+    let (Some(qd), Some(kvd), Some(max_attend)) = (
+        heads.checked_mul(head_dim),
+        kv_heads.checked_mul(head_dim),
+        start_pos.checked_add(seq_len),
+    ) else {
+        return;
+    };
+    let (Some(q_need), Some(kv_need)) = (seq_len.checked_mul(qd), max_attend.checked_mul(kvd)) else {
+        return;
+    };
+    if q.len() < q_need || out.len() < q_need || k_cache.len() < kv_need || v_cache.len() < kv_need {
+        return;
+    }
+    let scale = if scale.is_finite() { scale } else { 0.0 };
+    let group = (heads / kv_heads).max(1);
+    if scores.len() < max_attend {
+        scores.resize(max_attend, 0.0f32);
+    }
+
+    for t in 0..seq_len {
+        let pos = start_pos + t;
+        let q_tok = &q[t * qd..(t + 1) * qd];
+        let o_tok = &mut out[t * qd..(t + 1) * qd];
+        for h in 0..heads {
+            let kv_h = (h / group).min(kv_heads - 1);
+            let qh = &q_tok[h * head_dim..(h + 1) * head_dim];
+            let kv_head_off = kv_h * head_dim;
+            let attend = pos + 1;
+            let sc = &mut scores[..attend];
+            // Causal mask: strictly attend to positions 0..=pos (4-way unrolled Q.K for ILP).
+            let mut max_s = f32::NEG_INFINITY;
+            let mut any_non_finite = false;
+            let mut p = 0usize;
+            while p + 4 <= attend {
+                let k0 = &k_cache[p * kvd + kv_head_off..p * kvd + kv_head_off + head_dim];
+                let k1 = &k_cache[(p + 1) * kvd + kv_head_off..(p + 1) * kvd + kv_head_off + head_dim];
+                let k2 = &k_cache[(p + 2) * kvd + kv_head_off..(p + 2) * kvd + kv_head_off + head_dim];
+                let k3 = &k_cache[(p + 3) * kvd + kv_head_off..(p + 3) * kvd + kv_head_off + head_dim];
+                let mut dots = [0.0f32; 4];
+                for d in 0..head_dim {
+                    let qv = qh[d];
+                    dots[0] += qv * k0[d];
+                    dots[1] += qv * k1[d];
+                    dots[2] += qv * k2[d];
+                    dots[3] += qv * k3[d];
+                }
+                for j in 0..4 {
+                    let s = dots[j] * scale;
+                    if s.is_finite() {
+                        sc[p + j] = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    } else {
+                        sc[p + j] = f32::NEG_INFINITY;
+                        any_non_finite = true;
+                    }
+                }
+                p += 4;
+            }
+            while p < attend {
+                let k_base = p * kvd + kv_head_off;
+                let kh = &k_cache[k_base..k_base + head_dim];
+                let mut dot = 0.0f32;
+                for (&qv, &kv) in qh.iter().zip(kh) {
+                    dot += qv * kv;
+                }
+                let s = dot * scale;
+                if s.is_finite() {
+                    sc[p] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                } else {
+                    sc[p] = f32::NEG_INFINITY;
+                    any_non_finite = true;
+                }
+                p += 1;
+            }
+            let oh = &mut o_tok[h * head_dim..(h + 1) * head_dim];
+            oh.fill(0.0);
+            if !max_s.is_finite() {
+                continue;
+            }
+            let mut sum_e = 0.0f32;
+            if !any_non_finite {
+                for s in sc.iter_mut() {
+                    let e = exp_f32(*s - max_s);
+                    *s = e;
+                    sum_e += e;
+                }
+            } else {
+                for s in sc.iter_mut() {
+                    let e = if s.is_finite() { exp_f32(*s - max_s) } else { 0.0 };
+                    *s = e;
+                    sum_e += e;
+                }
+            }
+            let inv_sum = if sum_e > 0.0 && sum_e.is_finite() {
+                1.0 / sum_e
+            } else {
+                0.0
+            };
+            if inv_sum == 0.0 {
+                continue;
+            }
+            let mut pv = 0usize;
+            while pv + 4 <= attend {
+                let w0 = sc[pv] * inv_sum;
+                let w1 = sc[pv + 1] * inv_sum;
+                let w2 = sc[pv + 2] * inv_sum;
+                let w3 = sc[pv + 3] * inv_sum;
+                let v0 = &v_cache[pv * kvd + kv_head_off..pv * kvd + kv_head_off + head_dim];
+                let v1 = &v_cache[(pv + 1) * kvd + kv_head_off..(pv + 1) * kvd + kv_head_off + head_dim];
+                let v2 = &v_cache[(pv + 2) * kvd + kv_head_off..(pv + 2) * kvd + kv_head_off + head_dim];
+                let v3 = &v_cache[(pv + 3) * kvd + kv_head_off..(pv + 3) * kvd + kv_head_off + head_dim];
+                for d in 0..head_dim {
+                    oh[d] += w0 * v0[d] + w1 * v1[d] + w2 * v2[d] + w3 * v3[d];
+                }
+                pv += 4;
+            }
+            while pv < attend {
+                let w = sc[pv] * inv_sum;
+                let v_base = pv * kvd + kv_head_off;
+                let vh = &v_cache[v_base..v_base + head_dim];
+                for (o, &vv) in oh.iter_mut().zip(vh) {
+                    *o += w * vv;
+                }
+                pv += 1;
             }
         }
     }
@@ -393,53 +658,20 @@ pub fn ref_causal_attention(
     head_dim: usize,
     scale: f32,
 ) {
-    let qd = heads * head_dim;
-    let kvd = kv_heads * head_dim;
-    let group = (heads / kv_heads).max(1);
-    let max_attend = start_pos + seq_len;
-    let mut scores = vec![0.0f32; max_attend];
-
-    for t in 0..seq_len {
-        let pos = start_pos + t;
-        let q_tok = &q[t * qd..(t + 1) * qd];
-        let o_tok = &mut out[t * qd..(t + 1) * qd];
-        for h in 0..heads {
-            let kv_h = h / group;
-            let qh = &q_tok[h * head_dim..(h + 1) * head_dim];
-            // Causal mask: strictly attend to positions 0..=pos.
-            let mut max_s = f32::NEG_INFINITY;
-            for p in 0..=pos {
-                let kh = &k_cache[p * kvd + kv_h * head_dim..p * kvd + (kv_h + 1) * head_dim];
-                let mut dot = 0.0f32;
-                for d in 0..head_dim {
-                    dot += qh[d] * kh[d];
-                }
-                let s = dot * scale;
-                scores[p] = s;
-                if s > max_s {
-                    max_s = s;
-                }
-            }
-            let mut sum_e = 0.0f32;
-            for s in scores.iter_mut().take(pos + 1) {
-                let e = exp_f32(*s - max_s);
-                *s = e;
-                sum_e += e;
-            }
-            let inv_sum = 1.0 / sum_e;
-            let oh = &mut o_tok[h * head_dim..(h + 1) * head_dim];
-            for d in 0..head_dim {
-                oh[d] = 0.0;
-            }
-            for (p, &prob) in scores.iter().enumerate().take(pos + 1) {
-                let w = prob * inv_sum;
-                let vh = &v_cache[p * kvd + kv_h * head_dim..p * kvd + (kv_h + 1) * head_dim];
-                for d in 0..head_dim {
-                    oh[d] += w * vh[d];
-                }
-            }
-        }
-    }
+    let mut scores = Vec::new();
+    ref_causal_attention_into(
+        out,
+        q,
+        k_cache,
+        v_cache,
+        start_pos,
+        seq_len,
+        heads,
+        kv_heads,
+        head_dim,
+        scale,
+        &mut scores,
+    );
 }
 
 /// Layer weights for fused host reference batched vs sequential equivalence verification.
@@ -462,6 +694,103 @@ pub struct RefLayerWeights<'a> {
     pub down: &'a [f32],
 }
 
+struct RefLayerScratch {
+    xb: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    att: Vec<f32>,
+    xb2: Vec<f32>,
+    hb: Vec<f32>,
+    hb2: Vec<f32>,
+    scores: Vec<f32>,
+}
+
+impl RefLayerScratch {
+    fn new(max_n: usize, d: usize, qd: usize, kvd: usize, ff: usize, max_attend: usize) -> Option<Self> {
+        Some(Self {
+            xb: vec![0.0f32; max_n.checked_mul(d)?],
+            q: vec![0.0f32; max_n.checked_mul(qd)?],
+            k: vec![0.0f32; max_n.checked_mul(kvd)?],
+            v: vec![0.0f32; max_n.checked_mul(kvd)?],
+            att: vec![0.0f32; max_n.checked_mul(qd)?],
+            xb2: vec![0.0f32; max_n.checked_mul(d)?],
+            hb: vec![0.0f32; max_n.checked_mul(ff)?],
+            hb2: vec![0.0f32; max_n.checked_mul(ff)?],
+            scores: vec![0.0f32; max_attend],
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ref_layer_chunk(
+    w: &RefLayerWeights<'_>,
+    scratch: &mut RefLayerScratch,
+    x_slice: &mut [f32],
+    k_cache: &mut [f32],
+    v_cache: &mut [f32],
+    p0: usize,
+    n: usize,
+    tm: usize,
+    qd: usize,
+    kvd: usize,
+) {
+    let d = w.dim;
+    let nd = n * d;
+    let nqd = n * qd;
+    let nkvd = n * kvd;
+    let nff = n * w.ff;
+
+    let xb = &mut scratch.xb[..nd];
+    let q = &mut scratch.q[..nqd];
+    let k = &mut scratch.k[..nkvd];
+    let v = &mut scratch.v[..nkvd];
+    let att = &mut scratch.att[..nqd];
+    let xb2 = &mut scratch.xb2[..nd];
+    let hb = &mut scratch.hb[..nff];
+    let hb2 = &mut scratch.hb2[..nff];
+
+    ref_rmsnorm_rows(xb, x_slice, w.attn_norm, n, d, w.eps);
+    ref_matmul_tiled(q, xb, w.wq, n, d, qd, tm);
+    ref_matmul_tiled(k, xb, w.wk, n, d, kvd, tm);
+    ref_matmul_tiled(v, xb, w.wv, n, d, kvd, tm);
+
+    let kv_off = p0 * kvd;
+    k_cache[kv_off..kv_off + nkvd].copy_from_slice(k);
+    v_cache[kv_off..kv_off + nkvd].copy_from_slice(v);
+
+    ref_causal_attention_into(
+        att,
+        q,
+        k_cache,
+        v_cache,
+        p0,
+        n,
+        w.heads,
+        w.kv_heads,
+        w.head_dim,
+        w.attn_scale,
+        &mut scratch.scores,
+    );
+    ref_matmul_tiled(xb2, att, w.wo, n, qd, d, tm);
+    for (xi, &dx) in x_slice.iter_mut().zip(xb2.iter()) {
+        *xi += dx;
+    }
+
+    ref_rmsnorm_rows(xb, x_slice, w.ffn_norm, n, d, w.eps);
+    ref_matmul_tiled(hb, xb, w.gate, n, d, w.ff, tm);
+    ref_matmul_tiled(hb2, xb, w.up, n, d, w.ff, tm);
+    for (g, &u) in hb.iter_mut().zip(hb2.iter()) {
+        let gv = *g;
+        let silu = gv / (1.0 + exp_f32(-gv));
+        *g = silu * u;
+    }
+    ref_matmul_tiled(xb2, hb, w.down, n, w.ff, d, tm);
+    for (xi, &dx) in x_slice.iter_mut().zip(xb2.iter()) {
+        *xi += dx;
+    }
+}
+
 /// Runs one transformer layer in batched prefill tiles (`plan`) over `x: [P, dim]` starting at `start_pos`.
 pub fn ref_layer_batched(
     w: &RefLayerWeights<'_>,
@@ -470,61 +799,51 @@ pub fn ref_layer_batched(
     k_cache: &mut [f32],
     v_cache: &mut [f32],
 ) {
+    if plan.chunks.is_empty()
+        || w.dim == 0
+        || w.heads == 0
+        || w.kv_heads == 0
+        || w.head_dim == 0
+        || w.ff == 0
+    {
+        return;
+    }
     let d = w.dim;
-    let qd = w.heads * w.head_dim;
-    let kvd = w.kv_heads * w.head_dim;
+    let (Some(qd), Some(kvd)) = (w.heads.checked_mul(w.head_dim), w.kv_heads.checked_mul(w.head_dim)) else {
+        return;
+    };
+    let max_n = plan.chunks.iter().map(|c| c.token_count as usize).max().unwrap_or(0);
+    let max_attend = plan
+        .chunks
+        .iter()
+        .filter_map(|c| usize::try_from(c.start_pos).ok()?.checked_add(c.token_count as usize))
+        .max()
+        .unwrap_or(0);
+    let Some(mut scratch) = RefLayerScratch::new(max_n, d, qd, kvd, w.ff, max_attend) else {
+        return;
+    };
 
     for chunk in &plan.chunks {
         let n = chunk.token_count as usize;
+        if n == 0 {
+            continue;
+        }
         let tm = chunk.padded_tokens as usize;
-        let x_slice = &mut x[chunk.token_offset * d..(chunk.token_offset + n) * d];
-        let mut xb = vec![0.0f32; n * d];
-        let mut q = vec![0.0f32; n * qd];
-        let mut k = vec![0.0f32; n * kvd];
-        let mut v = vec![0.0f32; n * kvd];
-        let mut att = vec![0.0f32; n * qd];
-        let mut xb2 = vec![0.0f32; n * d];
-        let mut hb = vec![0.0f32; n * w.ff];
-        let mut hb2 = vec![0.0f32; n * w.ff];
-
-        ref_rmsnorm_rows(&mut xb, x_slice, w.attn_norm, n, d, w.eps);
-        ref_matmul_tiled(&mut q, &xb, w.wq, n, d, qd, tm);
-        ref_matmul_tiled(&mut k, &xb, w.wk, n, d, kvd, tm);
-        ref_matmul_tiled(&mut v, &xb, w.wv, n, d, kvd, tm);
-
-        let p0 = chunk.start_pos as usize;
-        k_cache[p0 * kvd..(p0 + n) * kvd].copy_from_slice(&k);
-        v_cache[p0 * kvd..(p0 + n) * kvd].copy_from_slice(&v);
-
-        ref_causal_attention(
-            &mut att,
-            &q,
-            k_cache,
-            v_cache,
-            p0,
-            n,
-            w.heads,
-            w.kv_heads,
-            w.head_dim,
-            w.attn_scale,
-        );
-        ref_matmul_tiled(&mut xb2, &att, w.wo, n, qd, d, tm);
-        for i in 0..n * d {
-            x_slice[i] += xb2[i];
+        let (Some(x_start), Some(x_end), Some(p0)) = (
+            chunk.token_offset.checked_mul(d),
+            chunk.token_offset.checked_add(n).and_then(|e| e.checked_mul(d)),
+            usize::try_from(chunk.start_pos).ok(),
+        ) else {
+            return;
+        };
+        let Some(kv_end) = p0.checked_add(n).and_then(|e| e.checked_mul(kvd)) else {
+            return;
+        };
+        if x_end > x.len() || kv_end > k_cache.len() || kv_end > v_cache.len() {
+            return;
         }
-
-        ref_rmsnorm_rows(&mut xb, x_slice, w.ffn_norm, n, d, w.eps);
-        ref_matmul_tiled(&mut hb, &xb, w.gate, n, d, w.ff, tm);
-        ref_matmul_tiled(&mut hb2, &xb, w.up, n, d, w.ff, tm);
-        for i in 0..n * w.ff {
-            let g = hb[i];
-            let silu = g / (1.0 + exp_f32(-g));
-            hb[i] = silu * hb2[i];
-        }
-        ref_matmul_tiled(&mut xb2, &hb, w.down, n, w.ff, d, tm);
-        for i in 0..n * d {
-            x_slice[i] += xb2[i];
-        }
+        let x_slice = &mut x[x_start..x_end];
+        ref_layer_chunk(w, &mut scratch, x_slice, k_cache, v_cache, p0, n, tm, qd, kvd);
     }
 }
 
@@ -537,26 +856,34 @@ pub fn ref_layer_sequential(
     k_cache: &mut [f32],
     v_cache: &mut [f32],
 ) {
-    let single_cfg = PrefillConfig {
-        max_batch_tokens: 1,
-        tile_align: 1,
-        kv_page_tokens: 1,
-        vram_budget: 1024,
-        scratch_bytes_per_token: 4,
-        min_tile_bytes: 4,
-        max_ctx: (start_pos + prompt_len) as u64,
-        align_kv_pages: false,
-    };
+    if prompt_len == 0
+        || w.dim == 0
+        || w.heads == 0
+        || w.kv_heads == 0
+        || w.head_dim == 0
+        || w.ff == 0
+    {
+        return;
+    }
     let d = w.dim;
+    let (Some(qd), Some(kvd), Some(max_attend)) = (
+        w.heads.checked_mul(w.head_dim),
+        w.kv_heads.checked_mul(w.head_dim),
+        start_pos.checked_add(prompt_len),
+    ) else {
+        return;
+    };
+    let (Some(x_need), Some(kv_need)) = (prompt_len.checked_mul(d), max_attend.checked_mul(kvd)) else {
+        return;
+    };
+    if x.len() < x_need || k_cache.len() < kv_need || v_cache.len() < kv_need {
+        return;
+    }
+    let Some(mut scratch) = RefLayerScratch::new(1, d, qd, kvd, w.ff, max_attend) else {
+        return;
+    };
     for i in 0..prompt_len {
-        let plan = PrefillPlanner::plan(&single_cfg, (start_pos + i) as u64, 1)
-            .expect("single-token decode plan cannot fail");
-        ref_layer_batched(
-            w,
-            &plan,
-            &mut x[i * d..(i + 1) * d],
-            k_cache,
-            v_cache,
-        );
+        let x_slice = &mut x[i * d..(i + 1) * d];
+        ref_layer_chunk(w, &mut scratch, x_slice, k_cache, v_cache, start_pos + i, 1, 1, qd, kvd);
     }
 }

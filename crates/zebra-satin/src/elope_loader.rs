@@ -66,6 +66,159 @@ pub struct ElopeLoadStats {
     pub unsupported_hw_fallbacks: u64,
 }
 
+/// Validates inputs and computes the segment plan shape without allocating.
+#[derive(Clone, Copy, Debug)]
+enum TransferPlanKind {
+    Empty,
+    Single(TransferSegment),
+    Split {
+        file_offset: u64,
+        head_len: u64,
+        whole_body: u64,
+        tail_len: u64,
+        max_chunk_bytes: u64,
+        segment_count: usize,
+    },
+}
+
+fn classify_tensor_transfer(
+    file_offset: u64,
+    byte_len: u64,
+    vram_va: u64,
+    max_chunk_bytes: u64,
+    hardware_supported: bool,
+) -> Result<TransferPlanKind, String> {
+    if max_chunk_bytes == 0 || max_chunk_bytes > SLOT_MAX || max_chunk_bytes % BLOCK != 0 {
+        return Err(format!(
+            "invalid Elope max_chunk_bytes={max_chunk_bytes} (expected multiple of {BLOCK} in 1..={SLOT_MAX})"
+        ));
+    }
+    if byte_len == 0 {
+        return Ok(TransferPlanKind::Empty);
+    }
+    file_offset
+        .checked_add(byte_len)
+        .ok_or_else(|| "tensor file range u64 overflow".to_string())?;
+    vram_va
+        .checked_add(byte_len)
+        .ok_or_else(|| "tensor VRAM range u64 overflow".to_string())?;
+
+    if !hardware_supported {
+        return Ok(TransferPlanKind::Single(TransferSegment {
+            file_offset,
+            vram_offset: 0,
+            len: byte_len,
+            route: TransferRoute::CopyStaging(FallbackReason::UnsupportedHardware),
+        }));
+    }
+
+    if vram_va % 16 != 0 {
+        return Ok(TransferPlanKind::Single(TransferSegment {
+            file_offset,
+            vram_offset: 0,
+            len: byte_len,
+            route: TransferRoute::CopyStaging(FallbackReason::UnalignedTarget),
+        }));
+    }
+
+    let head_len = if file_offset % BLOCK == 0 {
+        0
+    } else {
+        (BLOCK - (file_offset % BLOCK)).min(byte_len)
+    };
+
+    let body_total = byte_len - head_len;
+    // `Elope::load` and `copy.comp` storage buffers require 16-byte `Root` alignment and `offset % BLOCK == 0`.
+    let body_vram_va = vram_va
+        .checked_add(head_len)
+        .ok_or_else(|| "tensor VRAM body offset overflow".to_string())?;
+    if body_total < BLOCK || body_vram_va % 16 != 0 {
+        let reason = if head_len > 0 && body_vram_va % 16 != 0 {
+            FallbackReason::UnalignedTarget
+        } else if head_len > 0 {
+            FallbackReason::UnalignedSource
+        } else {
+            FallbackReason::SubBlockTail
+        };
+        return Ok(TransferPlanKind::Single(TransferSegment {
+            file_offset,
+            vram_offset: 0,
+            len: byte_len,
+            route: TransferRoute::CopyStaging(reason),
+        }));
+    }
+
+    let whole_body = body_total & !(BLOCK - 1);
+    let tail_len = body_total - whole_body;
+    let body_chunks = whole_body.div_ceil(max_chunk_bytes);
+    let total_chunks_u64 = body_chunks
+        .checked_add(u64::from(head_len > 0))
+        .and_then(|n| n.checked_add(u64::from(tail_len > 0)))
+        .ok_or_else(|| "transfer segment count overflow".to_string())?;
+    let segment_count = usize::try_from(total_chunks_u64)
+        .map_err(|_| "transfer segment count exceeds addressable usize".to_string())?;
+
+    Ok(TransferPlanKind::Split {
+        file_offset,
+        head_len,
+        whole_body,
+        tail_len,
+        max_chunk_bytes,
+        segment_count,
+    })
+}
+
+/// Visits every planned [`TransferSegment`] in order with zero heap allocations.
+fn visit_transfer_segments<F>(kind: TransferPlanKind, mut visit: F) -> Result<(), String>
+where
+    F: FnMut(TransferSegment) -> Result<(), String>,
+{
+    match kind {
+        TransferPlanKind::Empty => Ok(()),
+        TransferPlanKind::Single(seg) => visit(seg),
+        TransferPlanKind::Split {
+            file_offset,
+            head_len,
+            whole_body,
+            tail_len,
+            max_chunk_bytes,
+            ..
+        } => {
+            if head_len > 0 {
+                visit(TransferSegment {
+                    file_offset,
+                    vram_offset: 0,
+                    len: head_len,
+                    route: TransferRoute::CopyStaging(FallbackReason::UnalignedSource),
+                })?;
+            }
+
+            let body_file_base = file_offset + head_len;
+            let mut done = 0u64;
+            while done < whole_body {
+                let take = (whole_body - done).min(max_chunk_bytes);
+                visit(TransferSegment {
+                    file_offset: body_file_base + done,
+                    vram_offset: head_len + done,
+                    len: take,
+                    route: TransferRoute::ElopeDirect,
+                })?;
+                done += take;
+            }
+
+            if tail_len > 0 {
+                visit(TransferSegment {
+                    file_offset: body_file_base + whole_body,
+                    vram_offset: head_len + whole_body,
+                    len: tail_len,
+                    route: TransferRoute::CopyStaging(FallbackReason::SubBlockTail),
+                })?;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Plans how `[file_offset, file_offset + byte_len)` targeting `vram_va` is streamed
 /// through `Elope` (16/32 MiB aligned chunks) and `copy.comp` fallback segments.
 pub fn plan_tensor_transfer(
@@ -93,97 +246,26 @@ pub fn plan_tensor_transfer_bytes(
     max_chunk_bytes: u64,
     hardware_supported: bool,
 ) -> Result<Vec<TransferSegment>, String> {
-    if max_chunk_bytes == 0 || max_chunk_bytes > SLOT_MAX || max_chunk_bytes % BLOCK != 0 {
-        return Err(format!(
-            "invalid Elope max_chunk_bytes={max_chunk_bytes} (expected multiple of {BLOCK} in 1..={SLOT_MAX})"
-        ));
-    }
-    if byte_len == 0 {
-        return Ok(Vec::new());
-    }
-    file_offset
-        .checked_add(byte_len)
-        .ok_or_else(|| "tensor file range u64 overflow".to_string())?;
-    vram_va
-        .checked_add(byte_len)
-        .ok_or_else(|| "tensor VRAM range u64 overflow".to_string())?;
-
-    if !hardware_supported {
-        return Ok(vec![TransferSegment {
-            file_offset,
-            vram_offset: 0,
-            len: byte_len,
-            route: TransferRoute::CopyStaging(FallbackReason::UnsupportedHardware),
-        }]);
-    }
-
-    if vram_va % 16 != 0 {
-        return Ok(vec![TransferSegment {
-            file_offset,
-            vram_offset: 0,
-            len: byte_len,
-            route: TransferRoute::CopyStaging(FallbackReason::UnalignedTarget),
-        }]);
-    }
-
-    let mut segments = Vec::new();
-    let head_len = if file_offset % BLOCK == 0 {
-        0
-    } else {
-        (BLOCK - (file_offset % BLOCK)).min(byte_len)
+    let kind = classify_tensor_transfer(
+        file_offset,
+        byte_len,
+        vram_va,
+        max_chunk_bytes,
+        hardware_supported,
+    )?;
+    let cap = match kind {
+        TransferPlanKind::Empty => return Ok(Vec::new()),
+        TransferPlanKind::Single(_) => 1,
+        TransferPlanKind::Split { segment_count, .. } => segment_count,
     };
-
-    let body_total = byte_len - head_len;
-    // `Elope::load` and `copy.comp` storage buffers require 16-byte `Root` alignment and `offset % BLOCK == 0`.
-    if body_total < BLOCK || (vram_va + head_len) % 16 != 0 {
-        let reason = if head_len > 0 && (vram_va + head_len) % 16 != 0 {
-            FallbackReason::UnalignedTarget
-        } else if head_len > 0 {
-            FallbackReason::UnalignedSource
-        } else {
-            FallbackReason::SubBlockTail
-        };
-        segments.push(TransferSegment {
-            file_offset,
-            vram_offset: 0,
-            len: byte_len,
-            route: TransferRoute::CopyStaging(reason),
-        });
-        return Ok(segments);
-    }
-
-    if head_len > 0 {
-        segments.push(TransferSegment {
-            file_offset,
-            vram_offset: 0,
-            len: head_len,
-            route: TransferRoute::CopyStaging(FallbackReason::UnalignedSource),
-        });
-    }
-
-    let whole_body = body_total & !(BLOCK - 1);
-    let mut done = 0u64;
-    while done < whole_body {
-        let take = (whole_body - done).min(max_chunk_bytes);
-        segments.push(TransferSegment {
-            file_offset: file_offset + head_len + done,
-            vram_offset: head_len + done,
-            len: take,
-            route: TransferRoute::ElopeDirect,
-        });
-        done += take;
-    }
-
-    let tail_len = body_total - whole_body;
-    if tail_len > 0 {
-        segments.push(TransferSegment {
-            file_offset: file_offset + head_len + whole_body,
-            vram_offset: head_len + whole_body,
-            len: tail_len,
-            route: TransferRoute::CopyStaging(FallbackReason::SubBlockTail),
-        });
-    }
-
+    let mut segments = Vec::new();
+    segments
+        .try_reserve_exact(cap)
+        .map_err(|_| format!("failed to allocate transfer plan for {cap} segments"))?;
+    visit_transfer_segments(kind, |seg| {
+        segments.push(seg);
+        Ok(())
+    })?;
     Ok(segments)
 }
 
@@ -274,6 +356,9 @@ impl ElopeWeightLoader {
         if byte_len == 0 {
             return Ok(());
         }
+        dst.va
+            .checked_add(dst.bytes)
+            .ok_or_else(|| "VRAM destination buffer VA range overflow".to_string())?;
         let padded_len = byte_len
             .checked_next_multiple_of(4)
             .ok_or_else(|| "tensor byte_len u64 overflow".to_string())?;
@@ -286,10 +371,10 @@ impl ElopeWeightLoader {
 
         let hw_ok = self.elope.is_some() && source.is_some() && file_offset.is_some();
         let f_off = file_offset.unwrap_or(0);
-        let plan =
-            plan_tensor_transfer_bytes(f_off, byte_len, dst.va, self.max_chunk_bytes, hw_ok)?;
+        let plan_kind =
+            classify_tensor_transfer(f_off, byte_len, dst.va, self.max_chunk_bytes, hw_ok)?;
 
-        for seg in plan {
+        visit_transfer_segments(plan_kind, |seg| {
             let seg_padded = seg
                 .len
                 .checked_next_multiple_of(4)
@@ -304,13 +389,24 @@ impl ElopeWeightLoader {
                     dst.bytes
                 ));
             }
-            let start = seg.vram_offset as usize;
-            let end = start + seg.len as usize;
+            let seg_va = dst
+                .va
+                .checked_add(seg.vram_offset)
+                .ok_or_else(|| "segment VRAM VA overflow".to_string())?;
+            let start = usize::try_from(seg.vram_offset)
+                .map_err(|_| "segment host start offset overflow".to_string())?;
+            let seg_len_usize = usize::try_from(seg.len)
+                .map_err(|_| "segment host length overflow".to_string())?;
+            let end = start
+                .checked_add(seg_len_usize)
+                .ok_or_else(|| "segment host end offset overflow".to_string())?;
+            let seg_bytes = bytes
+                .get(start..end)
+                .ok_or_else(|| "segment host slice out of bounds".to_string())?;
             let seg_dst = Buffer {
-                va: dst.va + seg.vram_offset,
+                va: seg_va,
                 bytes: seg_padded,
             };
-            let seg_bytes = &bytes[start..end];
 
             match seg.route {
                 TransferRoute::ElopeDirect => {
@@ -322,10 +418,12 @@ impl ElopeWeightLoader {
                     };
                     match res {
                         Ok(_report) => {
-                            self.stats.elope_chunks += 1;
-                            self.stats.elope_bytes += seg.len;
-                            self.stats.extra_cpu_copies_avoided +=
-                                seg.len.div_ceil(self.staging_bytes);
+                            self.stats.elope_chunks = self.stats.elope_chunks.saturating_add(1);
+                            self.stats.elope_bytes = self.stats.elope_bytes.saturating_add(seg.len);
+                            self.stats.extra_cpu_copies_avoided = self
+                                .stats
+                                .extra_cpu_copies_avoided
+                                .saturating_add(seg.len.div_ceil(self.staging_bytes));
                         }
                         Err(err) => {
                             // Propagate GPU faults immediately; do not attempt fallback on a broken GPU.
@@ -336,40 +434,46 @@ impl ElopeWeightLoader {
                                     ));
                                 }
                                 ElopeError::Corrupt { .. } => {
-                                    self.stats.checksum_fallbacks += 1;
+                                    self.stats.checksum_fallbacks =
+                                        self.stats.checksum_fallbacks.saturating_add(1);
                                 }
                                 ElopeError::Read { .. } | ElopeError::Short { .. } => {
-                                    self.stats.read_fallbacks += 1;
+                                    self.stats.read_fallbacks =
+                                        self.stats.read_fallbacks.saturating_add(1);
                                 }
                                 ElopeError::Layout => {
-                                    self.stats.alignment_fallbacks += 1;
+                                    self.stats.alignment_fallbacks =
+                                        self.stats.alignment_fallbacks.saturating_add(1);
                                 }
                             }
                             fallback_copy(dev, seg_dst, seg_bytes)?;
-                            self.stats.fallback_bytes += seg.len;
+                            self.stats.fallback_bytes =
+                                self.stats.fallback_bytes.saturating_add(seg.len);
                         }
                     }
                 }
                 TransferRoute::CopyStaging(reason) => {
                     match reason {
                         FallbackReason::UnsupportedHardware => {
-                            self.stats.unsupported_hw_fallbacks += 1;
+                            self.stats.unsupported_hw_fallbacks =
+                                self.stats.unsupported_hw_fallbacks.saturating_add(1);
                         }
                         FallbackReason::UnalignedSource
                         | FallbackReason::UnalignedTarget
                         | FallbackReason::SubBlockTail => {
-                            self.stats.alignment_fallbacks += 1;
+                            self.stats.alignment_fallbacks =
+                                self.stats.alignment_fallbacks.saturating_add(1);
                         }
                         FallbackReason::ChecksumMismatch => {
-                            self.stats.checksum_fallbacks += 1;
+                            self.stats.checksum_fallbacks =
+                                self.stats.checksum_fallbacks.saturating_add(1);
                         }
                     }
                     fallback_copy(dev, seg_dst, seg_bytes)?;
-                    self.stats.fallback_bytes += seg.len;
+                    self.stats.fallback_bytes = self.stats.fallback_bytes.saturating_add(seg.len);
                 }
             }
-        }
-
-        Ok(())
+            Ok(())
+        })
     }
 }
