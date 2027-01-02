@@ -609,14 +609,7 @@ impl MairEl1Config {
     /// Encodes the full 64-bit `MAIR_EL1` register value.
     #[inline]
     pub const fn encode(&self) -> u64 {
-        (self.attrs[0] as u64)
-            | ((self.attrs[1] as u64) << 8)
-            | ((self.attrs[2] as u64) << 16)
-            | ((self.attrs[3] as u64) << 24)
-            | ((self.attrs[4] as u64) << 32)
-            | ((self.attrs[5] as u64) << 40)
-            | ((self.attrs[6] as u64) << 48)
-            | ((self.attrs[7] as u64) << 56)
+        u64::from_le_bytes(self.attrs)
     }
 }
 
@@ -919,16 +912,20 @@ pub struct TranslationDetail {
 }
 
 /// A single 4 KiB-aligned 512-entry ARMv8-A translation table (L0, L1, L2, or L3).
+///
+/// Exact 4096-byte size and 64-byte cache-line alignment so consecutive pool
+/// tables never straddle cache lines or OS pages; physical address is computed
+/// directly from `pool_pa_base + (idx << 12)` without extra memory reads.
 #[derive(Debug, Clone)]
+#[repr(align(64))]
 struct TranslationTable {
-    phys_addr: u64,
     entries: [PageTableEntry; ENTRIES_PER_TABLE],
 }
 
 impl TranslationTable {
-    fn new(phys_addr: u64) -> Self {
+    #[inline]
+    const fn new() -> Self {
         Self {
-            phys_addr,
             entries: [PageTableEntry::INVALID; ENTRIES_PER_TABLE],
         }
     }
@@ -962,6 +959,7 @@ pub struct Aarch64AddressSpace {
     ttbr1_root_idx: usize,
     pending_tlbi: Vec<TlbiOp>,
     pending_has_global_kernel: bool,
+    pending_overflowed: bool,
     coalesce_threshold: usize,
 }
 
@@ -983,10 +981,10 @@ impl Aarch64AddressSpace {
         mair: MairEl1Config,
         pool_pa_base: u64,
     ) -> Self {
-        let aligned_base = pool_pa_base & !PAGE_OFFSET_MASK_4K;
+        let aligned_base = pool_pa_base & DESC_OA_4K_MASK;
         let mut tables = Vec::with_capacity(8);
-        tables.push(TranslationTable::new(aligned_base));
-        tables.push(TranslationTable::new(aligned_base + PAGE_SIZE_4K));
+        tables.push(TranslationTable::new());
+        tables.push(TranslationTable::new());
 
         Self {
             asid,
@@ -998,6 +996,7 @@ impl Aarch64AddressSpace {
             ttbr1_root_idx: 1,
             pending_tlbi: Vec::new(),
             pending_has_global_kernel: false,
+            pending_overflowed: false,
             coalesce_threshold: DEFAULT_TLBI_VA_COALESCE_THRESHOLD,
         }
     }
@@ -1020,16 +1019,21 @@ impl Aarch64AddressSpace {
         self.mair
     }
 
+    #[inline(always)]
+    const fn table_pa(&self, idx: usize) -> u64 {
+        self.pool_pa_base.wrapping_add((idx as u64) << 12)
+    }
+
     /// Returns the physical address of the `TTBR0_EL1` L0 root table.
     #[inline]
     pub fn ttbr0_root_pa(&self) -> u64 {
-        self.tables[self.ttbr0_root_idx].phys_addr
+        self.table_pa(self.ttbr0_root_idx)
     }
 
     /// Returns the physical address of the `TTBR1_EL1` L0 root table.
     #[inline]
     pub fn ttbr1_root_pa(&self) -> u64 {
-        self.tables[self.ttbr1_root_idx].phys_addr
+        self.table_pa(self.ttbr1_root_idx)
     }
 
     /// Encodes `TTBR0_EL1`: `ASID[63:48] | BADDR[47:12]`.
@@ -1053,28 +1057,29 @@ impl Aarch64AddressSpace {
     /// Allocates a new zeroed 4 KiB translation table from the internal pool.
     fn alloc_table(&mut self) -> Result<(usize, u64), MapError> {
         let idx = self.tables.len();
+        let offset = (idx as u64)
+            .checked_mul(PAGE_SIZE_4K)
+            .ok_or(MapError::PhysicalAddressOutOfRange)?;
         let pa = self
             .pool_pa_base
-            .checked_add((idx as u64).saturating_mul(PAGE_SIZE_4K))
+            .checked_add(offset)
             .ok_or(MapError::PhysicalAddressOutOfRange)?;
         if pa >= MAX_PA_48BIT {
             return Err(MapError::PhysicalAddressOutOfRange);
         }
-        self.tables.push(TranslationTable::new(pa));
+        self.tables.push(TranslationTable::new());
         Ok((idx, pa))
     }
 
     /// Resolves a table's pool index from its 4 KiB-aligned physical address.
+    #[inline(always)]
     fn table_index_from_pa(&self, pa: u64) -> Option<usize> {
-        if pa < self.pool_pa_base {
-            return None;
-        }
-        let offset = pa - self.pool_pa_base;
+        let offset = pa.checked_sub(self.pool_pa_base)?;
         if (offset & PAGE_OFFSET_MASK_4K) != 0 {
             return None;
         }
-        let idx = (offset / PAGE_SIZE_4K) as usize;
-        if idx < self.tables.len() && self.tables[idx].phys_addr == pa {
+        let idx = (offset >> 12) as usize;
+        if idx < self.tables.len() {
             Some(idx)
         } else {
             None
@@ -1082,15 +1087,15 @@ impl Aarch64AddressSpace {
     }
 
     /// Ensures a next-level table exists at `table_idx[slot]`, allocating one if empty.
+    #[inline]
     fn ensure_next_table(&mut self, table_idx: usize, slot: usize) -> Result<usize, MapError> {
         let existing = self.tables[table_idx].entries[slot];
         if existing.is_valid() {
             if existing.is_block() {
                 return Err(MapError::BlockEntryConflict);
             }
-            let child_pa = existing.output_addr_4k();
             return self
-                .table_index_from_pa(child_pa)
+                .table_index_from_pa(existing.output_addr_4k())
                 .ok_or(MapError::NotMapped);
         }
         let (child_idx, child_pa) = self.alloc_table()?;
@@ -1102,7 +1107,7 @@ impl Aarch64AddressSpace {
     /// Maps a 4 KiB virtual page `va` -> `pa` with strict W^X and canonical validation.
     pub fn map_4k(&mut self, va: u64, pa: u64, flags: MapFlags) -> Result<PageTableEntry, MapError> {
         let region = classify_va(va).ok_or(MapError::NonCanonicalAddress)?;
-        if (va & PAGE_OFFSET_MASK_4K) != 0 || (pa & PAGE_OFFSET_MASK_4K) != 0 {
+        if ((va | pa) & PAGE_OFFSET_MASK_4K) != 0 {
             return Err(MapError::MisalignedAddress);
         }
         if region == VaRegion::KernelHigh && flags.perms.is_user_accessible() {
@@ -1111,7 +1116,7 @@ impl Aarch64AddressSpace {
 
         let non_global = region == VaRegion::UserLow;
         let leaf = PageTableEntry::new_page_4k(pa, flags, non_global)?;
-        leaf.validate_wx()?;
+        debug_assert!(leaf.validate_wx().is_ok());
 
         let (l0_i, l1_i, l2_i, l3_i) = va_indices(va);
         let root_idx = match region {
@@ -1123,12 +1128,169 @@ impl Aarch64AddressSpace {
         let l2_idx = self.ensure_next_table(l1_idx, l1_i)?;
         let l3_idx = self.ensure_next_table(l2_idx, l2_i)?;
 
-        if self.tables[l3_idx].entries[l3_i].is_valid() {
+        let slot = &mut self.tables[l3_idx].entries[l3_i];
+        if slot.is_valid() {
             return Err(MapError::AlreadyMapped);
         }
 
-        self.tables[l3_idx].entries[l3_i] = leaf;
+        *slot = leaf;
         Ok(leaf)
+    }
+
+    /// Maps a contiguous range of `page_count` 4 KiB pages starting at `start_va` -> `start_pa`.
+    ///
+    /// Amortizes L0/L1/L2 traversal and W^X/canonical/bounds validation once per 2 MiB L3
+    /// table chunk. Atomic on error: if any page conflicts with an existing mapping or
+    /// 2 MiB block, no mappings from this call are left behind.
+    pub fn map_4k_range(
+        &mut self,
+        start_va: u64,
+        start_pa: u64,
+        page_count: usize,
+        flags: MapFlags,
+    ) -> Result<usize, MapError> {
+        if page_count == 0 {
+            return Ok(0);
+        }
+        let region = classify_va(start_va).ok_or(MapError::NonCanonicalAddress)?;
+        if ((start_va | start_pa) & PAGE_OFFSET_MASK_4K) != 0 {
+            return Err(MapError::MisalignedAddress);
+        }
+        if region == VaRegion::KernelHigh && flags.perms.is_user_accessible() {
+            return Err(MapError::UserMappingInKernelHalf);
+        }
+
+        let span_bytes = ((page_count - 1) as u64)
+            .checked_mul(PAGE_SIZE_4K)
+            .ok_or(MapError::NonCanonicalAddress)?;
+        let last_va = start_va
+            .checked_add(span_bytes)
+            .ok_or(MapError::NonCanonicalAddress)?;
+        if classify_va(last_va) != Some(region) {
+            return Err(MapError::NonCanonicalAddress);
+        }
+        let last_pa = start_pa
+            .checked_add(span_bytes)
+            .ok_or(MapError::PhysicalAddressOutOfRange)?;
+        if last_pa >= MAX_PA_48BIT {
+            return Err(MapError::PhysicalAddressOutOfRange);
+        }
+
+        let non_global = region == VaRegion::UserLow;
+        let base_leaf = PageTableEntry::new_page_4k(0, flags, non_global)?;
+        debug_assert!(base_leaf.validate_wx().is_ok());
+        let base_raw = base_leaf.raw();
+
+        let root_idx = match region {
+            VaRegion::UserLow => self.ttbr0_root_idx,
+            VaRegion::KernelHigh => self.ttbr1_root_idx,
+        };
+
+        // Pre-validate against existing mappings / L2 block conflicts so errors are atomic.
+        {
+            let mut rem = page_count;
+            let mut cur_va = start_va;
+            while rem > 0 {
+                let (l0_i, l1_i, l2_i, l3_start) = va_indices(cur_va);
+                let chunk = rem.min(ENTRIES_PER_TABLE - l3_start);
+                let l0_e = self.tables[root_idx].entries[l0_i];
+                if l0_e.is_table_or_page() {
+                    if let Some(l1_idx) = self.table_index_from_pa(l0_e.output_addr_4k()) {
+                        let l1_e = self.tables[l1_idx].entries[l1_i];
+                        if l1_e.is_table_or_page() {
+                            if let Some(l2_idx) = self.table_index_from_pa(l1_e.output_addr_4k()) {
+                                let l2_e = self.tables[l2_idx].entries[l2_i];
+                                if l2_e.is_valid() {
+                                    if l2_e.is_block() {
+                                        return Err(MapError::BlockEntryConflict);
+                                    }
+                                    if let Some(l3_idx) =
+                                        self.table_index_from_pa(l2_e.output_addr_4k())
+                                    {
+                                        let entries = &self.tables[l3_idx].entries
+                                            [l3_start..l3_start + chunk];
+                                        if entries.iter().any(|e| e.is_valid()) {
+                                            return Err(MapError::AlreadyMapped);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                cur_va = cur_va.wrapping_add((chunk as u64) << 12);
+                rem -= chunk;
+            }
+        }
+
+        // Write contiguous L3 slices chunk-by-chunk (1 L0/L1/L2 walk per 512 pages).
+        let mut mapped = 0usize;
+        let mut cur_va = start_va;
+        let mut cur_pa = start_pa;
+        while mapped < page_count {
+            let (l0_i, l1_i, l2_i, l3_start) = va_indices(cur_va);
+            let chunk = (page_count - mapped).min(ENTRIES_PER_TABLE - l3_start);
+            let l1_idx = match self.ensure_next_table(root_idx, l0_i) {
+                Ok(i) => i,
+                Err(e) => {
+                    self.rollback_4k_range(start_va, mapped);
+                    return Err(e);
+                }
+            };
+            let l2_idx = match self.ensure_next_table(l1_idx, l1_i) {
+                Ok(i) => i,
+                Err(e) => {
+                    self.rollback_4k_range(start_va, mapped);
+                    return Err(e);
+                }
+            };
+            let l3_idx = match self.ensure_next_table(l2_idx, l2_i) {
+                Ok(i) => i,
+                Err(e) => {
+                    self.rollback_4k_range(start_va, mapped);
+                    return Err(e);
+                }
+            };
+
+            let entries = &mut self.tables[l3_idx].entries[l3_start..l3_start + chunk];
+            for slot in entries.iter_mut() {
+                *slot = PageTableEntry(base_raw | cur_pa);
+                cur_pa += PAGE_SIZE_4K;
+            }
+            cur_va = cur_va.wrapping_add((chunk as u64) << 12);
+            mapped += chunk;
+        }
+
+        Ok(page_count)
+    }
+
+    fn rollback_4k_range(&mut self, start_va: u64, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let Some(region) = classify_va(start_va) else {
+            return;
+        };
+        let root_idx = match region {
+            VaRegion::UserLow => self.ttbr0_root_idx,
+            VaRegion::KernelHigh => self.ttbr1_root_idx,
+        };
+        let mut rem = count;
+        let mut cur_va = start_va;
+        while rem > 0 {
+            let (l0_i, l1_i, l2_i, l3_start) = va_indices(cur_va);
+            let chunk = rem.min(ENTRIES_PER_TABLE - l3_start);
+            if let Some(l1_idx) = self.table_index_from_pa(self.tables[root_idx].entries[l0_i].output_addr_4k()) {
+                if let Some(l2_idx) = self.table_index_from_pa(self.tables[l1_idx].entries[l1_i].output_addr_4k()) {
+                    if let Some(l3_idx) = self.table_index_from_pa(self.tables[l2_idx].entries[l2_i].output_addr_4k()) {
+                        self.tables[l3_idx].entries[l3_start..l3_start + chunk]
+                            .fill(PageTableEntry::INVALID);
+                    }
+                }
+            }
+            cur_va = cur_va.wrapping_add((chunk as u64) << 12);
+            rem -= chunk;
+        }
     }
 
     /// Maps a 2 MiB Level-2 block `va` -> `pa` with strict W^X and canonical validation.
@@ -1139,7 +1301,7 @@ impl Aarch64AddressSpace {
         flags: MapFlags,
     ) -> Result<PageTableEntry, MapError> {
         let region = classify_va(va).ok_or(MapError::NonCanonicalAddress)?;
-        if (va & BLOCK_OFFSET_MASK_2M) != 0 || (pa & BLOCK_OFFSET_MASK_2M) != 0 {
+        if ((va | pa) & BLOCK_OFFSET_MASK_2M) != 0 {
             return Err(MapError::MisalignedAddress);
         }
         if region == VaRegion::KernelHigh && flags.perms.is_user_accessible() {
@@ -1148,7 +1310,7 @@ impl Aarch64AddressSpace {
 
         let non_global = region == VaRegion::UserLow;
         let leaf = PageTableEntry::new_block_2m(pa, flags, non_global)?;
-        leaf.validate_wx()?;
+        debug_assert!(leaf.validate_wx().is_ok());
 
         let (l0_i, l1_i, l2_i, _) = va_indices(va);
         let root_idx = match region {
@@ -1159,7 +1321,8 @@ impl Aarch64AddressSpace {
         let l1_idx = self.ensure_next_table(root_idx, l0_i)?;
         let l2_idx = self.ensure_next_table(l1_idx, l1_i)?;
 
-        let existing = self.tables[l2_idx].entries[l2_i];
+        let slot = &mut self.tables[l2_idx].entries[l2_i];
+        let existing = *slot;
         if existing.is_valid() {
             if existing.is_table_or_page() {
                 return Err(MapError::TableEntryConflict);
@@ -1167,7 +1330,7 @@ impl Aarch64AddressSpace {
             return Err(MapError::AlreadyMapped);
         }
 
-        self.tables[l2_idx].entries[l2_i] = leaf;
+        *slot = leaf;
         Ok(leaf)
     }
 
@@ -1212,15 +1375,107 @@ impl Aarch64AddressSpace {
             .table_index_from_pa(l2_e.output_addr_4k())
             .ok_or(MapError::NotMapped)?;
 
-        let l3_e = self.tables[l3_idx].entries[l3_i];
+        let slot = &mut self.tables[l3_idx].entries[l3_i];
+        let l3_e = *slot;
         if !l3_e.is_table_or_page() {
             return Err(MapError::NotMapped);
         }
 
         let old_pa = l3_e.output_addr_4k();
-        self.tables[l3_idx].entries[l3_i] = PageTableEntry::INVALID;
+        *slot = PageTableEntry::INVALID;
         self.record_tlbi_for_va(region, va);
         Ok(old_pa)
+    }
+
+    /// Unmaps a contiguous range of `page_count` 4 KiB pages starting at `start_va`,
+    /// queueing coalesced TLBI invalidations. Atomic on error: fails without clearing
+    /// any descriptor if any page in the range is unmapped or covered by a 2 MiB block.
+    pub fn unmap_4k_range(&mut self, start_va: u64, page_count: usize) -> Result<usize, MapError> {
+        if page_count == 0 {
+            return Ok(0);
+        }
+        let region = classify_va(start_va).ok_or(MapError::NonCanonicalAddress)?;
+        if (start_va & PAGE_OFFSET_MASK_4K) != 0 {
+            return Err(MapError::MisalignedAddress);
+        }
+        let span_bytes = ((page_count - 1) as u64)
+            .checked_mul(PAGE_SIZE_4K)
+            .ok_or(MapError::NonCanonicalAddress)?;
+        let last_va = start_va
+            .checked_add(span_bytes)
+            .ok_or(MapError::NonCanonicalAddress)?;
+        if classify_va(last_va) != Some(region) {
+            return Err(MapError::NonCanonicalAddress);
+        }
+
+        let root_idx = match region {
+            VaRegion::UserLow => self.ttbr0_root_idx,
+            VaRegion::KernelHigh => self.ttbr1_root_idx,
+        };
+
+        // Pre-validate every chunk so partial unmap never occurs on error.
+        {
+            let mut rem = page_count;
+            let mut cur_va = start_va;
+            while rem > 0 {
+                let (l0_i, l1_i, l2_i, l3_start) = va_indices(cur_va);
+                let chunk = rem.min(ENTRIES_PER_TABLE - l3_start);
+                let l0_e = self.tables[root_idx].entries[l0_i];
+                if !l0_e.is_table_or_page() {
+                    return Err(MapError::NotMapped);
+                }
+                let l1_idx = self
+                    .table_index_from_pa(l0_e.output_addr_4k())
+                    .ok_or(MapError::NotMapped)?;
+                let l1_e = self.tables[l1_idx].entries[l1_i];
+                if !l1_e.is_table_or_page() {
+                    return Err(MapError::NotMapped);
+                }
+                let l2_idx = self
+                    .table_index_from_pa(l1_e.output_addr_4k())
+                    .ok_or(MapError::NotMapped)?;
+                let l2_e = self.tables[l2_idx].entries[l2_i];
+                if !l2_e.is_valid() {
+                    return Err(MapError::NotMapped);
+                }
+                if l2_e.is_block() {
+                    return Err(MapError::BlockEntryConflict);
+                }
+                let l3_idx = self
+                    .table_index_from_pa(l2_e.output_addr_4k())
+                    .ok_or(MapError::NotMapped)?;
+                let entries = &self.tables[l3_idx].entries[l3_start..l3_start + chunk];
+                if entries.iter().any(|e| !e.is_table_or_page()) {
+                    return Err(MapError::NotMapped);
+                }
+                cur_va = cur_va.wrapping_add((chunk as u64) << 12);
+                rem -= chunk;
+            }
+        }
+
+        // Clear all validated L3 slices chunk-by-chunk.
+        let mut rem = page_count;
+        let mut cur_va = start_va;
+        while rem > 0 {
+            let (l0_i, l1_i, l2_i, l3_start) = va_indices(cur_va);
+            let chunk = rem.min(ENTRIES_PER_TABLE - l3_start);
+            let l1_idx = self
+                .table_index_from_pa(self.tables[root_idx].entries[l0_i].output_addr_4k())
+                .ok_or(MapError::NotMapped)?;
+            let l2_idx = self
+                .table_index_from_pa(self.tables[l1_idx].entries[l1_i].output_addr_4k())
+                .ok_or(MapError::NotMapped)?;
+            let l3_idx = self
+                .table_index_from_pa(self.tables[l2_idx].entries[l2_i].output_addr_4k())
+                .ok_or(MapError::NotMapped)?;
+            self.tables[l3_idx].entries[l3_start..l3_start + chunk]
+                .fill(PageTableEntry::INVALID);
+            cur_va = cur_va.wrapping_add((chunk as u64) << 12);
+            rem -= chunk;
+        }
+
+        self.record_tlbi_for_va_range(region, start_va, page_count);
+        Ok(page_count)
     }
 
     /// Unmaps a 2 MiB Level-2 block at `va`, returning the previously mapped 2 MiB-aligned PA
@@ -1253,7 +1508,8 @@ impl Aarch64AddressSpace {
             .table_index_from_pa(l1_e.output_addr_4k())
             .ok_or(MapError::NotMapped)?;
 
-        let l2_e = self.tables[l2_idx].entries[l2_i];
+        let slot = &mut self.tables[l2_idx].entries[l2_i];
+        let l2_e = *slot;
         if !l2_e.is_valid() {
             return Err(MapError::NotMapped);
         }
@@ -1262,20 +1518,13 @@ impl Aarch64AddressSpace {
         }
 
         let old_pa = l2_e.output_addr_2m();
-        self.tables[l2_idx].entries[l2_i] = PageTableEntry::INVALID;
+        *slot = PageTableEntry::INVALID;
         self.record_tlbi_for_va(region, va);
         Ok(old_pa)
     }
 
-    /// Walks the 4-level translation tables for `va` and returns `Some((pa, perms))`.
-    ///
-    /// Returns `None` if `va` is non-canonical or unmapped.
-    pub fn translate(&self, va: u64) -> Option<(u64, AccessPerms)> {
-        self.translate_detailed(va).map(|d| (d.pa, d.perms))
-    }
-
-    /// Walks the 4-level translation tables for `va` and returns full decoded metadata.
-    pub fn translate_detailed(&self, va: u64) -> Option<TranslationDetail> {
+    #[inline(always)]
+    fn walk_leaf(&self, va: u64) -> Option<(VaRegion, PageTableEntry, bool)> {
         let region = classify_va(va)?;
         let (l0_i, l1_i, l2_i, l3_i) = va_indices(va);
 
@@ -1301,19 +1550,7 @@ impl Aarch64AddressSpace {
             return None;
         }
         if l2_e.is_block() {
-            let pa = l2_e.output_addr_2m() | (va & BLOCK_OFFSET_MASK_2M);
-            return Some(TranslationDetail {
-                pa,
-                perms: l2_e.access_perms(),
-                pxn: l2_e.is_pxn(),
-                uxn: l2_e.is_uxn(),
-                attr: l2_e.attr_idx(),
-                shareability: l2_e.shareability(),
-                non_global: l2_e.is_non_global(),
-                is_block_2m: true,
-                region,
-                entry: l2_e,
-            });
+            return Some((region, l2_e, true));
         }
 
         let l3_idx = self.table_index_from_pa(l2_e.output_addr_4k())?;
@@ -1322,61 +1559,204 @@ impl Aarch64AddressSpace {
             return None;
         }
 
-        let pa = l3_e.output_addr_4k() | (va & PAGE_OFFSET_MASK_4K);
+        Some((region, l3_e, false))
+    }
+
+    /// Walks the 4-level translation tables for `va` and returns `Some((pa, perms))`.
+    ///
+    /// Returns `None` if `va` is non-canonical or unmapped.
+    #[inline]
+    pub fn translate(&self, va: u64) -> Option<(u64, AccessPerms)> {
+        let (_, leaf, is_block_2m) = self.walk_leaf(va)?;
+        let pa = if is_block_2m {
+            leaf.output_addr_2m() | (va & BLOCK_OFFSET_MASK_2M)
+        } else {
+            leaf.output_addr_4k() | (va & PAGE_OFFSET_MASK_4K)
+        };
+        Some((pa, leaf.access_perms()))
+    }
+
+    /// Batched 4 KiB page-stride translation starting at `start_va`, writing one
+    /// `Option<(pa, AccessPerms)>` per slot in `out` (amortizing L0/L1/L2 walks
+    /// across each 2 MiB chunk). Returns the number of mapped pages written.
+    pub fn translate_4k_range(
+        &self,
+        start_va: u64,
+        out: &mut [Option<(u64, AccessPerms)>],
+    ) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        let page_off = start_va & PAGE_OFFSET_MASK_4K;
+        let mut mapped_count = 0usize;
+        let mut offset = 0usize;
+        let mut cur_va = start_va;
+
+        while offset < out.len() {
+            let Some(region) = classify_va(cur_va) else {
+                out[offset] = None;
+                offset += 1;
+                cur_va = cur_va.wrapping_add(PAGE_SIZE_4K);
+                continue;
+            };
+            let (l0_i, l1_i, l2_i, l3_start) = va_indices(cur_va);
+            let max_in_chunk = (out.len() - offset).min(ENTRIES_PER_TABLE - l3_start);
+            // Stop before wrapping out of the canonical half.
+            let chunk = match cur_va.checked_add(((max_in_chunk - 1) as u64) << 12) {
+                Some(end_va) if classify_va(end_va) == Some(region) => max_in_chunk,
+                _ => 1,
+            };
+
+            let root_idx = match region {
+                VaRegion::UserLow => self.ttbr0_root_idx,
+                VaRegion::KernelHigh => self.ttbr1_root_idx,
+            };
+
+            let l2_e = self
+                .table_index_from_pa(self.tables[root_idx].entries[l0_i].output_addr_4k())
+                .filter(|_| self.tables[root_idx].entries[l0_i].is_table_or_page())
+                .and_then(|l1_idx| {
+                    let e = self.tables[l1_idx].entries[l1_i];
+                    if e.is_table_or_page() {
+                        self.table_index_from_pa(e.output_addr_4k())
+                    } else {
+                        None
+                    }
+                })
+                .map(|l2_idx| self.tables[l2_idx].entries[l2_i])
+                .unwrap_or(PageTableEntry::INVALID);
+
+            if !l2_e.is_valid() {
+                out[offset..offset + chunk].fill(None);
+            } else if l2_e.is_block() {
+                let block_pa = l2_e.output_addr_2m();
+                let perms = l2_e.access_perms();
+                let mut va_step = cur_va;
+                for dst in &mut out[offset..offset + chunk] {
+                    *dst = Some((block_pa | (va_step & BLOCK_OFFSET_MASK_2M), perms));
+                    va_step = va_step.wrapping_add(PAGE_SIZE_4K);
+                }
+                mapped_count += chunk;
+            } else if let Some(l3_idx) = self.table_index_from_pa(l2_e.output_addr_4k()) {
+                let src = &self.tables[l3_idx].entries[l3_start..l3_start + chunk];
+                for (dst, &entry) in out[offset..offset + chunk].iter_mut().zip(src.iter()) {
+                    if entry.is_table_or_page() {
+                        *dst = Some((entry.output_addr_4k() | page_off, entry.access_perms()));
+                        mapped_count += 1;
+                    } else {
+                        *dst = None;
+                    }
+                }
+            } else {
+                out[offset..offset + chunk].fill(None);
+            }
+
+            offset += chunk;
+            cur_va = cur_va.wrapping_add((chunk as u64) << 12);
+        }
+
+        mapped_count
+    }
+
+    /// Walks the 4-level translation tables for `va` and returns full decoded metadata.
+    #[inline]
+    pub fn translate_detailed(&self, va: u64) -> Option<TranslationDetail> {
+        let (region, leaf, is_block_2m) = self.walk_leaf(va)?;
+        let pa = if is_block_2m {
+            leaf.output_addr_2m() | (va & BLOCK_OFFSET_MASK_2M)
+        } else {
+            leaf.output_addr_4k() | (va & PAGE_OFFSET_MASK_4K)
+        };
         Some(TranslationDetail {
             pa,
-            perms: l3_e.access_perms(),
-            pxn: l3_e.is_pxn(),
-            uxn: l3_e.is_uxn(),
-            attr: l3_e.attr_idx(),
-            shareability: l3_e.shareability(),
-            non_global: l3_e.is_non_global(),
-            is_block_2m: false,
+            perms: leaf.access_perms(),
+            pxn: leaf.is_pxn(),
+            uxn: leaf.is_uxn(),
+            attr: leaf.attr_idx(),
+            shareability: leaf.shareability(),
+            non_global: leaf.is_non_global(),
+            is_block_2m,
             region,
-            entry: l3_e,
+            entry: leaf,
         })
     }
 
     /// Drains all pending TLBI invalidations accumulated by `unmap_4k`/`unmap_2m_block`
     /// into a coalesced [`TlbiShootdownPlan`].
     pub fn take_pending_tlbi_plan(&mut self) -> TlbiShootdownPlan {
-        if self.pending_tlbi.is_empty() {
+        if !self.pending_overflowed && self.pending_tlbi.is_empty() {
             return TlbiShootdownPlan::empty();
         }
-        let mut drained = Vec::new();
-        core::mem::swap(&mut drained, &mut self.pending_tlbi);
+        let overflowed = self.pending_overflowed;
+        self.pending_overflowed = false;
         let has_global = self.pending_has_global_kernel;
         self.pending_has_global_kernel = false;
+        let drained = core::mem::take(&mut self.pending_tlbi);
 
-        if drained.iter().any(|op| matches!(op, TlbiOp::VmAllE1Is)) {
-            return TlbiShootdownPlan::full_el1();
-        }
-        if drained.len() > self.coalesce_threshold {
+        if overflowed || drained.len() > self.coalesce_threshold {
             return if has_global {
                 TlbiShootdownPlan::full_el1()
             } else {
                 TlbiShootdownPlan::for_asid(self.asid)
             };
         }
-
-        let mut plan = TlbiShootdownPlan::empty();
-        for op in drained {
-            plan.push(op);
+        if drained.iter().any(|op| matches!(op, TlbiOp::VmAllE1Is)) {
+            return TlbiShootdownPlan::full_el1();
         }
-        plan
+
+        TlbiShootdownPlan {
+            ops: drained,
+            requires_pre_dsb_ishst: true,
+            requires_post_dsb_ish_isb: true,
+        }
     }
 
+    #[inline]
     fn record_tlbi_for_va(&mut self, region: VaRegion, va: u64) {
-        match region {
-            VaRegion::UserLow => {
-                self.pending_tlbi
-                    .push(TlbiOp::VaAe1Is(self.asid, va & !PAGE_OFFSET_MASK_4K));
-            }
-            VaRegion::KernelHigh => {
-                self.pending_has_global_kernel = true;
-                self.pending_tlbi
-                    .push(TlbiOp::VaAe1Is(Asid::KERNEL, va & !PAGE_OFFSET_MASK_4K));
-            }
+        if region == VaRegion::KernelHigh {
+            self.pending_has_global_kernel = true;
+        }
+        if self.pending_overflowed {
+            return;
+        }
+        if self.pending_tlbi.len() >= self.coalesce_threshold {
+            self.pending_overflowed = true;
+            self.pending_tlbi.clear();
+            return;
+        }
+        let asid = match region {
+            VaRegion::UserLow => self.asid,
+            VaRegion::KernelHigh => Asid::KERNEL,
+        };
+        self.pending_tlbi
+            .push(TlbiOp::VaAe1Is(asid, va & !PAGE_OFFSET_MASK_4K));
+    }
+
+    #[inline]
+    fn record_tlbi_for_va_range(&mut self, region: VaRegion, start_va: u64, page_count: usize) {
+        if page_count == 0 {
+            return;
+        }
+        if region == VaRegion::KernelHigh {
+            self.pending_has_global_kernel = true;
+        }
+        if self.pending_overflowed {
+            return;
+        }
+        if page_count > self.coalesce_threshold.saturating_sub(self.pending_tlbi.len()) {
+            self.pending_overflowed = true;
+            self.pending_tlbi.clear();
+            return;
+        }
+        let asid = match region {
+            VaRegion::UserLow => self.asid,
+            VaRegion::KernelHigh => Asid::KERNEL,
+        };
+        let aligned = start_va & !PAGE_OFFSET_MASK_4K;
+        self.pending_tlbi.reserve(page_count);
+        for i in 0..page_count {
+            let va = aligned.wrapping_add((i as u64) << 12);
+            self.pending_tlbi.push(TlbiOp::VaAe1Is(asid, va));
         }
     }
 }

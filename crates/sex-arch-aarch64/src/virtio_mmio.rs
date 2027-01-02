@@ -684,7 +684,27 @@ pub struct VirtqUsedElem {
     pub len: u32,
 }
 
-/// Pure-safe Split Virtqueue engine with free-list allocator and strict cycle/bounds guards.
+/// Inline 1024-bit bitmap helper matching `MAX_QUEUE_SIZE`.
+#[inline(always)]
+const fn bitset_get(bits: &[u64; 16], idx: u16) -> bool {
+    let i = idx as usize;
+    (bits[i >> 6] & (1u64 << (i & 63))) != 0
+}
+
+#[inline(always)]
+fn bitset_set(bits: &mut [u64; 16], idx: u16) {
+    let i = idx as usize;
+    bits[i >> 6] |= 1u64 << (i & 63);
+}
+
+#[inline(always)]
+fn bitset_clear(bits: &mut [u64; 16], idx: u16) {
+    let i = idx as usize;
+    bits[i >> 6] &= !(1u64 << (i & 63));
+}
+
+/// Pure-safe Split Virtqueue engine with zero-allocation hot-path free-list allocator,
+/// inline 1024-bit tracking bitmaps, and strict cycle/bounds guards.
 #[derive(Debug, Clone)]
 pub struct SplitVirtqueue {
     queue_size: u16,
@@ -699,10 +719,10 @@ pub struct SplitVirtqueue {
     last_used_idx: u16,
     free_head: Option<u16>,
     num_free: u16,
-    in_use: Vec<bool>,
-    in_flight_heads: Vec<bool>,
+    in_use: [u64; 16],
+    in_flight_heads: [u64; 16],
     /// Heads whose completion is published in the used ring but not yet popped.
-    completed_heads: Vec<bool>,
+    completed_heads: [u64; 16],
 }
 
 impl SplitVirtqueue {
@@ -734,112 +754,104 @@ impl SplitVirtqueue {
             last_used_idx: 0,
             free_head: Some(0),
             num_free: queue_size,
-            in_use: vec![false; n],
-            in_flight_heads: vec![false; n],
-            completed_heads: vec![false; n],
+            in_use: [0u64; 16],
+            in_flight_heads: [0u64; 16],
+            completed_heads: [0u64; 16],
         })
     }
 
     /// Return the queue size (always a power of two in `8..=1024`).
+    #[inline]
     pub const fn queue_size(&self) -> u16 {
         self.queue_size
     }
 
     /// Return the number of free descriptors currently available.
+    #[inline]
     pub const fn num_free(&self) -> u16 {
         self.num_free
     }
 
     /// Return the current driver available ring index.
+    #[inline]
     pub const fn avail_idx(&self) -> u16 {
         self.avail_idx
     }
 
     /// Return the current device used ring index.
+    #[inline]
     pub const fn used_idx(&self) -> u16 {
         self.used_idx
     }
 
     /// Return the driver's last consumed used ring index.
+    #[inline]
     pub const fn last_used_idx(&self) -> u16 {
         self.last_used_idx
     }
 
     /// Return the available ring flags.
+    #[inline]
     pub const fn avail_flags(&self) -> u16 {
         self.avail_flags
     }
 
     /// Set the available ring flags (e.g. `VRING_AVAIL_F_NO_INTERRUPT`).
+    #[inline]
     pub fn set_avail_flags(&mut self, flags: u16) {
         self.avail_flags = flags;
     }
 
     /// Return the used ring flags.
+    #[inline]
     pub const fn used_flags(&self) -> u16 {
         self.used_flags
     }
 
     /// Return true if there are unconsumed completions in the used ring.
+    #[inline]
     pub const fn has_used(&self) -> bool {
         self.last_used_idx != self.used_idx
     }
 
     /// Inspect a descriptor by index.
+    #[inline]
     pub fn desc(&self, index: u16) -> Option<&VirtqDesc> {
         self.desc.get(index as usize)
     }
 
     /// Mutable access to a descriptor slot (for hypervisor simulation or fault injection).
+    #[inline]
     pub fn desc_mut(&mut self, index: u16) -> Option<&mut VirtqDesc> {
         self.desc.get_mut(index as usize)
     }
 
     /// Inspect the available ring slice.
+    #[inline]
     pub fn avail_ring(&self) -> &[u16] {
         &self.avail_ring
     }
 
     /// Inspect the used ring slice.
+    #[inline]
     pub fn used_ring(&self) -> &[VirtqUsedElem] {
         &self.used_ring
     }
 
-    /// Pop a single descriptor index from the free-list.
-    fn alloc_desc(&mut self) -> Option<u16> {
-        let idx = self.free_head?;
-        let next = self.desc[idx as usize].next;
-        self.free_head = if next == u16::MAX { None } else { Some(next) };
-        self.num_free = self.num_free.saturating_sub(1);
-        self.in_use[idx as usize] = true;
-        Some(idx)
-    }
-
-    /// Push a single descriptor index back onto the free-list.
-    fn free_desc(&mut self, idx: u16) {
-        let slot = idx as usize;
-        self.in_use[slot] = false;
-        self.desc[slot] = VirtqDesc {
-            addr: 0,
-            len: 0,
-            flags: 0,
-            next: self.free_head.unwrap_or(u16::MAX),
-        };
-        self.free_head = Some(idx);
-        self.num_free = self.num_free.saturating_add(1);
-    }
-
     /// Submit a chained sequence of buffers to the Split Virtqueue.
     ///
-    /// Allocates `buffers.len()` descriptors, links them via `VRING_DESC_F_NEXT`,
-    /// publishes the head index into the available ring, and returns the head index.
+    /// Allocates `buffers.len()` descriptors directly from the intrusive free-list
+    /// with zero heap allocations, links them via `VRING_DESC_F_NEXT`, publishes
+    /// the head index into the available ring, and returns the head index.
+    #[inline]
     pub fn submit_chain(&mut self, buffers: &[VirtqBuffer]) -> Result<u16, VirtioError> {
-        if buffers.is_empty() {
+        let count = buffers.len();
+        if count == 0 {
             return Err(VirtioError::EmptyChain);
         }
-        if buffers.len() > self.num_free as usize {
+        if count > self.num_free as usize {
             return Err(VirtioError::QueueFull {
-                needed: buffers.len(),
+                needed: count,
                 available: self.num_free as usize,
             });
         }
@@ -851,37 +863,49 @@ impl SplitVirtqueue {
             }
         }
 
-        let mut indices = Vec::with_capacity(buffers.len());
-        for _ in 0..buffers.len() {
-            let idx = self.alloc_desc().ok_or(VirtioError::QueueFull {
-                needed: buffers.len(),
-                available: self.num_free as usize,
-            })?;
-            indices.push(idx);
-        }
+        let head = self.free_head.ok_or(VirtioError::QueueFull {
+            needed: count,
+            available: self.num_free as usize,
+        })?;
 
-        let last_pos = buffers.len() - 1;
-        for (pos, (&idx, buf)) in indices.iter().zip(buffers.iter()).enumerate() {
-            let mut flags = 0u16;
-            if buf.device_writable {
-                flags |= VRING_DESC_F_WRITE;
+        let desc = self.desc.as_mut_slice();
+        let qlen = desc.len();
+        let last_pos = count - 1;
+        let mut cur = head;
+        for (pos, buf) in buffers.iter().enumerate() {
+            let cur_idx = cur as usize;
+            if cur_idx >= qlen {
+                return Err(VirtioError::DescriptorOutOfBounds(cur));
             }
-            let next = if pos < last_pos {
+            let next_free = desc[cur_idx].next;
+            let mut flags = if buf.device_writable {
+                VRING_DESC_F_WRITE
+            } else {
+                0u16
+            };
+            let link_next = if pos < last_pos {
+                if (next_free as usize) >= qlen {
+                    return Err(VirtioError::DescriptorOutOfBounds(next_free));
+                }
                 flags |= VRING_DESC_F_NEXT;
-                indices[pos + 1]
+                next_free
             } else {
                 0
             };
-            self.desc[idx as usize] = VirtqDesc {
+
+            desc[cur_idx] = VirtqDesc {
                 addr: buf.addr,
                 len: buf.len,
                 flags,
-                next,
+                next: link_next,
             };
+            bitset_set(&mut self.in_use, cur);
+            cur = next_free;
         }
 
-        let head = indices[0];
-        self.in_flight_heads[head as usize] = true;
+        self.free_head = if cur == u16::MAX { None } else { Some(cur) };
+        self.num_free -= count as u16;
+        bitset_set(&mut self.in_flight_heads, head);
 
         let ring_slot = (self.avail_idx & self.queue_mask) as usize;
         self.avail_ring[ring_slot] = head;
@@ -890,50 +914,134 @@ impl SplitVirtqueue {
         Ok(head)
     }
 
+    #[inline(always)]
+    fn validate_desc(d: VirtqDesc, idx: u16) -> Result<(), VirtioError> {
+        if d.is_indirect() {
+            return Err(VirtioError::UnsupportedIndirectDescriptor(idx));
+        }
+        if d.len == 0 || d.addr.checked_add(d.len as u64).is_none() {
+            return Err(VirtioError::InvalidBufferBounds);
+        }
+        Ok(())
+    }
+
     /// Walk and strictly validate a descriptor chain starting at `head`.
     ///
     /// Guards against:
     /// - Out-of-bounds descriptor indices (`>= queue_size`),
-    /// - Descriptor-chain cycles (using a zero-allocation 1024-bit visited bitmap),
+    /// - Descriptor-chain cycles (zero-init fast path for 1..=3 descriptor chains,
+    ///   register `u64` / inline 1024-bit visited bitmap for longer chains),
     /// - Chains exceeding `queue_size` descriptors,
     /// - Unsupported indirect descriptors,
     /// - Zero-length buffers or `addr + len` `u64` overflow.
     ///
     /// Returns the chain length (number of descriptors) on success.
+    #[inline]
     pub fn validate_chain(&self, head: u16) -> Result<usize, VirtioError> {
-        if head >= self.queue_size {
+        let desc = self.desc.as_slice();
+        let qlen = desc.len();
+        if (head as usize) >= qlen {
             return Err(VirtioError::DescriptorOutOfBounds(head));
+        }
+
+        // Fast path for 1..=3 descriptor chains (covers VirtIO-Net, GPU, Blk without
+        // zeroing the 128-byte visited bitmap). Since MIN_QUEUE_SIZE == 8, count < qsize
+        // holds unconditionally for steps 0, 1, 2.
+        let d0 = desc[head as usize];
+        Self::validate_desc(d0, head)?;
+        if !d0.has_next() {
+            return Ok(1);
+        }
+
+        let idx1 = d0.next;
+        if (idx1 as usize) >= qlen {
+            return Err(VirtioError::DescriptorOutOfBounds(idx1));
+        }
+        if idx1 == head {
+            return Err(VirtioError::DescriptorCycleDetected(idx1));
+        }
+        let d1 = desc[idx1 as usize];
+        Self::validate_desc(d1, idx1)?;
+        if !d1.has_next() {
+            return Ok(2);
+        }
+
+        let idx2 = d1.next;
+        if (idx2 as usize) >= qlen {
+            return Err(VirtioError::DescriptorOutOfBounds(idx2));
+        }
+        if idx2 == head || idx2 == idx1 {
+            return Err(VirtioError::DescriptorCycleDetected(idx2));
+        }
+        let d2 = desc[idx2 as usize];
+        Self::validate_desc(d2, idx2)?;
+        if !d2.has_next() {
+            return Ok(3);
+        }
+
+        self.validate_chain_long(head, idx1, idx2, d2.next)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn validate_chain_long(
+        &self,
+        idx0: u16,
+        idx1: u16,
+        idx2: u16,
+        start_cur: u16,
+    ) -> Result<usize, VirtioError> {
+        let qsize = self.queue_size;
+        let mut count: usize = 3;
+        let mut cur = start_cur;
+
+        if qsize <= 64 {
+            let mut visited: u64 = (1u64 << idx0) | (1u64 << idx1) | (1u64 << idx2);
+            loop {
+                if cur >= qsize {
+                    return Err(VirtioError::DescriptorOutOfBounds(cur));
+                }
+                if count >= qsize as usize {
+                    return Err(VirtioError::DescriptorChainTooLong);
+                }
+                let bit = 1u64 << cur;
+                if (visited & bit) != 0 {
+                    return Err(VirtioError::DescriptorCycleDetected(cur));
+                }
+                visited |= bit;
+                count += 1;
+
+                let d = self.desc[cur as usize];
+                Self::validate_desc(d, cur)?;
+                if !d.has_next() {
+                    return Ok(count);
+                }
+                cur = d.next;
+            }
         }
 
         // 16 * 64 = 1024 bits, matching MAX_QUEUE_SIZE without heap allocation.
         let mut visited = [0u64; 16];
-        let mut cur = head;
-        let mut count: usize = 0;
+        bitset_set(&mut visited, idx0);
+        bitset_set(&mut visited, idx1);
+        bitset_set(&mut visited, idx2);
 
         loop {
-            if cur >= self.queue_size {
+            if cur >= qsize {
                 return Err(VirtioError::DescriptorOutOfBounds(cur));
             }
-            if count >= self.queue_size as usize {
+            if count >= qsize as usize {
                 return Err(VirtioError::DescriptorChainTooLong);
             }
 
-            let word = (cur as usize) >> 6;
-            let bit = 1u64 << ((cur as usize) & 63);
-            if (visited[word] & bit) != 0 {
+            if bitset_get(&visited, cur) {
                 return Err(VirtioError::DescriptorCycleDetected(cur));
             }
-            visited[word] |= bit;
+            bitset_set(&mut visited, cur);
             count += 1;
 
             let d = self.desc[cur as usize];
-            if d.is_indirect() {
-                return Err(VirtioError::UnsupportedIndirectDescriptor(cur));
-            }
-            if d.len == 0 || d.addr.checked_add(d.len as u64).is_none() {
-                return Err(VirtioError::InvalidBufferBounds);
-            }
-
+            Self::validate_desc(d, cur)?;
             if !d.has_next() {
                 break;
             }
@@ -947,16 +1055,17 @@ impl SplitVirtqueue {
     ///
     /// Validates `head`, in-flight status, descriptor chain integrity, and used-ring
     /// capacity before publishing.
+    #[inline]
     pub fn complete_chain(&mut self, head: u16, bytes_written: u32) -> Result<(), VirtioError> {
         if head >= self.queue_size {
             return Err(VirtioError::DescriptorOutOfBounds(head));
         }
-        if !self.in_flight_heads[head as usize] {
+        if !bitset_get(&self.in_flight_heads, head) {
             return Err(VirtioError::UnknownCompletionHead(head));
         }
         // A second completion would later free the head again after it has been
         // reused by a new request.
-        if self.completed_heads[head as usize] {
+        if bitset_get(&self.completed_heads, head) {
             return Err(VirtioError::DuplicateCompletion(head));
         }
         self.validate_chain(head)?;
@@ -972,7 +1081,7 @@ impl SplitVirtqueue {
             len: bytes_written,
         };
         self.used_idx = self.used_idx.wrapping_add(1);
-        self.completed_heads[head as usize] = true;
+        bitset_set(&mut self.completed_heads, head);
         Ok(())
     }
 
@@ -989,10 +1098,12 @@ impl SplitVirtqueue {
         Ok(())
     }
 
-    /// Consume the next completed entry from the used ring and recycle its descriptor chain.
+    /// Consume the next completed entry from the used ring and recycle its descriptor chain
+    /// in-place with zero heap allocations.
     ///
     /// Strictly validates the completion head and entire descriptor chain (cycle & bounds
     /// guards) before mutating the free-list.
+    #[inline]
     pub fn pop_used(&mut self) -> Result<Option<VirtqUsedElem>, VirtioError> {
         if self.last_used_idx == self.used_idx {
             return Ok(None);
@@ -1010,29 +1121,62 @@ impl SplitVirtqueue {
             return Err(VirtioError::DescriptorOutOfBounds(truncated));
         }
         let head = elem.id as u16;
-        if !self.in_flight_heads[head as usize] {
+        if !bitset_get(&self.in_flight_heads, head) {
             return Err(VirtioError::UnknownCompletionHead(head));
         }
 
         // Validate full chain before recycling anything.
         let chain_len = self.validate_chain(head)?;
 
-        // Collect indices and recycle cleanly back to the free-list.
-        let mut to_free = Vec::with_capacity(chain_len);
+        // Splice the validated chain `head -> ... -> tail` directly onto the front of
+        // `self.free_head` in one zero-allocation forward pass.
+        bitset_clear(&mut self.in_flight_heads, head);
+        bitset_clear(&mut self.completed_heads, head);
+
+        let old_free_head = self.free_head.unwrap_or(u16::MAX);
+        let desc = self.desc.as_mut_slice();
         let mut cur = head;
-        for _ in 0..chain_len {
-            to_free.push(cur);
-            cur = self.desc[cur as usize].next;
+        for _ in 0..(chain_len - 1) {
+            let next_in_chain = desc[cur as usize].next;
+            bitset_clear(&mut self.in_use, cur);
+            desc[cur as usize] = VirtqDesc {
+                addr: 0,
+                len: 0,
+                flags: 0,
+                next: next_in_chain,
+            };
+            cur = next_in_chain;
         }
+        bitset_clear(&mut self.in_use, cur);
+        desc[cur as usize] = VirtqDesc {
+            addr: 0,
+            len: 0,
+            flags: 0,
+            next: old_free_head,
+        };
 
-        self.in_flight_heads[head as usize] = false;
-        self.completed_heads[head as usize] = false;
-        for idx in to_free.into_iter().rev() {
-            self.free_desc(idx);
-        }
-
+        self.free_head = Some(head);
+        self.num_free = self.num_free.saturating_add(chain_len as u16);
         self.last_used_idx = self.last_used_idx.wrapping_add(1);
         Ok(Some(elem))
+    }
+
+    /// Consume up to `out.len()` completed entries from the used ring in a batch.
+    ///
+    /// Returns the number of completions written into `out`. Stops on the first error
+    /// after any previously popped valid completions have already been committed.
+    pub fn pop_used_batch(&mut self, out: &mut [VirtqUsedElem]) -> Result<usize, VirtioError> {
+        let mut count = 0usize;
+        while count < out.len() {
+            match self.pop_used()? {
+                Some(elem) => {
+                    out[count] = elem;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        Ok(count)
     }
 }
 
