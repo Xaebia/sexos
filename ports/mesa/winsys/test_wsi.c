@@ -134,6 +134,101 @@ test_gpu_object_present(void)
    sexos_nvk_wsi_close_surface(&surface);
 }
 
+/* Presents sent without waiting, and the answers that came back since. */
+static unsigned g_sent = 0u, g_answers = 0u;
+static uint64_t g_answer = 0u;
+static bool
+mock_display_send(uint64_t opcode, const uint64_t words[3])
+{
+   (void)words;
+   g_sent += opcode == SEXOS_SWAPCHAIN_OP_PRESENT;
+   return true;
+}
+static uint32_t
+mock_display_answers(uint64_t *last)
+{
+   uint32_t n = g_answers;
+   if (n && last)
+      *last = g_answer;
+   g_answers = 0u;
+   return n;
+}
+
+/* Once Display composed a present, the next ones go out without waiting for
+ * its answer, which is read at the following present. A declining answer, or
+ * none for SEXOS_NVK_WSI_UNANSWERED_MAX presents, goes back to asking. */
+static void
+test_async_present(const struct sexos_nvk_wsi_ops *base)
+{
+   struct sexos_nvk_wsi_ops ops = *base;
+   ops.display_send = mock_display_send;
+   ops.display_answers = mock_display_answers;
+   sexos_nvk_wsi_set_ops(&ops);
+
+   struct sexos_nvk_surface surface;
+   assert(sexos_nvk_wsi_open_surface(11u, 0u, &surface) == SEXOS_SWAPCHAIN_OK);
+   static uint32_t fb[2][64 * 32];
+   uint64_t handles[2] = { 0x4001u, 0x4002u };
+   void *ptrs[2] = { fb[0], fb[1] };
+   uint32_t strides[2] = { 64u * 4u, 64u * 4u };
+   struct sexos_nvk_wsi_swapchain sc;
+   assert(sexos_nvk_wsi_create_swapchain(&surface, SEXOS_PRESENT_MODE_FIFO,
+                                         SEXOS_SWAPCHAIN_FORMAT_XRGB8888, 64u, 32u, 2u,
+                                         handles, ptrs, strides, &sc) == SEXOS_SWAPCHAIN_OK);
+   assert(sexos_nvk_wsi_set_image_object(&sc, 0u, 0x61u, 0u));
+   assert(sexos_nvk_wsi_set_image_object(&sc, 1u, 0x62u, 0u));
+
+   uint32_t idx = 0u;
+   struct sexos_present_token tok;
+   g_window_ready = true;
+   g_present_reply = SEXOS_NVK_WSI_PRESENT_COMPOSED;
+   unsigned told = g_presents_told, shown = g_shown_only, copies = g_presented;
+   /* First present: asked and waited for. */
+   assert(sexos_nvk_wsi_acquire(&sc, &idx) == SEXOS_SWAPCHAIN_OK);
+   assert(sexos_nvk_wsi_present(&sc, idx, 0u, NULL, 0u, &tok) == SEXOS_SWAPCHAIN_OK);
+   assert(g_presents_told == told + 1u && g_shown_only == shown + 1u && g_sent == 0u);
+   /* Then sent without waiting, shown without a copy. */
+   for (unsigned i = 0; i < 3u; i++) {
+      g_answers = 1u; g_answer = SEXOS_NVK_WSI_PRESENT_COMPOSED;
+      assert(sexos_nvk_wsi_acquire(&sc, &idx) == SEXOS_SWAPCHAIN_OK);
+      assert(sexos_nvk_wsi_present(&sc, idx, 0u, NULL, 0u, &tok) == SEXOS_SWAPCHAIN_OK);
+   }
+   assert(g_presents_told == told + 1u && g_sent == 3u);
+   assert(g_shown_only == shown + 4u && g_presented == copies);
+
+   /* Display turned images off: this frame is asked again, and copied. */
+   g_answers = 1u; g_answer = 0u;
+   g_present_reply = 0u;
+   assert(sexos_nvk_wsi_acquire(&sc, &idx) == SEXOS_SWAPCHAIN_OK);
+   assert(sexos_nvk_wsi_present(&sc, idx, 0u, NULL, 0u, &tok) == SEXOS_SWAPCHAIN_OK);
+   assert(g_presents_told == told + 2u && g_sent == 3u && g_presented == copies + 1u);
+
+   /* Composed again, then no answers at all: back to asking after the limit. */
+   g_present_reply = SEXOS_NVK_WSI_PRESENT_COMPOSED;
+   for (unsigned i = 0; i < SEXOS_NVK_WSI_ASK_AGAIN; i++) {
+      assert(sexos_nvk_wsi_acquire(&sc, &idx) == SEXOS_SWAPCHAIN_OK);
+      assert(sexos_nvk_wsi_present(&sc, idx, 0u, NULL, 0u, &tok) == SEXOS_SWAPCHAIN_OK);
+   }
+   told = g_presents_told;
+   unsigned sent = g_sent;
+   assert(sexos_nvk_wsi_acquire(&sc, &idx) == SEXOS_SWAPCHAIN_OK);
+   assert(sexos_nvk_wsi_present(&sc, idx, 0u, NULL, 0u, &tok) == SEXOS_SWAPCHAIN_OK);
+   assert(g_presents_told == told + 1u && g_sent == sent);
+   for (unsigned i = 0; i <= SEXOS_NVK_WSI_UNANSWERED_MAX; i++) {
+      assert(sexos_nvk_wsi_acquire(&sc, &idx) == SEXOS_SWAPCHAIN_OK);
+      assert(sexos_nvk_wsi_present(&sc, idx, 0u, NULL, 0u, &tok) == SEXOS_SWAPCHAIN_OK);
+   }
+   assert(g_sent == sent + SEXOS_NVK_WSI_UNANSWERED_MAX + 1u && g_presents_told == told + 1u);
+   assert(sexos_nvk_wsi_acquire(&sc, &idx) == SEXOS_SWAPCHAIN_OK);
+   assert(sexos_nvk_wsi_present(&sc, idx, 0u, NULL, 0u, &tok) == SEXOS_SWAPCHAIN_OK);
+   assert(g_presents_told == told + 2u);
+
+   g_present_reply = 0u;
+   sexos_nvk_wsi_destroy_swapchain(&sc);
+   sexos_nvk_wsi_close_surface(&surface);
+   sexos_nvk_wsi_set_ops(base);
+}
+
 static unsigned g_target_presents;
 static uint32_t g_target_pixel, g_target_stride;
 static bool
@@ -385,5 +480,6 @@ main(void)
    test_deferred_present(3u, SEXOS_PRESENT_MODE_FIFO);
    printf("test_wsi PASS: surface/swapchain images + acquire/present + display ops\n");
    test_gpu_object_present();
+   test_async_present(&ops);
    return 0;
 }

@@ -25,7 +25,16 @@ struct sexos_nvk_wsi_ops {
    /* True once Display took the picture shown last. Without it every present
     * asks Display. */
    bool (*window_ready)(void);
+   /* Sends a message to Display without waiting for its answer. */
+   bool (*display_send)(uint64_t opcode, const uint64_t words[3]);
+   /* Display's present answers that came since the last call: their count, and
+    * the newest in *last. Never waits. */
+   uint32_t (*display_answers)(uint64_t *last);
 };
+
+/* Presents in a row without any answer from Display before a composed
+ * swapchain goes back to asking (and waiting) on every present. */
+#define SEXOS_NVK_WSI_UNANSWERED_MAX 8u
 
 /* Present reply from Display: the desktop compositor draws the image straight
  * from GPU memory, so no CPU copy into the window is needed. */
@@ -72,6 +81,12 @@ struct sexos_nvk_wsi_swapchain {
    /* The present under way is told to Display, which costs a round trip. */
    bool ask_display;
    uint32_t ask_in;
+   /* Display composed this swapchain's last answered present: presents go out
+    * without waiting, and its answer is read at the next present. */
+   bool composed;
+   /* A present went out without waiting and no answer has come yet. */
+   bool awaiting;
+   uint32_t unanswered;
    /* Whether the GPU has finished an image; `wait`: return only once it has. */
    bool (*image_done)(void *user, uint32_t image_index, bool wait);
    void *image_done_user;
