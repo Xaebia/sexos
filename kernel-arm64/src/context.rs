@@ -20,7 +20,7 @@ pub const OFF_SPSR: usize = 256;
 
 /// Per-task kernel stacks (static, no heap at this phase).
 #[repr(align(16))]
-pub struct TaskStack([u8; 16384]);
+pub struct TaskStack(#[allow(dead_code)] [u8; 16384]);
 pub static mut STACK_A: TaskStack = TaskStack([0; 16384]);
 pub static mut STACK_B: TaskStack = TaskStack([0; 16384]);
 

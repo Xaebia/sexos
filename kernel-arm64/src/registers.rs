@@ -16,9 +16,11 @@ pub const SCTLR_EL1_SAFE: u64 = 0x30D00800;
 
 /// SPSR value for ERET to EL1h with DAIF masked:
 /// M[3:0]=0b0101 (EL1h, SP_EL1), D/A/I/F[9:6]=0b1111 (masked).
+#[allow(dead_code)]
 pub const SPSR_EL1H_DAIF: u64 = 0x3C5;
 
 /// HCR_EL2.RW: EL1 Execution state is AArch64.
+#[allow(dead_code)]
 pub const HCR_EL2_RW: u64 = 1 << 31;
 
 /// Read CurrentEL (bits [3:2]) and return the EL number (0..3).
@@ -100,21 +102,32 @@ pub const GICR_SGI_OFF: u64 = 0x1_0000; // SGI/PPI frame within a redistributor
 
 /// Non-secure physical timer (CNTP) PPI.
 pub const INTID_TIMER: u32 = 30;
+/// Virtual timer (CNTV) PPI (used when CNTP traps under EL1-only hypervisors
+/// such as macOS HVF).
+pub const INTID_VTIMER: u32 = 27;
 /// Spurious INTID.
+#[allow(dead_code)]
 pub const INTID_SPURIOUS: u32 = 1023;
 
 /// Timer tick rate for Phase 4.
 pub const TIMER_HZ: u64 = 100;
 
-/// PSCI (SMC64 function IDs via HVC conduit on QEMU virt).
+/// PSCI (SMC64 function IDs via SMC conduit on QEMU virt).
 pub const PSCI_CPU_ON: u64 = 0xC400_0003;
+/// PSCI standard status code: function or conduit not supported.
+pub const PSCI_RET_NOT_SUPPORTED: i64 = -1;
 pub const AP_MPIDR: u64 = 1; // core 1
 
+/// ESR_EL1.EC = 0x00 (Unknown reason — e.g. undefined SMC at EL1 without EL3).
+pub const EC_UNKNOWN: u64 = 0x00;
+
 /// PSTATE.DAIF set/clr values.
+#[allow(dead_code)]
 pub const DAIF_ALL: u64 = 0xF;
 
 #[inline(always)]
 pub fn dsb_sy() { unsafe { core::arch::asm!("dsb sy", options(nostack)) } }
+#[allow(dead_code)]
 #[inline(always)]
 pub fn isb() { unsafe { core::arch::asm!("isb", options(nostack)) } }
 #[inline(always)]

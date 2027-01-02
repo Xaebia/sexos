@@ -22,8 +22,8 @@ pub fn b_dead() -> bool { B_DEAD.load(Ordering::Acquire) }
 /// Build both task frames. Stacks/context are static; boot-only.
 pub fn init() {
     unsafe {
-        FRAME_A = context::build_frame(&raw mut context::STACK_A, task_a as u64);
-        FRAME_B = context::build_frame(&raw mut context::STACK_B, task_b as u64);
+        FRAME_A = context::build_frame(&raw mut context::STACK_A, task_a as *const () as u64);
+        FRAME_B = context::build_frame(&raw mut context::STACK_B, task_b as *const () as u64);
         CUR = 0;
     }
 }
@@ -40,7 +40,7 @@ pub fn start() -> ! {
 #[unsafe(no_mangle)]
 extern "C" fn sex_arm_tick(frame: u64, intid: u64) -> u64 {
     timer::reload();
-    if intid != super::registers::INTID_TIMER as u64 {
+    if intid != timer::expected_intid() as u64 {
         serial::write_str("[sex.arm.sched] FATAL stray_irq=");
         serial::write_dec(intid);
         serial::write_str("\n");
@@ -62,6 +62,16 @@ extern "C" fn sex_arm_tick(frame: u64, intid: u64) -> u64 {
 #[unsafe(no_mangle)]
 extern "C" fn sex_arm_kill_warden(esr: u64, far: u64, elr: u64, frame: u64) -> u64 {
     if !STARTED.load(Ordering::Acquire) {
+        // SAFETY: `frame` was saved on entry to `sex_arm_el1_sync` (272-byte
+        // frame layout matching `context.rs`). Only the guarded PSCI `smc #0`
+        // probe at `sex_arm_psci_smc_insn` or the guarded `CNTP_TVAL_EL0`
+        // probe at `sex_arm_cntp_probe_insn` with `EC == 0x00` is recovered;
+        // every other boot-time synchronous fault stays fail-closed below.
+        if unsafe { super::smp::try_recover_psci_smc_fault(esr, elr, frame) }
+            || unsafe { super::timer::try_recover_cntp_fault(esr, elr, frame) }
+        {
+            return frame;
+        }
         serial::write_str("[sex.arm.panic] el1_sync_boot esr=0x");
         serial::write_hex(esr);
         serial::write_str(" far=0x");

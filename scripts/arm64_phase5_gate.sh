@@ -111,7 +111,9 @@ nm = subprocess.run([f"{sysroot}/lib/rustlib/aarch64-apple-darwin/bin/llvm-nm",
 syms = {l.split()[2]: int(l.split()[0],16) for l in nm.stdout.splitlines() if len(l.split())>=3}
 need = ['sex_arm_vectors','sex_arm_el0_enter','sex_arm_rust_el0_warden',
         'sex_arm_restore_eret','sex_arm_first','sex_arm_tick','sex_arm_kill_warden',
-        'sex_arm_ap_entry','sex_arm_ap_main','arm64_phase4_entry','AP_STACK',
+        'sex_arm_ap_entry','sex_arm_ap_main','sex_arm_psci_cpu_on_smc',
+        'sex_arm_psci_smc_insn','sex_arm_cntp_write_tval','sex_arm_cntp_probe_insn',
+        'arm64_phase4_entry','AP_STACK',
         'sex_arm_svc','arm64_phase6_entry',
         '__kernel_start','__kernel_end','__bss_start']
 for s in need:
@@ -207,51 +209,63 @@ grep -q '=0x400030' kernel-arm64/src/exceptions.rs || fail "missing 0x400030 con
 # ── RUNTIME ───────────────────────────────────────────────────────────────
 RUNTIME="SKIP_NO_QEMU"
 if command -v qemu-system-aarch64 >/dev/null 2>&1; then
-  note "runtime: qemu-system-aarch64 found, booting"
+  ACCEL="${ARM64_QEMU_ACCEL:-tcg}"
+  note "runtime: qemu-system-aarch64 found, booting (accel=$ACCEL)"
   LOG=/tmp/arm64_phase56_qemu.log
   : > "$LOG"
-  qemu-system-aarch64 -M virt,gic-version=3,virtualization=on -cpu max -smp 2 -m 512M -nographic \
-      -kernel target/aarch64-sex/release/sex-kernel-arm64 > "$LOG" 2>&1 &
+  if [ "$ACCEL" = "hvf" ]; then
+    qemu-system-aarch64 -accel hvf -M virt,gic-version=3 -cpu max -smp 2 -m 512M -nographic \
+        -kernel target/aarch64-sex/release/sex-kernel-arm64 > "$LOG" 2>&1 &
+  else
+    qemu-system-aarch64 -M virt,gic-version=3,virtualization=on -cpu max -smp 2 -m 512M -nographic \
+        -kernel target/aarch64-sex/release/sex-kernel-arm64 > "$LOG" 2>&1 &
+  fi
   QPID=$!
   sleep 8
   kill "$QPID" 2>/dev/null
   wait "$QPID" 2>/dev/null
-  python3 - "$LOG" <<'PY' && RUNTIME="PASS" || { RUNTIME="FAIL"; fail "runtime marker scan failed"; }
+  SCAN_RC=0
+  python3 - "$LOG" <<'PY' || SCAN_RC=$?
 import sys
 try:
     log = open(sys.argv[1], errors='replace').read()
 except FileNotFoundError:
     sys.exit(1)
-order = ['[sex.arm.entry]', '[sex.arm.el1] ok=1', '[sex.arm.dtb]',
-         '[sex.arm.uart] pl011=ok', 'SEX_ARM_ALIVE',
-         '[sex.arm.mmu] tables=ok', '[sex.arm.mmu] on=1', '[sex.arm.mmu] wx=1',
-         '[sex.arm.mmu] hhdm=ok', 'SEX_ARM_MMU_OK', '[sex.arm.exc] vbar=ok',
-         '[sex.arm.el0] enter=1',
-         '[sex.arm.neg] el0_read_kernel=aborted',
-         '[sex.arm.neg] el0_write_ro=aborted',
-         '[sex.arm.neg] el0_exec_data=aborted',
-         '[sex.arm.el0] done=1', 'SEX_ARM_PHASE3_OK',
-         '[sex.arm.p4] entry=1', '[sex.arm.gic] gicd=ok', '[sex.arm.gic] gicr=ok',
-         '[sex.arm.gic] cpuif=ok', '[sex.arm.gic] ppi30=on',
-         '[sex.arm.smp] ap_boot=1', 'SEX_ARM_AP_OK',
-         '[sex.arm.smp] ap_ack=1', '[sex.arm.timer] freq=',
-         '[sex.arm.sched] start=1',
-         # Runtime truth (2026-07-22): each task burns its 3 prints inside
-         # one 10ms tick slice (prints at CPU speed, switches at 100Hz), so
-         # the canonical order is a1,a2,a3,b1,b2,b3 — the preemption switch,
-         # kill containment and survivor completion are what is proven.
-         '[sex.arm.sched] a_run=1', '[sex.arm.sched] a_run=2',
-         '[sex.arm.sched] a_run=3', '[sex.arm.sched] b_run=1',
-         '[sex.arm.sched] b_run=2', '[sex.arm.sched] b_run=3',
-         '[sex.arm.neg] kill_task=contained',
-         '[sex.arm.sched] a_after_dead=10', 'SEX_ARM_PHASE4_OK',
-         '[sex.arm.p5] entry=1', '[sex.arm.timer] off=1',
-         '[sex.arm.el0] enter2=1', '[sex.arm.el0] done2=1',
-         '[sex.arm.svc] echo=ok', '[sex.arm.svc] cap_bad=ERR_CAP_INVALID',
-         '[sex.arm.svc] cap_good=ok', 'SEX_ARM_PHASE5_OK',
-         '[sex.arm.p6] entry=1', '[sex.arm.poe] id_aa64mmfr3=',
-         'SEX_ARM_POE_TAGGED', 'SEX_ARM_PHASE6_OK',
-         '[sex.arm.p7] deferred=1']
+pre_smp = ['[sex.arm.entry]', '[sex.arm.el1] ok=1', '[sex.arm.dtb]',
+           '[sex.arm.uart] pl011=ok', 'SEX_ARM_ALIVE',
+           '[sex.arm.mmu] tables=ok', '[sex.arm.mmu] on=1', '[sex.arm.mmu] wx=1',
+           '[sex.arm.mmu] hhdm=ok', 'SEX_ARM_MMU_OK', '[sex.arm.exc] vbar=ok',
+           '[sex.arm.el0] enter=1',
+           '[sex.arm.neg] el0_read_kernel=aborted',
+           '[sex.arm.neg] el0_write_ro=aborted',
+           '[sex.arm.neg] el0_exec_data=aborted',
+           '[sex.arm.el0] done=1', 'SEX_ARM_PHASE3_OK',
+           '[sex.arm.p4] entry=1', '[sex.arm.gic] gicd=ok', '[sex.arm.gic] gicr=ok',
+           '[sex.arm.gic] cpuif=ok', '[sex.arm.gic] ppi30=on']
+smp_full = ['[sex.arm.smp] ap_boot=1', 'SEX_ARM_AP_OK',
+            '[sex.arm.smp] ap_ack=1']
+smp_skip = ['[sex.arm.smp] ap_boot=skip_no_psci',
+            '[sex.arm.smp] ap_ack=0']
+post_smp = ['[sex.arm.timer] freq=',
+            '[sex.arm.sched] start=1',
+            # Runtime truth (2026-07-22): each task burns its 3 prints inside
+            # one 10ms tick slice (prints at CPU speed, switches at 100Hz), so
+            # the canonical order is a1,a2,a3,b1,b2,b3 — the preemption switch,
+            # kill containment and survivor completion are what is proven.
+            '[sex.arm.sched] a_run=1', '[sex.arm.sched] a_run=2',
+            '[sex.arm.sched] a_run=3', '[sex.arm.sched] b_run=1',
+            '[sex.arm.sched] b_run=2', '[sex.arm.sched] b_run=3',
+            '[sex.arm.neg] kill_task=contained',
+            '[sex.arm.sched] a_after_dead=10', 'SEX_ARM_PHASE4_OK',
+            '[sex.arm.p5] entry=1', '[sex.arm.timer] off=1',
+            '[sex.arm.el0] enter2=1', '[sex.arm.el0] done2=1',
+            '[sex.arm.svc] echo=ok', '[sex.arm.svc] cap_bad=ERR_CAP_INVALID',
+            '[sex.arm.svc] cap_good=ok', 'SEX_ARM_PHASE5_OK',
+            '[sex.arm.p6] entry=1', '[sex.arm.poe] id_aa64mmfr3=',
+            'SEX_ARM_POE_TAGGED', 'SEX_ARM_PHASE6_OK',
+            '[sex.arm.p7] deferred=1']
+skip_no_psci = '[sex.arm.smp] ap_boot=skip_no_psci' in log
+order = pre_smp + (smp_skip if skip_no_psci else smp_full) + post_smp
 pos = -1
 for m in order:
     i = log.find(m, pos + 1)
@@ -259,18 +273,32 @@ for m in order:
         print(f"[gate56] missing marker: {m}")
         sys.exit(1)
     pos = i
-for bad in ['[sex.arm.panic]', 'SEX_ARM_PHASE3_FAIL', 'SEX_ARM_PHASE4_FAIL',
+bad_list = ['[sex.arm.panic]', 'SEX_ARM_PHASE3_FAIL', 'SEX_ARM_PHASE4_FAIL',
             'SEX_ARM_PHASE5_FAIL', 'FAILCLOSED', 'MISMATCH', 'FATAL',
             'unexpected=1', 'stray_irq', 'kill_survivor', 'ap_timeout',
-            'psci_ret']:
+            'psci_ret']
+if skip_no_psci:
+    bad_list.extend(['[sex.arm.smp] ap_boot=1', 'SEX_ARM_AP_OK', '[sex.arm.smp] ap_ack=1'])
+for bad in bad_list:
     if bad in log:
         print(f"[gate56] negative marker present: {bad}")
         sys.exit(1)
 if log.count('[sex.arm.entry]') != 1:
     print("[gate56] entry marker repeated — reboot loop")
     sys.exit(1)
+if skip_no_psci:
+    print("[gate56] runtime markers OK (single-core; SMP skipped: no PSCI conduit)")
+    sys.exit(77)
 print("[gate56] runtime markers OK")
 PY
+  if [ "$SCAN_RC" -eq 0 ]; then
+    RUNTIME="PASS"
+  elif [ "$SCAN_RC" -eq 77 ]; then
+    RUNTIME="SKIP_NO_PSCI"
+  else
+    RUNTIME="FAIL"
+    fail "runtime marker scan failed"
+  fi
 else
   note "runtime: qemu-system-aarch64 absent"
 fi
