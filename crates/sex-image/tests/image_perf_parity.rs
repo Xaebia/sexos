@@ -794,7 +794,11 @@ fn fit_within_zero_lsb_parity_all_paths() {
         (14, 10, 7, 5),       // exact 2x2 (odd output width)
         (16, 8, 8, 4),        // exact 2x2 (exact NEON chunk)
         (38, 18, 19, 9),      // exact 2x2 (NEON + scalar tail)
-        (120, 90, 80, 60),    // exact 1.5x (max_bw==2, bh==1 & bh==2)
+        (120, 90, 80, 60),    // exact 1.5x (3:2 SIMD opaque & alpha)
+        (6, 6, 4, 4),         // exact 1.5x tiny (< 8 tail only)
+        (12, 9, 8, 6),        // exact 1.5x (exact 1 NEON chunk)
+        (18, 15, 12, 10),     // exact 1.5x (NEON + scalar tail)
+        (42, 30, 28, 20),     // exact 1.5x (multiple NEON + tail)
         (192, 108, 128, 72),  // 16:9 1.5x
         (137, 89, 91, 59),    // prime ratio in (1, 2)
         (120, 90, 40, 30),    // exact 3x3 (uniform non-pow2 -> finalize_alpha_uniform_u32)
@@ -870,10 +874,10 @@ fn rotate_and_view_zero_lsb_parity_all_fast_paths() {
         }
     }
 
-    // View: exercise 50%, 75%, 100%, 150%, 200% streaming SIMD + odd alignments + unclamped pans.
+    // View: exercise 25%, 50%, 75%, 100%, 150%, 200%, 400% streaming SIMD + odd alignments + unclamped pans.
     for &(w, h) in &[(16, 12), (48, 36), (120, 64), (256, 33)] {
         let img = make_alpha_image(w, h, (w as u64) * 17 + h as u64);
-        for &pct in &[25u32, 50, 75, 100, 125, 150, 200, 300] {
+        for &pct in &[25u32, 50, 75, 100, 125, 150, 200, 300, 400] {
             let (sw, sh) = scaled((w, h), pct);
             for &(aw, ah) in &[(1, 1), (13, 7), (47, 29), (144, 48), (300, 50)] {
                 for pan in [
@@ -977,6 +981,36 @@ fn security_png_and_limits_and_fit_within_overflow_guards() {
     // Truncated pixels vec rejected cleanly instead of panicking.
     let bad = Image { width: 100, height: 100, pixels: vec![0; 10] };
     assert_eq!(bad.fit_within(50, 50), Err(Error::TooLarge));
+
+    // Zero-dimension images must be rejected cleanly (no div-by-zero in fit_within).
+    let zero_w = Image { width: 0, height: 100, pixels: vec![] };
+    assert_eq!(zero_w.fit_within(10, 10), Err(Error::TooLarge));
+    let zero_h = Image { width: 100, height: 0, pixels: vec![] };
+    assert_eq!(zero_h.fit_within(10, 10), Err(Error::TooLarge));
+
+    // Overflowing pixel() coordinates never panic.
+    let huge = Image { width: usize::MAX, height: usize::MAX, pixels: vec![] };
+    assert_eq!(huge.pixel(0, 2), None);
+
+    // view module zero-dim, extreme pan, and huge-dim overflow guards never panic.
+    let mut out1 = [0u32; 4];
+    assert_eq!(view_into(&[], (0, 0), 100, (0, 0), &mut out1, (4, 4)), (0, 0));
+    assert_eq!(view_into(&[], (0, 10), 100, (0, 0), &mut out1, (4, 4)), (0, 0));
+    assert_eq!(view_into(&[], (10, 0), 100, (0, 0), &mut out1, (4, 4)), (0, 0));
+    assert_eq!(
+        view_into(&[0xAABB_CCDD], (1, 1), 100, (usize::MAX, usize::MAX), &mut out1, (1, 1)),
+        (1, 1)
+    );
+    assert_eq!(out1[0], 0xAABB_CCDD);
+    assert_eq!(
+        view_into(&[0x1122_3344], (1, 1), 400, (usize::MAX, usize::MAX), &mut out1, (4, 1)),
+        (4, 1)
+    );
+    assert_eq!(out1, [0x1122_3344; 4]);
+    let _ = clamp_pan((0, 0), (usize::MAX, usize::MAX), (0, 0));
+    let _ = sex_image::view::fit_percent((1, 1), (usize::MAX, usize::MAX));
+    let _ = scaled((usize::MAX, usize::MAX), 200);
+    assert_eq!(rotate_into(&[], (usize::MAX, 2), 1, &mut []), (0, 0));
 }
 
 #[test]
@@ -1129,6 +1163,27 @@ fn bench_before_vs_after_all_hotpaths() {
         bp50_15 / ap50_15
     );
 
+    // 1.5x alpha (1200x900 -> 800x600)
+    let alpha_1200 = make_alpha_image(1200, 900, 0xA11C_E004);
+    let (bmin_15a, bp50_15a) = measure_us(warmup, iters, || {
+        let out = before_baseline::fit_within_prev_strips(black_box(&alpha_1200), 800, 600);
+        black_box(out.pixels[0]);
+    });
+    let (amin_15a, ap50_15a) = measure_us_with_setup(
+        warmup,
+        iters,
+        || alpha_1200.clone(),
+        |img| {
+            let out = black_box(img).fit_within(800, 600).unwrap();
+            black_box(out.pixels[0]);
+        },
+    );
+    eprintln!(
+        "[W14 BENCH] fit_within 1200x900->800x600 ALPHA  (1.5x): BEFORE min={bmin_15a:.1}us p50={bp50_15a:.1}us | AFTER min={amin_15a:.1}us p50={ap50_15a:.1}us -> {:.2}x (p50 {:.2}x)",
+        bmin_15a / amin_15a,
+        bp50_15a / ap50_15a
+    );
+
     // --- 2. Single-pass decode() vs double-header decode() ---
     for name in ["gradient.png", "gradient_q95.jpg", "gradient_lossless.webp"] {
         let bytes = fixture(name);
@@ -1203,15 +1258,17 @@ fn bench_before_vs_after_all_hotpaths() {
         );
     }
 
-    // --- 5. view_into 4K->1080p (50%, 75%, 150%, 200%) ---
+    // --- 5. view_into 4K->1080p (25%, 50%, 75%, 150%, 200%, 400%) ---
     let src_4k = make_opaque_image(3840, 2160, 0xFACE_B00C);
     let mut v_b = vec![0u32; 1920 * 1080];
     let mut v_a = vec![0u32; 1920 * 1080];
     for (pct, raw_pan) in [
-        (50u32, (0isize, 0isize)),
+        (25u32, (0isize, 0isize)),
+        (50, (0, 0)),
         (75, (417, 233)),
         (150, (1337, 777)),
         (200, (1500, 900)),
+        (400, (2000, 1200)),
     ] {
         let pan = clamp_pan(raw_pan, scaled((3840, 2160), pct), (1920, 1080));
         let (_, bp50_v) = measure_us(warmup, iters, || {
