@@ -3,7 +3,6 @@
 
 use crate::transactions::SexshopService;
 use crate::{OP_SEXSHOP_GRAFT, OP_SEXSHOP_PRUNE, OP_SEXSHOP_QUERY};
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -133,7 +132,9 @@ pub fn caller_for_pd(caller_pd: u32, spindle_pd: u32, sexshop_pd: u32) -> Caller
 pub struct CallerAuthority {
     shell_pd: u32,
     spindle_pds: Vec<u32>,
-    grants: BTreeMap<u32, CallerPrivilege>,
+    spindle_mask: u64,
+    spindle_high: Vec<u32>,
+    grants: Vec<(u32, CallerPrivilege)>,
 }
 
 impl CallerAuthority {
@@ -147,14 +148,36 @@ impl CallerAuthority {
     /// Builds a custom authority table (primarily for unit tests or alternate topologies).
     pub fn new(shell_pd: u32, spindle_pds: Vec<u32>, sexshop_pd: u32) -> Self {
         let filtered_spindles: Vec<u32> = spindle_pds.into_iter().filter(|&pd| pd != 0).collect();
-        let mut grants = BTreeMap::new();
-        if sexshop_pd != 0 && !filtered_spindles.contains(&sexshop_pd) {
-            grants.insert(sexshop_pd, CallerPrivilege::SystemSexshop);
+        let mut spindle_mask = 0u64;
+        let mut spindle_high = Vec::new();
+        for &pd in &filtered_spindles {
+            if pd < 64 {
+                spindle_mask |= 1u64 << pd;
+            } else {
+                spindle_high.push(pd);
+            }
         }
-        Self {
+        spindle_high.sort_unstable();
+        spindle_high.dedup();
+        let mut auth = Self {
             shell_pd,
             spindle_pds: filtered_spindles,
-            grants,
+            spindle_mask,
+            spindle_high,
+            grants: Vec::new(),
+        };
+        if sexshop_pd != 0 && !auth.is_spindle(sexshop_pd) {
+            auth.grants.push((sexshop_pd, CallerPrivilege::SystemSexshop));
+        }
+        auth
+    }
+
+    #[inline]
+    fn is_spindle(&self, pd: u32) -> bool {
+        if pd < 64 {
+            (self.spindle_mask & (1u64 << pd)) != 0
+        } else {
+            !self.spindle_high.is_empty() && self.spindle_high.binary_search(&pd).is_ok()
         }
     }
 
@@ -172,23 +195,27 @@ impl CallerAuthority {
 
     /// Classifies a kernel-stamped `caller_pd`. PD 0 and unknown PDs always fail closed
     /// as [`CallerPrivilege::Unprivileged`].
+    #[inline]
     pub fn classify(&self, caller_pd: u32) -> CallerPrivilege {
         if caller_pd == 0 {
             return CallerPrivilege::Unprivileged;
         }
-        if self.spindle_pds.contains(&caller_pd) {
+        if self.is_spindle(caller_pd) {
             return CallerPrivilege::Spindle;
         }
-        self.grants
-            .get(&caller_pd)
-            .copied()
-            .unwrap_or(CallerPrivilege::Unprivileged)
+        if self.grants.is_empty() {
+            return CallerPrivilege::Unprivileged;
+        }
+        match self.grants.binary_search_by_key(&caller_pd, |&(pd, _)| pd) {
+            Ok(idx) => self.grants[idx].1,
+            Err(_) => CallerPrivilege::Unprivileged,
+        }
     }
 
     /// Only Silk Shell or a BOOT Spindle domain may grant or revoke dynamic PD privileges.
+    #[inline]
     pub fn can_manage_grants(&self, caller_pd: u32) -> bool {
-        caller_pd != 0
-            && (caller_pd == self.shell_pd || self.spindle_pds.contains(&caller_pd))
+        caller_pd != 0 && (caller_pd == self.shell_pd || self.is_spindle(caller_pd))
     }
 
     /// Grants `tier` (`ReadOnlyAudit`, `PkgGranted`, or `SystemSexshop`) to `target_pd`.
@@ -202,10 +229,7 @@ impl CallerAuthority {
         if !self.can_manage_grants(granter_pd) {
             return Err("denied: caller may not grant sexshop PD authority");
         }
-        if target_pd == 0
-            || target_pd == self.shell_pd
-            || self.spindle_pds.contains(&target_pd)
-        {
+        if target_pd == 0 || target_pd == self.shell_pd || self.is_spindle(target_pd) {
             return Err("invalid target PD for dynamic grant");
         }
         match tier {
@@ -216,10 +240,15 @@ impl CallerAuthority {
                 return Err("cannot dynamically grant Spindle or Unprivileged tier");
             }
         }
-        if !self.grants.contains_key(&target_pd) && self.grants.len() >= MAX_GRANTED_PDS {
-            return Err("dynamic PD grant table full");
+        match self.grants.binary_search_by_key(&target_pd, |&(pd, _)| pd) {
+            Ok(idx) => self.grants[idx].1 = tier,
+            Err(idx) => {
+                if self.grants.len() >= MAX_GRANTED_PDS {
+                    return Err("dynamic PD grant table full");
+                }
+                self.grants.insert(idx, (target_pd, tier));
+            }
         }
-        self.grants.insert(target_pd, tier);
         Ok(())
     }
 
@@ -231,7 +260,12 @@ impl CallerAuthority {
         if target_pd == 0 {
             return Err("invalid target PD");
         }
-        Ok(self.grants.remove(&target_pd).is_some())
+        if let Ok(idx) = self.grants.binary_search_by_key(&target_pd, |&(pd, _)| pd) {
+            self.grants.remove(idx);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Automatically revokes dynamic authority when the kernel reports an app exit (`OP_APP_EXIT`).
@@ -239,7 +273,12 @@ impl CallerAuthority {
         if exited_pd == 0 {
             return false;
         }
-        self.grants.remove(&exited_pd).is_some()
+        if let Ok(idx) = self.grants.binary_search_by_key(&exited_pd, |&(pd, _)| pd) {
+            self.grants.remove(idx);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -466,23 +505,51 @@ pub fn pack_inline_name(name: &str) -> Option<(u64, u64, usize)> {
     ))
 }
 
-/// Decodes a packed 1..=16 byte name from `(w0, w1, len)`, rejecting non-zero padding bytes
-/// or invalid package/program names.
-pub fn unpack_inline_name(w0: u64, w1: u64, len: usize) -> Option<String> {
-    if len == 0 || len > 16 {
+/// Stack-allocated decoded inline name (1..=16 valid name bytes, zero heap allocation).
+struct InlineName {
+    buf: [u8; 16],
+    len: u8,
+}
+
+impl InlineName {
+    #[inline]
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
+    }
+}
+
+/// Returns `true` if any padding byte at or after `len` (in `1..=16`) across `(w0, w1)` is non-zero.
+#[inline]
+const fn has_nonzero_padding(w0: u64, w1: u64, len: usize) -> bool {
+    if len <= 8 {
+        w1 != 0 || (len < 8 && (w0 >> (len * 8)) != 0)
+    } else {
+        len < 16 && (w1 >> ((len - 8) * 8)) != 0
+    }
+}
+
+#[inline]
+fn unpack_inline_name_stack(w0: u64, w1: u64, len: usize) -> Option<InlineName> {
+    if len == 0 || len > 16 || has_nonzero_padding(w0, w1, len) {
         return None;
     }
-    let mut raw = [0u8; 16];
-    raw[0..8].copy_from_slice(&w0.to_le_bytes());
-    raw[8..16].copy_from_slice(&w1.to_le_bytes());
-    if raw[len..].iter().any(|&b| b != 0) {
-        return None;
-    }
-    let s = core::str::from_utf8(&raw[..len]).ok()?;
+    let mut buf = [0u8; 16];
+    buf[0..8].copy_from_slice(&w0.to_le_bytes());
+    buf[8..16].copy_from_slice(&w1.to_le_bytes());
+    let s = core::str::from_utf8(&buf[..len]).ok()?;
     if !sex_pkg::valid_name(s) {
         return None;
     }
-    Some(s.to_string())
+    Some(InlineName {
+        buf,
+        len: len as u8,
+    })
+}
+
+/// Decodes a packed 1..=16 byte name from `(w0, w1, len)`, rejecting non-zero padding bytes
+/// or invalid package/program names.
+pub fn unpack_inline_name(w0: u64, w1: u64, len: usize) -> Option<String> {
+    unpack_inline_name_stack(w0, w1, len).map(|n| n.as_str().to_string())
 }
 
 /// Encodes `(arg0, arg1, arg2)` for `OP_SEXSHOP_PRUNE`.
@@ -647,7 +714,7 @@ impl StagingSession {
 pub struct PdxServer<B: StoreBackend> {
     service: SexshopService<B>,
     authority: CallerAuthority,
-    sessions: BTreeMap<u32, StagingSession>,
+    sessions: Vec<(u32, StagingSession)>,
 }
 
 impl<B: StoreBackend> PdxServer<B> {
@@ -655,7 +722,7 @@ impl<B: StoreBackend> PdxServer<B> {
         Self {
             service,
             authority,
-            sessions: BTreeMap::new(),
+            sessions: Vec::new(),
         }
     }
 
@@ -679,10 +746,38 @@ impl<B: StoreBackend> PdxServer<B> {
         self.sessions.len()
     }
 
+    #[inline]
+    fn session_index(&self, caller_pd: u32) -> Option<usize> {
+        self.sessions.iter().position(|(pd, _)| *pd == caller_pd)
+    }
+
+    #[inline]
+    fn session_get_mut(&mut self, caller_pd: u32) -> Option<&mut StagingSession> {
+        self.sessions
+            .iter_mut()
+            .find(|(pd, _)| *pd == caller_pd)
+            .map(|(_, s)| s)
+    }
+
+    #[inline]
+    fn session_upsert(&mut self, caller_pd: u32, session: StagingSession) {
+        if let Some(idx) = self.session_index(caller_pd) {
+            self.sessions[idx].1 = session;
+        } else {
+            self.sessions.push((caller_pd, session));
+        }
+    }
+
+    #[inline]
+    fn session_remove(&mut self, caller_pd: u32) -> Option<StagingSession> {
+        let idx = self.session_index(caller_pd)?;
+        Some(self.sessions.swap_remove(idx).1)
+    }
+
     fn total_declared_staged_excluding(&self, caller_pd: u32) -> usize {
         self.sessions
             .iter()
-            .filter(|(&pd, _)| pd != caller_pd)
+            .filter(|(pd, _)| *pd != caller_pd)
             .map(|(_, s)| s.declared_budget())
             .fold(0usize, usize::saturating_add)
     }
@@ -703,7 +798,7 @@ impl<B: StoreBackend> PdxServer<B> {
             if let Ok(exited_pd) = u32::try_from(arg0) {
                 if exited_pd != 0 {
                     self.authority.revoke_on_exit(exited_pd);
-                    self.sessions.remove(&exited_pd);
+                    self.session_remove(exited_pd);
                 }
             }
             return None;
@@ -742,7 +837,7 @@ impl<B: StoreBackend> PdxServer<B> {
                     }
                     return match self.authority.revoke(caller_pd, target_pd) {
                         Ok(removed) => {
-                            self.sessions.remove(&target_pd);
+                            self.session_remove(target_pd);
                             Some(removed as u64)
                         }
                         Err(_) => Some(ERR_INVALID_REQUEST),
@@ -763,8 +858,8 @@ impl<B: StoreBackend> PdxServer<B> {
 
         let reply = match type_id {
             OP_SEXSHOP_GRAFT => self.handle_graft(caller_pd, priv_tier, arg0, arg1, arg2),
-            OP_SEXSHOP_PRUNE => self.handle_prune(priv_tier, arg0, arg1, arg2),
-            OP_SEXSHOP_QUERY => self.handle_query(priv_tier, arg0, arg1, arg2),
+            OP_SEXSHOP_PRUNE => self.handle_prune(arg0, arg1, arg2),
+            OP_SEXSHOP_QUERY => self.handle_query(arg0, arg1, arg2),
             _ => ERR_INVALID_REQUEST,
         };
         Some(reply)
@@ -800,7 +895,7 @@ impl<B: StoreBackend> PdxServer<B> {
                 {
                     return ERR_PAYLOAD_TOO_LARGE;
                 }
-                if !self.sessions.contains_key(&caller_pd)
+                if self.session_index(caller_pd).is_none()
                     && self.sessions.len() >= MAX_STAGING_SESSIONS
                 {
                     return ERR_SESSION_LIMIT;
@@ -816,7 +911,7 @@ impl<B: StoreBackend> PdxServer<B> {
                 if other_bytes.saturating_add(session.declared_budget()) > MAX_TOTAL_STAGED_BYTES {
                     return ERR_PAYLOAD_TOO_LARGE;
                 }
-                self.sessions.insert(caller_pd, session);
+                self.session_upsert(caller_pd, session);
                 0
             }
             GRAFT_SUBOP_TRUST_HYBRID_BEGIN => {
@@ -837,7 +932,7 @@ impl<B: StoreBackend> PdxServer<B> {
                 if key_len > MAX_HYBRID_KEY_BYTES {
                     return ERR_PAYLOAD_TOO_LARGE;
                 }
-                if !self.sessions.contains_key(&caller_pd)
+                if self.session_index(caller_pd).is_none()
                     && self.sessions.len() >= MAX_STAGING_SESSIONS
                 {
                     return ERR_SESSION_LIMIT;
@@ -847,7 +942,7 @@ impl<B: StoreBackend> PdxServer<B> {
                 if other_bytes.saturating_add(session.declared_budget()) > MAX_TOTAL_STAGED_BYTES {
                     return ERR_PAYLOAD_TOO_LARGE;
                 }
-                self.sessions.insert(caller_pd, session);
+                self.session_upsert(caller_pd, session);
                 0
             }
             GRAFT_SUBOP_CHUNK => {
@@ -855,16 +950,13 @@ impl<B: StoreBackend> PdxServer<B> {
                 let section = ((arg0 >> 8) & 0xFF) as u8;
                 let chunk_len = ((arg0 >> 16) & 0xFFFF) as usize;
                 let offset = (arg0 >> 32) as usize;
-                if chunk_len == 0 || chunk_len > 16 {
+                if chunk_len == 0
+                    || chunk_len > 16
+                    || has_nonzero_padding(arg1, arg2, chunk_len)
+                {
                     return ERR_INVALID_REQUEST;
                 }
-                let mut raw = [0u8; 16];
-                raw[0..8].copy_from_slice(&arg1.to_le_bytes());
-                raw[8..16].copy_from_slice(&arg2.to_le_bytes());
-                if raw[chunk_len..].iter().any(|&b| b != 0) {
-                    return ERR_INVALID_REQUEST;
-                }
-                let Some(session) = self.sessions.get_mut(&caller_pd) else {
+                let Some(session) = self.session_get_mut(caller_pd) else {
                     return ERR_NOT_FOUND;
                 };
                 let (buf, max_len) = match (session.is_trust_key, section) {
@@ -888,20 +980,24 @@ impl<B: StoreBackend> PdxServer<B> {
                 if end > max_len {
                     return ERR_PAYLOAD_TOO_LARGE;
                 }
+                if buf.is_empty() && buf.capacity() < max_len {
+                    buf.reserve_exact(max_len);
+                }
+                let mut raw = [0u8; 16];
+                raw[0..8].copy_from_slice(&arg1.to_le_bytes());
+                raw[8..16].copy_from_slice(&arg2.to_le_bytes());
                 buf.extend_from_slice(&raw[..chunk_len]);
                 buf.len() as u64
             }
             GRAFT_SUBOP_COMMIT => {
+                self.service.record_op();
                 if (arg0 >> 8) != 0 || arg1 != 0 || arg2 != 0 {
-                    self.service.record_op();
                     return ERR_INVALID_REQUEST;
                 }
-                let Some(session) = self.sessions.remove(&caller_pd) else {
-                    self.service.record_op();
+                let Some(session) = self.session_remove(caller_pd) else {
                     return ERR_NOT_FOUND;
                 };
                 if session.is_trust_key {
-                    self.service.record_op();
                     return ERR_INVALID_REQUEST;
                 }
                 if session.catalogue.len() != session.expected_catalogue
@@ -909,54 +1005,42 @@ impl<B: StoreBackend> PdxServer<B> {
                     || session.pkg.len() != session.expected_pkg
                     || session.icon.len() != session.expected_icon
                     || session.pkg_name.is_empty()
+                    || session.repo_name.is_empty()
                 {
-                    self.service.record_op();
                     return ERR_INCOMPLETE;
                 }
                 let Ok(package_name) = core::str::from_utf8(&session.pkg_name) else {
-                    self.service.record_op();
                     return ERR_INVALID_REQUEST;
                 };
                 if !sex_pkg::valid_name(package_name) {
-                    self.service.record_op();
                     return ERR_INVALID_REQUEST;
                 }
-                let mut policy = TrustPolicy::ed25519([0u8; 32], 0);
-                if !session.repo_name.is_empty() {
-                    let Ok(repo) = core::str::from_utf8(&session.repo_name) else {
-                        self.service.record_op();
-                        return ERR_INVALID_REQUEST;
-                    };
-                    if !sex_pkg::valid_name(repo) {
-                        self.service.record_op();
-                        return ERR_INVALID_REQUEST;
-                    }
-                    policy = policy.with_repo(repo);
+                let Ok(repo) = core::str::from_utf8(&session.repo_name) else {
+                    return ERR_INVALID_REQUEST;
+                };
+                if !sex_pkg::valid_name(repo) {
+                    return ERR_INVALID_REQUEST;
                 }
+                let policy = TrustPolicy::ed25519([0u8; 32], 0).with_repo(repo);
                 let icon = if session.expected_icon > 0 {
                     Some(session.icon.as_slice())
                 } else {
                     None
                 };
-                let reply = dispatch(
-                    &mut self.service,
-                    priv_tier,
-                    SexshopRequest::Graft {
-                        catalogue_bytes: &session.catalogue,
-                        catalogue_sig: &session.sig,
-                        policy,
-                        package_name,
-                        pkg_bytes: &session.pkg,
-                        icon_bytes: icon,
-                        keep_previous: session.keep_previous,
-                    },
-                );
-                if reply.status == 0 {
-                    reply.tx_id & !REPLY_ERR_BIT
-                } else if reply.status == -13 {
-                    ERR_DENIED
-                } else {
-                    ERR_STORE_FAILED
+                // Caller privilege was already verified in `handle_message`; avoid redundant
+                // `dispatch` CAS-usage scans and reply string formatting.
+                match self.service.graft_from_catalogue(
+                    &session.catalogue,
+                    &session.sig,
+                    policy,
+                    package_name,
+                    &session.pkg,
+                    icon,
+                    false,
+                    session.keep_previous,
+                ) {
+                    Ok(receipt) => receipt.tx_id & !REPLY_ERR_BIT,
+                    Err(_) => ERR_STORE_FAILED,
                 }
             }
             GRAFT_SUBOP_TRUST_HYBRID_COMMIT => {
@@ -968,7 +1052,7 @@ impl<B: StoreBackend> PdxServer<B> {
                 if (arg0 >> 8) != 0 || arg1 != 0 || arg2 != 0 {
                     return ERR_INVALID_REQUEST;
                 }
-                let Some(session) = self.sessions.remove(&caller_pd) else {
+                let Some(session) = self.session_remove(caller_pd) else {
                     return ERR_NOT_FOUND;
                 };
                 if !session.is_trust_key {
@@ -987,7 +1071,7 @@ impl<B: StoreBackend> PdxServer<B> {
                 if (arg0 >> 8) != 0 || arg1 != 0 || arg2 != 0 {
                     return ERR_INVALID_REQUEST;
                 }
-                self.sessions.remove(&caller_pd);
+                self.session_remove(caller_pd);
                 0
             }
             GRAFT_SUBOP_ROLLBACK => {
@@ -1000,10 +1084,10 @@ impl<B: StoreBackend> PdxServer<B> {
                     return ERR_INVALID_REQUEST;
                 }
                 let name_len = ((arg0 >> 16) & 0xFF) as usize;
-                let Some(program) = unpack_inline_name(arg1, arg2, name_len) else {
+                let Some(program) = unpack_inline_name_stack(arg1, arg2, name_len) else {
                     return ERR_INVALID_REQUEST;
                 };
-                match self.service.rollback(&program) {
+                match self.service.rollback(program.as_str()) {
                     Ok(receipt) => receipt.tx_id & !REPLY_ERR_BIT,
                     Err(sex_pkg::journal::StoreError::NotInstalled(_))
                     | Err(sex_pkg::journal::StoreError::NoPreviousVersion(_)) => ERR_NOT_FOUND,
@@ -1017,82 +1101,48 @@ impl<B: StoreBackend> PdxServer<B> {
         }
     }
 
-    fn handle_prune(
-        &mut self,
-        priv_tier: CallerPrivilege,
-        arg0: u64,
-        arg1: u64,
-        arg2: u64,
-    ) -> u64 {
+    fn handle_prune(&mut self, arg0: u64, arg1: u64, arg2: u64) -> u64 {
+        self.service.record_op();
         if arg2 == 0 || arg2 > 16 {
-            self.service.record_op();
             return ERR_INVALID_REQUEST;
         }
-        let Some(name) = unpack_inline_name(arg0, arg1, arg2 as usize) else {
-            self.service.record_op();
+        let Some(name) = unpack_inline_name_stack(arg0, arg1, arg2 as usize) else {
             return ERR_INVALID_REQUEST;
         };
-        let reply = dispatch(
-            &mut self.service,
-            priv_tier,
-            SexshopRequest::Prune {
-                name_or_program: &name,
-            },
-        );
-        if reply.status == 0 {
-            reply.tx_id & !REPLY_ERR_BIT
-        } else if reply.status == -13 {
-            ERR_DENIED
-        } else {
-            ERR_NOT_FOUND
+        match self.service.prune(name.as_str()) {
+            Ok(receipt) => receipt.tx_id & !REPLY_ERR_BIT,
+            Err(_) => ERR_NOT_FOUND,
         }
     }
 
-    fn handle_query(
-        &mut self,
-        priv_tier: CallerPrivilege,
-        arg0: u64,
-        arg1: u64,
-        arg2: u64,
-    ) -> u64 {
+    fn handle_query(&mut self, arg0: u64, arg1: u64, arg2: u64) -> u64 {
         let subop = (arg0 & 0xFF) as u8;
         match subop {
             QUERY_SUBOP_CAS_BYTES => {
+                self.service.record_op();
                 if (arg0 >> 8) != 0 || arg1 != 0 || arg2 != 0 {
-                    self.service.record_op();
                     return ERR_INVALID_REQUEST;
                 }
-                let r = dispatch(&mut self.service, priv_tier, SexshopRequest::QueryStats);
-                if r.status == 0 {
-                    r.cas_bytes & !REPLY_ERR_BIT
-                } else {
-                    ERR_STORE_FAILED
-                }
+                let (_, cas_bytes, _) = self.service.engine().cas_usage();
+                cas_bytes & !REPLY_ERR_BIT
             }
             QUERY_SUBOP_INSTALLED_COUNT => {
+                self.service.record_op();
                 if (arg0 >> 8) != 0 || arg1 != 0 || arg2 != 0 {
-                    self.service.record_op();
                     return ERR_INVALID_REQUEST;
                 }
-                let r = dispatch(&mut self.service, priv_tier, SexshopRequest::QueryInstalled);
-                if r.status == 0 {
-                    (r.lines.len() as u64) & !REPLY_ERR_BIT
-                } else {
-                    ERR_STORE_FAILED
-                }
+                (self.service.installed_count() as u64) & !REPLY_ERR_BIT
             }
             QUERY_SUBOP_METADATA_VERSION => {
+                self.service.record_op();
                 if ((arg0 >> 8) & 0xFF) != 0 || (arg0 >> 24) != 0 {
-                    self.service.record_op();
                     return ERR_INVALID_REQUEST;
                 }
                 let name_len = ((arg0 >> 16) & 0xFF) as usize;
-                let Some(program) = unpack_inline_name(arg1, arg2, name_len) else {
-                    self.service.record_op();
+                let Some(program) = unpack_inline_name_stack(arg1, arg2, name_len) else {
                     return ERR_INVALID_REQUEST;
                 };
-                self.service.record_op();
-                match self.service.execution_metadata(&program) {
+                match self.service.execution_metadata(program.as_str()) {
                     Some(meta) => {
                         let major = (meta.version.0[0] as u64) & 0x7FFF_FFFF;
                         let minor = (meta.version.0[1] as u64) & 0xFFFF;
@@ -1103,39 +1153,28 @@ impl<B: StoreBackend> PdxServer<B> {
                 }
             }
             QUERY_SUBOP_CAS_BLOBS => {
+                self.service.record_op();
                 if (arg0 >> 8) != 0 || arg1 != 0 || arg2 != 0 {
-                    self.service.record_op();
                     return ERR_INVALID_REQUEST;
                 }
-                let r = dispatch(&mut self.service, priv_tier, SexshopRequest::QueryStats);
-                if r.status == 0 {
-                    (r.cas_blobs as u64) & !REPLY_ERR_BIT
-                } else {
-                    ERR_STORE_FAILED
-                }
+                let (cas_blobs, _, _) = self.service.engine().cas_usage();
+                (cas_blobs as u64) & !REPLY_ERR_BIT
             }
             QUERY_SUBOP_ORPHAN_BYTES => {
+                self.service.record_op();
                 if (arg0 >> 8) != 0 || arg1 != 0 || arg2 != 0 {
-                    self.service.record_op();
                     return ERR_INVALID_REQUEST;
                 }
-                let r = dispatch(&mut self.service, priv_tier, SexshopRequest::QueryStats);
-                if r.status == 0 {
-                    r.orphan_bytes & !REPLY_ERR_BIT
-                } else {
-                    ERR_STORE_FAILED
-                }
+                let (_, _, orphan_bytes) = self.service.engine().cas_usage();
+                orphan_bytes & !REPLY_ERR_BIT
             }
             QUERY_SUBOP_COMMITTED_COUNTS => {
+                self.service.record_op();
                 if (arg0 >> 8) != 0 || arg1 != 0 || arg2 != 0 {
-                    self.service.record_op();
                     return ERR_INVALID_REQUEST;
                 }
-                self.service.record_op();
-                let st = self.service.stats();
-                let grafts = st.grafts_committed & 0x7FFF_FFFF;
-                let prunes = st.prunes_committed & 0xFFFF_FFFF;
-                (grafts << 32) | prunes
+                let (grafts, prunes) = self.service.committed_counts();
+                ((grafts & 0x7FFF_FFFF) << 32) | (prunes & 0xFFFF_FFFF)
             }
             _ => {
                 self.service.record_op();
@@ -1277,7 +1316,7 @@ mod tests {
         let mut svc = SexshopService::new(MemoryStore::new());
         svc.engine_mut().trust_hybrid_key(&hybrid_vk).unwrap();
 
-        // Classical-only downgrade is refused.
+        // Classical-only downgrade is refused (with expected_repo pinned so it hits SignatureDowngrade).
         let ed_only_sig = sign_catalogue_ed25519(cat1_txt.as_bytes(), ed_seed);
         let classical_policy = dispatch(
             &mut svc,
@@ -1285,7 +1324,7 @@ mod tests {
             SexshopRequest::Graft {
                 catalogue_bytes: cat1_txt.as_bytes(),
                 catalogue_sig: ed_only_sig.as_bytes(),
-                policy: TrustPolicy::ed25519(ed_pk, 0),
+                policy: TrustPolicy::ed25519(ed_pk, 0).with_repo("thirdparty"),
                 package_name: "demo",
                 pkg_bytes: &v1_pkg,
                 icon_bytes: None,
@@ -1293,9 +1332,14 @@ mod tests {
             },
         );
         assert_eq!(classical_policy.status, -1);
+        assert!(
+            classical_policy.lines[0].contains("PQ hybrid"),
+            "unexpected error: {}",
+            classical_policy.lines[0]
+        );
         assert_eq!(svc.stats().cas_blobs, 0);
 
-        // Rogue ML-DSA pairing with trusted Ed25519 key is refused.
+        // Rogue ML-DSA pairing with trusted Ed25519 key is refused (with expected_repo pinned).
         let rogue_mldsa = [0x77; 32];
         let rogue_hybrid_vk = sex_crypt::hybrid::HybridSignKey::from_seeds(ed_seed, rogue_mldsa)
             .verifying_key()
@@ -1308,7 +1352,7 @@ mod tests {
             SexshopRequest::Graft {
                 catalogue_bytes: cat1_txt.as_bytes(),
                 catalogue_sig: rogue_hybrid_sig.as_bytes(),
-                policy: TrustPolicy::hybrid(ed_pk, rogue_hybrid_vk, 1),
+                policy: TrustPolicy::hybrid(ed_pk, rogue_hybrid_vk, 1).with_repo("thirdparty"),
                 package_name: "demo",
                 pkg_bytes: &v1_pkg,
                 icon_bytes: None,
@@ -1316,6 +1360,11 @@ mod tests {
             },
         );
         assert_eq!(rogue_pq.status, -1);
+        assert!(
+            rogue_pq.lines[0].contains("signature is invalid"),
+            "unexpected error: {}",
+            rogue_pq.lines[0]
+        );
         assert_eq!(svc.stats().cas_blobs, 0);
 
         // Unprivileged caller refused before any write.
@@ -1354,7 +1403,7 @@ mod tests {
             SexshopRequest::Graft {
                 catalogue_bytes: rogue_txt.as_bytes(),
                 catalogue_sig: rogue_sig.as_bytes(),
-                policy: TrustPolicy::hybrid(rogue_pk, rogue_vk, 1),
+                policy: TrustPolicy::hybrid(rogue_pk, rogue_vk, 1).with_repo("rogue"),
                 package_name: "rogue",
                 pkg_bytes: &rogue_pkg,
                 icon_bytes: None,
@@ -2160,6 +2209,465 @@ mod tests {
         assert_eq!(
             server.handle_message(BOOT_SPINDLE_PD, OP_SEXSHOP_GRAFT, b0, b1, b2),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn kintsugi_repo_pin_control_bytes_and_total_bytes_invariants() {
+        let ed_seed = [0xC1; 32];
+        let mldsa_seed = [0xD2; 32];
+        let ed_pk = public_key(ed_seed);
+        let hybrid_vk = sex_crypt::hybrid::HybridSignKey::from_seeds(ed_seed, mldsa_seed)
+            .verifying_key()
+            .to_bytes();
+        let pkg = make_pkg("kite", "1.0", b"\x7fELFkite", b"kite-data", ed_seed);
+        let entry = CatalogueEntry::from_package("kite-1.0.sexpkg", &pkg, &[ed_pk]).unwrap();
+        let cat = CatalogueManifest::new("main", 1, ed_pk, vec![entry]).to_canonical_text();
+        let sig = sign_catalogue_hybrid(cat.as_bytes(), ed_seed, mldsa_seed).unwrap();
+
+        // 1. Fail-before/pass-after: wire GRAFT_SUBOP_COMMIT without SECTION_REPO_NAME
+        // MUST fail at staging completeness with ERR_INCOMPLETE (not late ERR_STORE_FAILED).
+        let mut server = PdxServer::new(
+            SexshopService::new(MemoryStore::new()),
+            CallerAuthority::new_sexos_defaults(),
+        );
+        server.service_mut().trust_hybrid_key(&hybrid_vk).unwrap();
+        let (b0, b1, b2) =
+            encode_graft_begin_args(cat.len() as u32, sig.len() as u32, pkg.len() as u32, 0, false);
+        assert_eq!(
+            server.handle_message(BOOT_SPINDLE_PD, OP_SEXSHOP_GRAFT, b0, b1, b2),
+            Some(0)
+        );
+        send_section(&mut server, BOOT_SPINDLE_PD, SECTION_CATALOGUE, cat.as_bytes());
+        send_section(&mut server, BOOT_SPINDLE_PD, SECTION_SIG, sig.as_bytes());
+        send_section(&mut server, BOOT_SPINDLE_PD, SECTION_PKG, &pkg);
+        send_section(&mut server, BOOT_SPINDLE_PD, SECTION_PKG_NAME, b"kite");
+        let (c0, c1, c2) = encode_graft_commit_args();
+        assert_eq!(
+            server.handle_message(BOOT_SPINDLE_PD, OP_SEXSHOP_GRAFT, c0, c1, c2),
+            Some(ERR_INCOMPLETE)
+        );
+        assert_eq!(server.active_staging_sessions(), 0);
+
+        // 2. Service-level graft_from_catalogue rejects missing or invalid expected_repo.
+        let missing_repo = server.service_mut().graft_from_catalogue(
+            cat.as_bytes(),
+            sig.as_bytes(),
+            TrustPolicy::hybrid(ed_pk, hybrid_vk.clone(), 1),
+            "kite",
+            &pkg,
+            None,
+            false,
+            false,
+        );
+        assert!(matches!(
+            missing_repo,
+            Err(sex_pkg::journal::StoreError::Catalogue(
+                sex_pkg::catalogue::CatalogueError::Malformed(_)
+            ))
+        ));
+        let invalid_repo = server.service_mut().graft_from_catalogue(
+            cat.as_bytes(),
+            sig.as_bytes(),
+            TrustPolicy::hybrid(ed_pk, hybrid_vk, 1).with_repo("../evil"),
+            "kite",
+            &pkg,
+            None,
+            false,
+            false,
+        );
+        assert!(matches!(
+            invalid_repo,
+            Err(sex_pkg::journal::StoreError::Catalogue(
+                sex_pkg::catalogue::CatalogueError::Malformed(_)
+            ))
+        ));
+
+        // 3. C0 / DEL (0x7F) / C1 (U+0080..=U+009F) control bytes rejected in store paths & prefixes.
+        for bad in [
+            "bin/a\nb",
+            "bin/a\rb",
+            "bin/a\x1bb",
+            "bin/a\x7fb",
+            "bin/a\u{0085}b",
+            "bin/a\u{009b}b",
+        ] {
+            assert!(
+                validate_store_path(bad).is_err(),
+                "expected control-byte rejection for {:?}",
+                bad
+            );
+            assert!(server.service().engine().backend().list_prefix(bad).is_err());
+        }
+
+        // 4. Cached total_bytes stays exact across inserts, overwrites, budget rejection, and removes.
+        let mut mem = MemoryStore::with_budget(64);
+        mem.write_atomic("bin/a", &[1u8; 20]).unwrap();
+        assert_eq!(mem.total_bytes(), 20);
+        mem.write_atomic("bin/a", &[2u8; 35]).unwrap();
+        assert_eq!(mem.total_bytes(), 35);
+        assert!(mem.write_atomic("bin/b", &[3u8; 30]).is_err());
+        assert_eq!(mem.total_bytes(), 35);
+        mem.write_atomic("bin/b", &[3u8; 29]).unwrap();
+        assert_eq!(mem.total_bytes(), 64);
+        mem.remove("bin/a").unwrap();
+        assert_eq!(mem.total_bytes(), 29);
+        mem.remove("bin/missing").unwrap();
+        assert_eq!(mem.total_bytes(), 29);
+
+        // 5. DurableStore cached total_bytes stays exact across commits, reopen, and sync failure.
+        let mut dur = DurableStore::open(MemoryBacking::new(32 * 1024)).unwrap();
+        dur.write_atomic("bin/x", &[0xAA; 100]).unwrap();
+        dur.write_atomic("bin/x", &[0xBB; 40]).unwrap();
+        dur.write_atomic("bin/y", &[0xCC; 60]).unwrap();
+        assert_eq!(dur.total_bytes(), 100);
+        dur.backing_mut().inject_sync_failure();
+        assert!(dur.write_atomic("bin/z", &[0xDD; 50]).is_err());
+        assert_eq!(dur.total_bytes(), 100);
+        assert!(dur.remove("bin/x").is_err());
+        assert_eq!(dur.total_bytes(), 100);
+        dur.backing_mut().clear_sync_failure();
+        dur.remove("bin/x").unwrap();
+        assert_eq!(dur.total_bytes(), 60);
+        let reopened = DurableStore::open(dur.into_backing()).unwrap();
+        assert_eq!(reopened.total_bytes(), 60);
+
+        // 6. WorkspaceBuildCache replacing oldest key with larger payload evicts second-oldest
+        // cleanly without leaving stale LRU entries.
+        let mut cache = WorkspaceBuildCache::with_limits(100, 3);
+        let mk_fp = |tag: u8| sex_pkg::build_cache::BuildFingerprint([tag; 32]);
+        let (fp1, fp2, fp3) = (mk_fp(1), mk_fp(2), mk_fp(3));
+        assert_eq!(cache.store(fp1, vec![1u8; 40], "a").unwrap(), 0);
+        assert_eq!(cache.store(fp2, vec![2u8; 40], "b").unwrap(), 0);
+        // Replacing oldest fp1 with 70B forces inner byte eviction of fp2.
+        assert_eq!(cache.store(fp1, vec![3u8; 70], "a2").unwrap(), 1);
+        assert!(cache.contains(&fp1));
+        assert!(!cache.contains(&fp2));
+        // Storing fp3 (20B) fits within 100B and max_entries=3 without spuriously evicting fp1.
+        assert_eq!(cache.store(fp3, vec![4u8; 20], "c").unwrap(), 0);
+        assert!(cache.contains(&fp1));
+        assert!(cache.contains(&fp3));
+        assert_eq!(cache.stats().entry_count, 2);
+    }
+
+    #[test]
+    fn hot_path_parity_and_before_after_benchmarks() {
+        use alloc::collections::{BTreeMap, VecDeque};
+        use core::hint::black_box;
+        use sex_pkg::blake3_cas::blake3;
+        use sex_pkg::build_cache::{BuildArtifactCache, BuildFingerprint};
+        use std::time::Instant;
+
+        // ── 1. MemoryStore O(N) scan vs O(log N + K) range prefix + O(1) total_bytes ──
+        let mut mem = MemoryStore::with_budget(32 * 1024 * 1024);
+        let mut ref_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for i in 0..800usize {
+            let k = format!("cas/{i:064x}");
+            let v = vec![(i & 0xFF) as u8; 64];
+            mem.write_atomic(&k, &v).unwrap();
+            ref_map.insert(k, v);
+        }
+        for i in 0..16usize {
+            let k = format!("registry/app{i}/meta.txt");
+            let v = format!("name=app{i}\n").into_bytes();
+            mem.write_atomic(&k, &v).unwrap();
+            ref_map.insert(k, v);
+        }
+        mem.write_atomic("journal/1.wal", b"wal").unwrap();
+        ref_map.insert("journal/1.wal".into(), b"wal".to_vec());
+
+        // Parity check on list_prefix & total_bytes.
+        for pfx in ["", "registry/", "journal/", "cas/0000", "nonexistent/"] {
+            let before_res: Vec<String> = ref_map
+                .keys()
+                .filter(|k| k.starts_with(pfx))
+                .cloned()
+                .collect();
+            let after_res = mem.list_prefix(pfx).unwrap();
+            assert_eq!(before_res, after_res, "list_prefix parity mismatch for {pfx}");
+        }
+        let ref_total: u64 = ref_map.values().map(|v| v.len() as u64).sum();
+        assert_eq!(mem.total_bytes(), ref_total);
+
+        let iters_prefix = 2_000usize;
+        let t0 = Instant::now();
+        let mut acc_before = 0usize;
+        for _ in 0..iters_prefix {
+            let v: Vec<String> = ref_map
+                .keys()
+                .filter(|k| k.starts_with(black_box("journal/")))
+                .cloned()
+                .collect();
+            acc_before += black_box(v.len());
+        }
+        let dt_prefix_before = t0.elapsed();
+
+        let t1 = Instant::now();
+        let mut acc_after = 0usize;
+        for _ in 0..iters_prefix {
+            let v = mem.list_prefix(black_box("journal/")).unwrap();
+            acc_after += black_box(v.len());
+        }
+        let dt_prefix_after = t1.elapsed();
+        assert_eq!(acc_before, acc_after);
+
+        // MemoryStore write_atomic O(N) total_bytes sum vs O(1) cached total_bytes.
+        let iters_write = 1_500usize;
+        let mut ref_write_map = ref_map.clone();
+        let t0 = Instant::now();
+        for i in 0..iters_write {
+            let k = format!("bin/w{}", i & 31);
+            let existing = ref_write_map.get(&k).map_or(0, Vec::len);
+            let cur: usize = ref_write_map.values().map(Vec::len).sum();
+            let proj = cur.saturating_sub(existing) + 32;
+            assert!(proj <= 32 * 1024 * 1024);
+            ref_write_map.insert(k, black_box([0x5Au8; 32]).to_vec());
+        }
+        let dt_write_before = t0.elapsed();
+
+        let t1 = Instant::now();
+        for i in 0..iters_write {
+            let k = format!("bin/w{}", i & 31);
+            mem.write_atomic(&k, black_box(&[0x5Au8; 32])).unwrap();
+        }
+        let dt_write_after = t1.elapsed();
+        assert_eq!(
+            mem.total_bytes(),
+            ref_write_map.values().map(|v| v.len() as u64).sum::<u64>()
+        );
+
+        // ── 2. DurableStore commit_snapshot (3-alloc/3-copy vs 0-steady-alloc single-frame) ──
+        let mut dur_after = DurableStore::open(MemoryBacking::new(256 * 1024)).unwrap();
+        let mut dur_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for i in 0..40usize {
+            let k = format!("cas/{i:064x}");
+            let v = vec![(i as u8).wrapping_mul(7); 512];
+            dur_after.write_atomic(&k, &v).unwrap();
+            dur_files.insert(k, v);
+        }
+        // Verify bit-for-bit on-media parity between baseline 3-alloc framing and optimized framing.
+        let mut baseline_backing = MemoryBacking::new(256 * 1024);
+        let baseline_commit = |files: &BTreeMap<String, Vec<u8>>,
+                               gen: u64,
+                               slot: usize,
+                               slot_size: usize,
+                               backing: &mut MemoryBacking| {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&(files.len() as u32).to_le_bytes());
+            for (k, v) in files {
+                payload.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                payload.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                payload.extend_from_slice(k.as_bytes());
+                payload.extend_from_slice(v);
+            }
+            let mut header = [0u8; DURABLE_HEADER_BYTES];
+            header[0..8].copy_from_slice(&crate::storage::DURABLE_MAGIC);
+            header[8..12].copy_from_slice(&crate::storage::DURABLE_VERSION.to_le_bytes());
+            header[16..24].copy_from_slice(&gen.to_le_bytes());
+            header[24..32].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+            let mut hash_input = Vec::with_capacity(32 + payload.len());
+            hash_input.extend_from_slice(&header[0..32]);
+            hash_input.extend_from_slice(&payload);
+            let digest = blake3(&hash_input);
+            header[32..64].copy_from_slice(&digest.0);
+            let mut frame = Vec::with_capacity(DURABLE_HEADER_BYTES + payload.len());
+            frame.extend_from_slice(&header);
+            frame.extend_from_slice(&payload);
+            backing.write_at(slot * slot_size, &frame).unwrap();
+            backing.sync().unwrap();
+        };
+        baseline_commit(
+            &dur_files,
+            dur_after.generation(),
+            dur_after.active_slot(),
+            dur_after.slot_size(),
+            &mut baseline_backing,
+        );
+        let slot_off = dur_after.active_slot() * dur_after.slot_size();
+        let slot_end = slot_off + dur_after.slot_size();
+        assert_eq!(
+            &baseline_backing.raw_bytes()[slot_off..slot_end],
+            &dur_after.backing().raw_bytes()[slot_off..slot_end],
+            "DurableStore slot bytes must match baseline framing bit-for-bit"
+        );
+
+        let iters_dur = 250usize;
+        let t0 = Instant::now();
+        let mut g = 1u64;
+        for i in 0..iters_dur {
+            dur_files.insert("bin/hot".into(), vec![(i & 0xFF) as u8; 64]);
+            baseline_commit(
+                &dur_files,
+                g,
+                (g as usize) & 1,
+                128 * 1024,
+                &mut baseline_backing,
+            );
+            g += 1;
+        }
+        let dt_dur_before = t0.elapsed();
+
+        let t1 = Instant::now();
+        for i in 0..iters_dur {
+            dur_after
+                .write_atomic("bin/hot", black_box(&[(i & 0xFF) as u8; 64]))
+                .unwrap();
+        }
+        let dt_dur_after = t1.elapsed();
+        black_box(dur_after.generation());
+
+        // ── 3. WorkspaceBuildCache VecDeque O(E log E) vs BTreeSet O(log E) LRU ──
+        let fps: Vec<BuildFingerprint> = (0..512u32)
+            .map(|i| {
+                let mut b = [0u8; 32];
+                b[0..4].copy_from_slice(&i.to_le_bytes());
+                BuildFingerprint(b)
+            })
+            .collect();
+        let mut cache_after = WorkspaceBuildCache::with_limits(4 * 1024 * 1024, 256);
+        let mut ref_inner = BuildArtifactCache::new(4 * 1024 * 1024);
+        let mut ref_lru: VecDeque<BuildFingerprint> = VecDeque::new();
+
+        let t0 = Instant::now();
+        for &fp in &fps {
+            if !ref_inner.contains(&fp) {
+                ref_lru.retain(|k| ref_inner.contains(k));
+                while ref_inner.stats().entry_count >= 256 {
+                    if let Some(v) = ref_lru.pop_front() {
+                        ref_inner.remove(&v);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            ref_inner.put(fp, vec![0x42u8; 16], "m").unwrap();
+            ref_lru.retain(|k| ref_inner.contains(k));
+            if let Some(pos) = ref_lru.iter().position(|e| *e == fp) {
+                ref_lru.remove(pos);
+            }
+            ref_lru.push_back(fp);
+        }
+        for _ in 0..4 {
+            for &fp in &fps[256..] {
+                if ref_inner.contains(&fp) {
+                    if let Some(pos) = ref_lru.iter().position(|e| *e == fp) {
+                        ref_lru.remove(pos);
+                    }
+                    ref_lru.push_back(fp);
+                }
+                black_box(ref_inner.get(&fp).unwrap().is_some());
+            }
+        }
+        let dt_cache_before = t0.elapsed();
+
+        let t1 = Instant::now();
+        for &fp in &fps {
+            cache_after.store(fp, vec![0x42u8; 16], "m").unwrap();
+        }
+        for _ in 0..4 {
+            for &fp in &fps[256..] {
+                black_box(cache_after.fetch(&fp).unwrap().is_some());
+            }
+        }
+        let dt_cache_after = t1.elapsed();
+        for &fp in &fps {
+            assert_eq!(ref_inner.contains(&fp), cache_after.contains(&fp));
+        }
+
+        // ── 4. PdxServer QUERY_SUBOP_COMMITTED_COUNTS & CallerAuthority::classify ──
+        let mut srv = PdxServer::new(
+            SexshopService::new(mem),
+            CallerAuthority::new_sexos_defaults(),
+        );
+        let iters_query = 200usize;
+        let t0 = Instant::now();
+        let mut sum_before = 0u64;
+        for _ in 0..iters_query {
+            let st = srv.service().stats();
+            sum_before = sum_before
+                .wrapping_add(((st.grafts_committed & 0x7FFF_FFFF) << 32) | (st.prunes_committed & 0xFFFF_FFFF));
+        }
+        let dt_query_before = t0.elapsed();
+
+        let t1 = Instant::now();
+        let mut sum_after = 0u64;
+        for _ in 0..iters_query {
+            let rep = srv
+                .handle_message(
+                    BOOT_SPINDLE_PD,
+                    OP_SEXSHOP_QUERY,
+                    black_box(QUERY_SUBOP_COMMITTED_COUNTS as u64),
+                    0,
+                    0,
+                )
+                .unwrap();
+            sum_after = sum_after.wrapping_add(rep);
+        }
+        let dt_query_after = t1.elapsed();
+        assert_eq!(sum_before, sum_after);
+
+        // CallerAuthority::classify (linear Vec scan vs u64 bitmask + L1 sorted Vec).
+        let auth = srv.authority().clone();
+        let linear_pds: Vec<u32> = SPINDLE_PDS.to_vec();
+        let probes: [u32; 8] = [0, 3, 12, 24, 29, 40, 41, 99];
+        let iters_auth = 200_000usize;
+        let t0 = Instant::now();
+        let mut auth_before = 0u64;
+        for i in 0..iters_auth {
+            let pd = black_box(probes[i & 7]);
+            let is_sp = pd != 0 && linear_pds.contains(&pd);
+            auth_before += is_sp as u64;
+        }
+        let dt_auth_before = t0.elapsed();
+
+        let t1 = Instant::now();
+        let mut auth_after = 0u64;
+        for i in 0..iters_auth {
+            let pd = black_box(probes[i & 7]);
+            let is_sp = auth.classify(pd) == CallerPrivilege::Spindle;
+            auth_after += is_sp as u64;
+        }
+        let dt_auth_after = t1.elapsed();
+        assert_eq!(auth_before, auth_after);
+
+        let ratio = |b: core::time::Duration, a: core::time::Duration| -> f64 {
+            b.as_secs_f64() / a.as_secs_f64().max(1e-9)
+        };
+        std::println!(
+            "\n[sexshop bench] list_prefix (x{iters_prefix}):      BEFORE={:?} -> AFTER={:?} ({:.2}x)",
+            dt_prefix_before,
+            dt_prefix_after,
+            ratio(dt_prefix_before, dt_prefix_after)
+        );
+        std::println!(
+            "[sexshop bench] write_atomic (x{iters_write}):     BEFORE={:?} -> AFTER={:?} ({:.2}x)",
+            dt_write_before,
+            dt_write_after,
+            ratio(dt_write_before, dt_write_after)
+        );
+        std::println!(
+            "[sexshop bench] durable_commit (x{iters_dur}):    BEFORE={:?} -> AFTER={:?} ({:.2}x)",
+            dt_dur_before,
+            dt_dur_after,
+            ratio(dt_dur_before, dt_dur_after)
+        );
+        std::println!(
+            "[sexshop bench] cache_lru (512+1024):     BEFORE={:?} -> AFTER={:?} ({:.2}x)",
+            dt_cache_before,
+            dt_cache_after,
+            ratio(dt_cache_before, dt_cache_after)
+        );
+        std::println!(
+            "[sexshop bench] query_counts (x{iters_query}):      BEFORE={:?} -> AFTER={:?} ({:.2}x)",
+            dt_query_before,
+            dt_query_after,
+            ratio(dt_query_before, dt_query_after)
+        );
+        std::println!(
+            "[sexshop bench] classify (x{iters_auth}):       BEFORE={:?} -> AFTER={:?} ({:.2}x)",
+            dt_auth_before,
+            dt_auth_after,
+            ratio(dt_auth_before, dt_auth_after)
         );
     }
 }

@@ -12,6 +12,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Bound;
 use sex_pkg::blake3_cas::blake3;
 use sex_pkg::journal::{BackendError, StoreBackend};
 
@@ -29,21 +30,38 @@ pub const DURABLE_HEADER_BYTES: usize = 64;
 /// Minimum total capacity for a dual-slot [`DurableBacking`] (two 4 KiB slots).
 pub const MIN_DURABLE_CAPACITY_BYTES: usize = 8192;
 
-/// Validates that `path` is a clean, relative, traversal-free store path.
+/// Validates that `path` is a clean, relative, traversal-free store path without
+/// control characters (C0 `0x00..=0x1F`, DEL `0x7F`, or C1 `U+0080..=U+009F`).
 pub fn validate_store_path(path: &str) -> Result<(), BackendError> {
-    if path.is_empty()
-        || path.len() > MAX_STORE_PATH_BYTES
-        || path.starts_with('/')
-        || path.ends_with('/')
-        || path.contains('\\')
-        || path.contains('\0')
+    let bytes = path.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > MAX_STORE_PATH_BYTES
+        || bytes[0] == b'/'
+        || bytes[bytes.len() - 1] == b'/'
     {
         return Err(BackendError::Io(format!("invalid store path: '{path}'")));
     }
-    for comp in path.split('/') {
-        if comp.is_empty() || comp == "." || comp == ".." {
-            return Err(BackendError::Io(format!("unsafe store path: '{path}'")));
+    let mut comp_start = 0usize;
+    let mut has_non_ascii = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'/' {
+            let comp = &bytes[comp_start..i];
+            if comp.is_empty() || comp == b"." || comp == b".." {
+                return Err(BackendError::Io(format!("unsafe store path: '{path}'")));
+            }
+            comp_start = i + 1;
+        } else if b < 0x20 || b == 0x7F || b == b'\\' {
+            return Err(BackendError::Io(format!("invalid store path: '{path}'")));
+        } else if b >= 0x80 {
+            has_non_ascii = true;
         }
+    }
+    let last = &bytes[comp_start..];
+    if last.is_empty() || last == b"." || last == b".." {
+        return Err(BackendError::Io(format!("unsafe store path: '{path}'")));
+    }
+    if has_non_ascii && path.chars().any(char::is_control) {
+        return Err(BackendError::Io(format!("invalid store path: '{path}'")));
     }
     Ok(())
 }
@@ -53,19 +71,50 @@ fn validate_prefix(prefix: &str) -> Result<(), BackendError> {
     if prefix.is_empty() {
         return Ok(());
     }
-    if prefix.len() > MAX_STORE_PATH_BYTES
-        || prefix.starts_with('/')
-        || prefix.contains('\\')
-        || prefix.contains('\0')
-    {
+    let bytes = prefix.as_bytes();
+    if bytes.len() > MAX_STORE_PATH_BYTES || bytes[0] == b'/' {
         return Err(BackendError::Io(format!("invalid store prefix: '{prefix}'")));
     }
-    for comp in prefix.trim_end_matches('/').split('/') {
-        if comp.is_empty() || comp == "." || comp == ".." {
-            return Err(BackendError::Io(format!("unsafe store prefix: '{prefix}'")));
+    let trimmed = prefix.trim_end_matches('/').as_bytes();
+    if trimmed.is_empty() {
+        return Err(BackendError::Io(format!("unsafe store prefix: '{prefix}'")));
+    }
+    let mut comp_start = 0usize;
+    let mut has_non_ascii = false;
+    for (i, &b) in trimmed.iter().enumerate() {
+        if b == b'/' {
+            let comp = &trimmed[comp_start..i];
+            if comp.is_empty() || comp == b"." || comp == b".." {
+                return Err(BackendError::Io(format!("unsafe store prefix: '{prefix}'")));
+            }
+            comp_start = i + 1;
+        } else if b < 0x20 || b == 0x7F || b == b'\\' {
+            return Err(BackendError::Io(format!("invalid store prefix: '{prefix}'")));
+        } else if b >= 0x80 {
+            has_non_ascii = true;
         }
     }
+    let last = &trimmed[comp_start..];
+    if last.is_empty() || last == b"." || last == b".." {
+        return Err(BackendError::Io(format!("unsafe store prefix: '{prefix}'")));
+    }
+    if has_non_ascii && prefix.chars().any(char::is_control) {
+        return Err(BackendError::Io(format!("invalid store prefix: '{prefix}'")));
+    }
     Ok(())
+}
+
+/// O(log N + K) sorted-range prefix listing over a `BTreeMap<String, Vec<u8>>`.
+#[inline]
+fn btree_list_prefix(files: &BTreeMap<String, Vec<u8>>, prefix: &str) -> Vec<String> {
+    if prefix.is_empty() {
+        return files.keys().cloned().collect();
+    }
+    files
+        .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+        .take_while(|(k, _)| k.starts_with(prefix))
+        .map(|(k, _)| k.clone())
+        .collect()
 }
 
 /// Atomic in-memory `/store` holding CAS blobs, executables, package data, registry
@@ -73,6 +122,7 @@ fn validate_prefix(prefix: &str) -> Result<(), BackendError> {
 #[derive(Clone, Debug)]
 pub struct MemoryStore {
     files: BTreeMap<String, Vec<u8>>,
+    total_bytes: usize,
     max_total_bytes: usize,
     fail_write_prefix: Option<String>,
     fail_remove_prefix: Option<String>,
@@ -92,6 +142,7 @@ impl MemoryStore {
     pub fn with_budget(max_total_bytes: usize) -> Self {
         Self {
             files: BTreeMap::new(),
+            total_bytes: 0,
             max_total_bytes,
             fail_write_prefix: None,
             fail_remove_prefix: None,
@@ -123,7 +174,7 @@ impl MemoryStore {
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.files.values().map(|v| v.len() as u64).sum()
+        self.total_bytes as u64
     }
 
     pub fn max_total_bytes(&self) -> usize {
@@ -144,10 +195,25 @@ impl StoreBackend for MemoryStore {
                 return Err(BackendError::Io(format!("write rejected on '{path}'")));
             }
         }
-        let existing_len = self.files.get(path).map_or(0, Vec::len);
-        let current_total = self.total_bytes() as usize;
-        let projected = current_total
-            .saturating_sub(existing_len)
+        if let Some(slot) = self.files.get_mut(path) {
+            let projected = self
+                .total_bytes
+                .saturating_sub(slot.len())
+                .checked_add(data.len())
+                .ok_or_else(|| BackendError::Io("store byte counter overflow".into()))?;
+            if projected > self.max_total_bytes {
+                return Err(BackendError::Io(format!(
+                    "store capacity exceeded ({projected} > {})",
+                    self.max_total_bytes
+                )));
+            }
+            slot.clear();
+            slot.extend_from_slice(data);
+            self.total_bytes = projected;
+            return Ok(());
+        }
+        let projected = self
+            .total_bytes
             .checked_add(data.len())
             .ok_or_else(|| BackendError::Io("store byte counter overflow".into()))?;
         if projected > self.max_total_bytes {
@@ -157,6 +223,7 @@ impl StoreBackend for MemoryStore {
             )));
         }
         self.files.insert(path.to_string(), data.to_vec());
+        self.total_bytes = projected;
         Ok(())
     }
 
@@ -167,7 +234,9 @@ impl StoreBackend for MemoryStore {
                 return Err(BackendError::Io(format!("remove rejected on '{path}'")));
             }
         }
-        self.files.remove(path);
+        if let Some(removed) = self.files.remove(path) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+        }
         Ok(())
     }
 
@@ -177,12 +246,7 @@ impl StoreBackend for MemoryStore {
 
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
         validate_prefix(prefix)?;
-        Ok(self
-            .files
-            .keys()
-            .filter(|k| k.starts_with(prefix))
-            .cloned()
-            .collect())
+        Ok(btree_list_prefix(&self.files, prefix))
     }
 }
 
@@ -297,6 +361,7 @@ impl DurableBacking for MemoryBacking {
 struct ParsedSlot {
     generation: u64,
     files: BTreeMap<String, Vec<u8>>,
+    total_bytes: usize,
 }
 
 /// Crash-safe, dual-slot A/B BLAKE3-checksummed persistent [`StoreBackend`].
@@ -311,6 +376,8 @@ pub struct DurableStore<D: DurableBacking> {
     active_slot: usize,
     generation: u64,
     files: BTreeMap<String, Vec<u8>>,
+    total_bytes: usize,
+    frame_scratch: Vec<u8>,
     fail_write_prefix: Option<String>,
     fail_remove_prefix: Option<String>,
 }
@@ -334,59 +401,31 @@ impl<D: DurableBacking> DurableStore<D> {
         let slot_a = Self::read_slot(&backing, 0, slot_size, &mut blank_a)?;
         let slot_b = Self::read_slot(&backing, slot_size, slot_size, &mut blank_b)?;
 
+        let build = |active_slot, generation, files, total_bytes| Self {
+            backing,
+            slot_size,
+            active_slot,
+            generation,
+            files,
+            total_bytes,
+            frame_scratch: Vec::new(),
+            fail_write_prefix: None,
+            fail_remove_prefix: None,
+        };
+
         match (slot_a, slot_b) {
             (Some(a), Some(b)) => {
                 if b.generation > a.generation {
-                    Ok(Self {
-                        backing,
-                        slot_size,
-                        active_slot: 1,
-                        generation: b.generation,
-                        files: b.files,
-                        fail_write_prefix: None,
-                        fail_remove_prefix: None,
-                    })
+                    Ok(build(1, b.generation, b.files, b.total_bytes))
                 } else {
-                    Ok(Self {
-                        backing,
-                        slot_size,
-                        active_slot: 0,
-                        generation: a.generation,
-                        files: a.files,
-                        fail_write_prefix: None,
-                        fail_remove_prefix: None,
-                    })
+                    Ok(build(0, a.generation, a.files, a.total_bytes))
                 }
             }
-            (Some(a), None) => Ok(Self {
-                backing,
-                slot_size,
-                active_slot: 0,
-                generation: a.generation,
-                files: a.files,
-                fail_write_prefix: None,
-                fail_remove_prefix: None,
-            }),
-            (None, Some(b)) => Ok(Self {
-                backing,
-                slot_size,
-                active_slot: 1,
-                generation: b.generation,
-                files: b.files,
-                fail_write_prefix: None,
-                fail_remove_prefix: None,
-            }),
+            (Some(a), None) => Ok(build(0, a.generation, a.files, a.total_bytes)),
+            (None, Some(b)) => Ok(build(1, b.generation, b.files, b.total_bytes)),
             (None, None) => {
                 if blank_a && blank_b {
-                    Ok(Self {
-                        backing,
-                        slot_size,
-                        active_slot: 1,
-                        generation: 0,
-                        files: BTreeMap::new(),
-                        fail_write_prefix: None,
-                        fail_remove_prefix: None,
-                    })
+                    Ok(build(1, 0, BTreeMap::new(), 0))
                 } else {
                     Err(BackendError::Io(
                         "corrupt durable store: neither slot A nor slot B has a valid BLAKE3 superblock"
@@ -414,7 +453,7 @@ impl<D: DurableBacking> DurableStore<D> {
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.files.values().map(|v| v.len() as u64).sum()
+        self.total_bytes as u64
     }
 
     pub fn backing(&self) -> &D {
@@ -475,28 +514,30 @@ impl<D: DurableBacking> DurableStore<D> {
             return Ok(None);
         }
 
-        let mut payload = vec![0u8; payload_len];
+        // Single allocation for `[header[0..32] || payload]` so BLAKE3 hashes in place
+        // with zero extra buffer or payload memcpy.
+        let mut hash_and_payload = vec![0u8; 32 + payload_len];
+        hash_and_payload[0..32].copy_from_slice(&header[0..32]);
         if payload_len > 0 {
-            backing.read_at(offset + DURABLE_HEADER_BYTES, &mut payload)?;
+            backing.read_at(offset + DURABLE_HEADER_BYTES, &mut hash_and_payload[32..])?;
         }
 
-        let mut hash_input = Vec::with_capacity(32 + payload_len);
-        hash_input.extend_from_slice(&header[0..32]);
-        hash_input.extend_from_slice(&payload);
-        let actual_digest = blake3(&hash_input);
+        let actual_digest = blake3(&hash_and_payload);
         if actual_digest.0 != header[32..64] {
             return Ok(None);
         }
 
-        let Some(files) = Self::decode_payload(&payload) else {
+        let Some((files, total_bytes)) = Self::decode_payload(&hash_and_payload[32..]) else {
             return Ok(None);
         };
-        Ok(Some(ParsedSlot { generation, files }))
+        Ok(Some(ParsedSlot {
+            generation,
+            files,
+            total_bytes,
+        }))
     }
 
-    fn encode_payload(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, BackendError> {
-        let count = u32::try_from(files.len())
-            .map_err(|_| BackendError::Io("too many files in durable store".into()))?;
+    fn payload_encoded_len(files: &BTreeMap<String, Vec<u8>>) -> Result<usize, BackendError> {
         let mut total = 4usize;
         for (k, v) in files {
             total = total
@@ -505,7 +546,15 @@ impl<D: DurableBacking> DurableStore<D> {
                 .and_then(|n| n.checked_add(v.len()))
                 .ok_or_else(|| BackendError::Io("durable snapshot size overflow".into()))?;
         }
-        let mut out = Vec::with_capacity(total);
+        Ok(total)
+    }
+
+    fn encode_payload_into(
+        files: &BTreeMap<String, Vec<u8>>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), BackendError> {
+        let count = u32::try_from(files.len())
+            .map_err(|_| BackendError::Io("too many files in durable store".into()))?;
         out.extend_from_slice(&count.to_le_bytes());
         for (k, v) in files {
             let k_len = u32::try_from(k.len())
@@ -517,16 +566,17 @@ impl<D: DurableBacking> DurableStore<D> {
             out.extend_from_slice(k.as_bytes());
             out.extend_from_slice(v);
         }
-        Ok(out)
+        Ok(())
     }
 
-    fn decode_payload(payload: &[u8]) -> Option<BTreeMap<String, Vec<u8>>> {
+    fn decode_payload(payload: &[u8]) -> Option<(BTreeMap<String, Vec<u8>>, usize)> {
         if payload.len() < 4 {
             return None;
         }
         let count = u32::from_le_bytes(payload[0..4].try_into().ok()?) as usize;
         let mut at = 4usize;
         let mut files = BTreeMap::new();
+        let mut total_bytes = 0usize;
         for _ in 0..count {
             if at.checked_add(8)? > payload.len() {
                 return None;
@@ -543,19 +593,20 @@ impl<D: DurableBacking> DurableStore<D> {
             if validate_store_path(path).is_err() || files.contains_key(path) {
                 return None;
             }
+            total_bytes = total_bytes.checked_add(v_len)?;
             files.insert(path.to_string(), payload[k_end..v_end].to_vec());
             at = v_end;
         }
         if at != payload.len() {
             return None;
         }
-        Some(files)
+        Some((files, total_bytes))
     }
 
     fn commit_snapshot(&mut self) -> Result<(), BackendError> {
-        let payload = Self::encode_payload(&self.files)?;
+        let payload_len = Self::payload_encoded_len(&self.files)?;
         let needed = DURABLE_HEADER_BYTES
-            .checked_add(payload.len())
+            .checked_add(payload_len)
             .ok_or_else(|| BackendError::Io("durable image size overflow".into()))?;
         if needed > self.slot_size {
             return Err(BackendError::Io(format!(
@@ -571,24 +622,28 @@ impl<D: DurableBacking> DurableStore<D> {
         let next_slot = self.active_slot ^ 1;
         let slot_offset = next_slot * self.slot_size;
 
-        let mut header = [0u8; DURABLE_HEADER_BYTES];
-        header[0..8].copy_from_slice(&DURABLE_MAGIC);
-        header[8..12].copy_from_slice(&DURABLE_VERSION.to_le_bytes());
-        header[12..16].copy_from_slice(&0u32.to_le_bytes());
-        header[16..24].copy_from_slice(&next_gen.to_le_bytes());
-        header[24..32].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        // Reuse a single scratch frame buffer:
+        // 1. Place `header[0..32]` temporarily at `[32..64]` and encode payload at `[64..needed]`,
+        //    so `[32..needed]` is already the exact contiguous BLAKE3 input `[header[0..32] || payload]`.
+        // 2. Hash `&frame[32..needed]` in place (zero extra alloc, zero extra memcpy).
+        // 3. Move `header[0..32]` into `[0..32]` and write digest into `[32..64]`.
+        self.frame_scratch.clear();
+        if self.frame_scratch.capacity() < needed {
+            self.frame_scratch.reserve(needed - self.frame_scratch.len());
+        }
+        self.frame_scratch.resize(DURABLE_HEADER_BYTES, 0);
+        self.frame_scratch[32..40].copy_from_slice(&DURABLE_MAGIC);
+        self.frame_scratch[40..44].copy_from_slice(&DURABLE_VERSION.to_le_bytes());
+        self.frame_scratch[44..48].copy_from_slice(&0u32.to_le_bytes());
+        self.frame_scratch[48..56].copy_from_slice(&next_gen.to_le_bytes());
+        self.frame_scratch[56..64].copy_from_slice(&(payload_len as u64).to_le_bytes());
+        Self::encode_payload_into(&self.files, &mut self.frame_scratch)?;
 
-        let mut hash_input = Vec::with_capacity(32 + payload.len());
-        hash_input.extend_from_slice(&header[0..32]);
-        hash_input.extend_from_slice(&payload);
-        let digest = blake3(&hash_input);
-        header[32..64].copy_from_slice(&digest.0);
+        let digest = blake3(&self.frame_scratch[32..]);
+        self.frame_scratch.copy_within(32..64, 0);
+        self.frame_scratch[32..64].copy_from_slice(&digest.0);
 
-        let mut frame = Vec::with_capacity(needed);
-        frame.extend_from_slice(&header);
-        frame.extend_from_slice(&payload);
-
-        self.backing.write_at(slot_offset, &frame)?;
+        self.backing.write_at(slot_offset, &self.frame_scratch)?;
         self.backing.sync()?;
         self.active_slot = next_slot;
         self.generation = next_gen;
@@ -610,6 +665,7 @@ impl<D: DurableBacking> StoreBackend for DurableStore<D> {
             }
         }
         let prev = self.files.insert(path.to_string(), data.to_vec());
+        let prev_len = prev.as_ref().map_or(0, Vec::len);
         if let Err(err) = self.commit_snapshot() {
             match prev {
                 Some(old) => {
@@ -621,6 +677,10 @@ impl<D: DurableBacking> StoreBackend for DurableStore<D> {
             }
             return Err(err);
         }
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(prev_len)
+            .saturating_add(data.len());
         Ok(())
     }
 
@@ -634,10 +694,12 @@ impl<D: DurableBacking> StoreBackend for DurableStore<D> {
         let Some(prev) = self.files.remove(path) else {
             return Ok(());
         };
+        let prev_len = prev.len();
         if let Err(err) = self.commit_snapshot() {
             self.files.insert(path.to_string(), prev);
             return Err(err);
         }
+        self.total_bytes = self.total_bytes.saturating_sub(prev_len);
         Ok(())
     }
 
@@ -647,11 +709,6 @@ impl<D: DurableBacking> StoreBackend for DurableStore<D> {
 
     fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
         validate_prefix(prefix)?;
-        Ok(self
-            .files
-            .keys()
-            .filter(|k| k.starts_with(prefix))
-            .cloned()
-            .collect())
+        Ok(btree_list_prefix(&self.files, prefix))
     }
 }

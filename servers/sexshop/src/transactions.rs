@@ -96,6 +96,16 @@ impl<B: StoreBackend> SexshopService<B> {
         sig_bytes: &[u8],
         policy: TrustPolicy,
     ) -> Result<CatalogueManifest, StoreError> {
+        let Some(ref repo) = policy.expected_repo else {
+            return Err(StoreError::Catalogue(CatalogueError::Malformed(
+                "TrustPolicy.expected_repo is required to record repository epochs.",
+            )));
+        };
+        if !sex_pkg::valid_name(repo) {
+            return Err(StoreError::Catalogue(CatalogueError::Malformed(
+                "TrustPolicy.expected_repo must be a valid repository name.",
+            )));
+        }
         self.engine
             .verify_and_record_catalogue(manifest_bytes, sig_bytes, policy)
     }
@@ -116,7 +126,8 @@ impl<B: StoreBackend> SexshopService<B> {
         keep_previous: bool,
     ) -> Result<TxReceipt, StoreError> {
         let store_trusted = self.engine.trusted_keys();
-        if store_trusted.is_empty() {
+        let store_hybrid = self.engine.trusted_hybrid_keys();
+        if store_trusted.is_empty() || store_hybrid.is_empty() {
             return Err(StoreError::Catalogue(CatalogueError::UntrustedKey));
         }
         // Trust roots and the signature suite are the store's, never the caller's: replace
@@ -125,7 +136,7 @@ impl<B: StoreBackend> SexshopService<B> {
         // must not be able to downgrade to classical-only by sending `require_pq: false`,
         // nor pair a trusted Ed25519 key with an ML-DSA key of its own choosing).
         policy.trusted_ed25519 = store_trusted.clone();
-        policy.trusted_hybrid = self.engine.trusted_hybrid_keys();
+        policy.trusted_hybrid = store_hybrid;
         policy.require_pq = true;
         let manifest = self.verify_catalogue(catalogue_bytes, catalogue_sig, policy)?;
         let entry = manifest
@@ -202,6 +213,20 @@ impl<B: StoreBackend> SexshopService<B> {
 
     pub fn list_installed(&self) -> Vec<InstalledMeta> {
         self.engine.list_installed()
+    }
+
+    /// Counts valid installed packages without scanning CAS or formatting reply lines.
+    pub fn installed_count(&self) -> usize {
+        self.engine.list_installed().len()
+    }
+
+    /// Returns `(grafts_committed, prunes_committed)` in O(1) without scanning CAS.
+    #[inline]
+    pub fn committed_counts(&self) -> (u64, u64) {
+        (
+            self.grafts_committed.load(Ordering::Relaxed),
+            self.prunes_committed.load(Ordering::Relaxed),
+        )
     }
 
     pub fn stats(&self) -> ServiceStats {

@@ -271,8 +271,8 @@ mod guest {
                     )
                     .map_err(|st| BackendError::Io(format!("sexfiles write status={st}")))?
                     as usize;
-                if written == 0 {
-                    return Err(BackendError::Io("sexfiles short write".into()));
+                if written == 0 || written > chunk {
+                    return Err(BackendError::Io("sexfiles invalid write length".into()));
                 }
                 done += written;
             }
