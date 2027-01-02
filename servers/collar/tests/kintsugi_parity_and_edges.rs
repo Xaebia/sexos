@@ -256,6 +256,50 @@ fn service_diary_encoding_matches_sex_collar_for_short_and_over_512b_records() {
 }
 
 #[test]
+fn service_diary_stack_buffer_boundary_with_u64_max_never_panics_across_all_rights() {
+    let actor = "b".repeat(16);
+    for right in Right::ALL {
+        for target_len in 195usize..=205 {
+            let target = format!("/{}", "a".repeat(target_len - 1));
+            assert_eq!(target.len(), target_len);
+
+            let mut svc = CollarService::new(MemoryDiary::new());
+            let rule = format!(
+                "permit {} target {} run {} until {}\n",
+                right.as_str(),
+                target,
+                u64::MAX,
+                u64::MAX
+            );
+            svc.reload_rules(&rule).unwrap();
+
+            let status = svc.request_grant(
+                10,
+                &actor,
+                right,
+                &target,
+                u64::MAX,
+                100,
+                u64::MAX - 10,
+            );
+            assert!(
+                matches!(status, ConsentStatus::Granted(_)),
+                "boundary request_grant failed for right={right:?} target_len={target_len}: {status:?}"
+            );
+
+            let raw_lines = svc.diary().lines();
+            let decoded = svc.diary().decoded_records().unwrap();
+            assert_eq!(raw_lines.len(), 1);
+            assert_eq!(
+                raw_lines[0],
+                decoded[0].encode(),
+                "boundary diary wire mismatch for right={right:?} target_len={target_len}"
+            );
+        }
+    }
+}
+
+#[test]
 fn service_overlapping_permit_and_deny_rules_with_different_expiries() {
     let mut svc = CollarService::new(MemoryDiary::new());
     // Deny expires at 200; permit expires at 500.

@@ -265,7 +265,11 @@ impl CollarEnforcer {
         };
         let dec_bytes = access_decision_debug_bytes(decision);
         let path_bytes = path.as_bytes();
-        let total = prefix.len() + path_bytes.len() + 1 + dec_bytes.len();
+        let total = prefix
+            .len()
+            .saturating_add(path_bytes.len())
+            .saturating_add(1)
+            .saturating_add(dec_bytes.len());
         let detail_hash = if total <= 55 {
             let mut buf = [0u8; 55];
             let mut p = prefix.len();
@@ -317,7 +321,9 @@ impl CollarEnforcer {
         let dom_bytes = domain.as_bytes();
         let dec_bytes = access_decision_debug_bytes(decision);
         // "net:" (4) + dom + ":" (1) + port (<=5) + ":" (1) + dec
-        let max_total = 11 + dom_bytes.len() + dec_bytes.len();
+        let max_total = 11usize
+            .saturating_add(dom_bytes.len())
+            .saturating_add(dec_bytes.len());
         let detail_hash = if max_total <= 55 {
             let mut buf = [0u8; 55];
             buf[0..4].copy_from_slice(b"net:");

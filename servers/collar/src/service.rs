@@ -1193,7 +1193,13 @@ impl<D: DiarySink> CollarService<D> {
         // Stack fast path eliminates 4 heap allocations per diary entry.
         let effect_bytes = effect.as_str().as_bytes();
         let right_bytes = right.as_str().as_bytes();
-        let max_len = 80usize
+        // Exact worst-case length:
+        // "v1\t"(3) + at(<=20) + '\t'(1) + effect + '\t'(1) + right + '\t'(1)
+        // + target_hex(2*len) + '\t'(1) + run(<=20) + '\t'(1) + expires_at(<=20)
+        // + '\t'(1) + actor_hex(2*len) + '\n'(1) = 70 + effect + right + 2*(target + actor).
+        let max_len = 70usize
+            .saturating_add(effect_bytes.len())
+            .saturating_add(right_bytes.len())
             .saturating_add(target.len().saturating_mul(2))
             .saturating_add(actor.len().saturating_mul(2));
         if max_len <= 512 {
