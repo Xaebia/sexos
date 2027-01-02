@@ -20,6 +20,7 @@
 //!   [`LiveBindingStore`]).
 //! - Strict module-graph immutability enforcement once frozen/linked.
 
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
@@ -163,27 +164,40 @@ impl ImportMap {
     }
 
     /// Resolves `specifier` against this import map (exact match first, then longest `/` prefix).
+    /// Walks `/` boundaries right-to-left in `O(depth * log M)` instead of scanning all entries.
     pub fn lookup(&self, specifier: &str) -> Option<String> {
-        if let Some(exact) = self.imports.get(specifier) {
-            return Some(exact.clone());
-        }
-        let mut best_prefix: Option<(&str, &str)> = None;
-        for (k, v) in &self.imports {
-            if k.ends_with('/') && specifier.starts_with(k.as_str()) {
-                match best_prefix {
-                    Some((prev_k, _)) if k.len() <= prev_k.len() => {}
-                    _ => best_prefix = Some((k.as_str(), v.as_str())),
-                }
-            }
-        }
-        best_prefix.map(|(prefix, target)| {
-            let suffix = &specifier[prefix.len()..];
-            let mut out = String::with_capacity(target.len() + suffix.len());
-            out.push_str(target);
-            out.push_str(suffix);
-            out
-        })
+        let (target, suffix) = self.lookup_parts(specifier)?;
+        let mut out = String::with_capacity(target.len() + suffix.len());
+        out.push_str(target);
+        out.push_str(suffix);
+        Some(out)
     }
+
+    #[inline]
+    fn lookup_parts<'a>(&'a self, specifier: &'a str) -> Option<(&'a str, &'a str)> {
+        if self.imports.is_empty() {
+            return None;
+        }
+        if let Some(exact) = self.imports.get(specifier) {
+            return Some((exact.as_str(), ""));
+        }
+        let bytes = specifier.as_bytes();
+        let mut end = bytes.len();
+        while let Some(slash) = memrchr_slash(&bytes[..end]) {
+            // SAFETY: `b'/'` is ASCII (0x2F), so `slash + 1` is always a UTF-8 char boundary.
+            let prefix = &specifier[..=slash];
+            if let Some(target) = self.imports.get(prefix) {
+                return Some((target.as_str(), &specifier[slash + 1..]));
+            }
+            end = slash;
+        }
+        None
+    }
+}
+
+#[inline]
+fn memrchr_slash(bytes: &[u8]) -> Option<usize> {
+    bytes.iter().rposition(|&b| b == b'/')
 }
 
 /// Runtime value cell for verifying ES2022 live-binding semantics (including TDZ).
@@ -203,8 +217,8 @@ pub enum BindingValue {
 /// importing module's [`ResolvedBinding`], including across circular dependencies.
 #[derive(Clone, Debug, Default)]
 pub struct LiveBindingStore {
-    /// Canonical storage keyed by `(exporting_module_id, exported_name)`.
-    cells: BTreeMap<(ModuleId, String), BindingValue>,
+    /// Canonical storage grouped by exporting `ModuleId` so lookups borrow `&str` with zero allocs.
+    cells: BTreeMap<ModuleId, BTreeMap<String, BindingValue>>,
 }
 
 impl LiveBindingStore {
@@ -217,21 +231,28 @@ impl LiveBindingStore {
     /// Allocates a binding cell in `Uninitialized` (TDZ) state.
     pub fn declare(&mut self, module: ModuleId, export_name: impl Into<String>) {
         self.cells
-            .entry((module, export_name.into()))
+            .entry(module)
+            .or_default()
+            .entry(export_name.into())
             .or_insert(BindingValue::Uninitialized);
     }
 
     /// Sets/mutates an exported binding's live value on `module`.
     pub fn set(&mut self, module: ModuleId, export_name: impl Into<String>, value: BindingValue) {
-        self.cells.insert((module, export_name.into()), value);
+        self.cells
+            .entry(module)
+            .or_default()
+            .insert(export_name.into(), value);
     }
 
     /// Reads an exported binding's current live value directly from `module`.
+    #[inline]
     pub fn get(&self, module: ModuleId, export_name: &str) -> Option<&BindingValue> {
-        self.cells.get(&(module, String::from(export_name)))
+        self.cells.get(&module)?.get(export_name)
     }
 
     /// Reads the live value seen through a [`ResolvedBinding`] in an importing module.
+    #[inline]
     pub fn read_resolved(&self, binding: &ResolvedBinding) -> Option<&BindingValue> {
         self.get(binding.target_module, &binding.target_export)
     }
@@ -359,7 +380,11 @@ impl ModuleGraph {
 
     /// Looks up a [`ModuleId`] by URL.
     pub fn module_id(&self, url: &str) -> Option<ModuleId> {
-        self.url_to_id.get(&normalize_url(url)).copied()
+        if let Some(&id) = self.url_to_id.get(url) {
+            return Some(id);
+        }
+        let norm = normalize_url(url);
+        self.url_to_id.get(&norm).copied()
     }
 
     /// Returns a read-only reference to a [`ModuleRecord`].
@@ -370,8 +395,8 @@ impl ModuleGraph {
 
     /// Resolves `specifier` relative to `base_url`, consulting the [`ImportMap`] first.
     pub fn resolve_specifier(&self, base_url: &str, specifier: &str) -> Result<String, ModuleError> {
-        if let Some(mapped) = self.import_map.lookup(specifier) {
-            return Ok(normalize_url(&mapped));
+        if let Some((target, suffix)) = self.import_map.lookup_parts(specifier) {
+            return Ok(normalize_joined_url(target, suffix));
         }
         resolve_relative_url(base_url, specifier)
     }
@@ -393,52 +418,147 @@ impl ModuleGraph {
 
         let count = self.modules.len();
 
-        // 1. Resolve direct dependencies for every module (imports + re-exports).
-        let mut all_deps: Vec<Vec<ModuleId>> = vec![Vec::new(); count];
+        // 1. Resolve every import & re-export specifier once, building deduplicated
+        //    dependency lists and per-module direct/star export indexes.
+        let mut all_deps: Vec<Vec<ModuleId>> = Vec::with_capacity(count);
+        let mut import_targets: Vec<Vec<ModuleId>> = Vec::with_capacity(count);
+        let mut star_targets: Vec<Vec<ModuleId>> = Vec::with_capacity(count);
+        let mut direct_exports: Vec<DirectExportMap<'_>> = Vec::with_capacity(count);
+        let mut seen_stamp: Vec<u32> = vec![0; count];
+        let mut stamp: u32 = 0;
+
         for i in 0..count {
-            let base_url = self.modules[i].url.clone();
-            let mut seen = BTreeSet::new();
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                seen_stamp.fill(0);
+                stamp = 1;
+            }
+            let record = &self.modules[i];
+            let base_url = record.url.as_str();
             let mut deps = Vec::new();
+            let mut imp_t = Vec::with_capacity(record.imports.len());
+            let mut stars = Vec::new();
+            let mut directs: DirectExportMap<'_> = BTreeMap::new();
 
-            let mut specs: Vec<String> = Vec::new();
-            for imp in &self.modules[i].imports {
-                specs.push(imp.specifier.clone());
-            }
-            for exp in &self.modules[i].exports {
-                match &exp.kind {
-                    ExportKind::ReExportNamed { specifier, .. }
-                    | ExportKind::ReExportAll { specifier }
-                    | ExportKind::ReExportNamespace { specifier, .. } => {
-                        specs.push(specifier.clone());
-                    }
-                    ExportKind::Local { .. } | ExportKind::Default { .. } => {}
-                }
-            }
-
-            for spec in specs {
-                let resolved_url = self.resolve_specifier(&base_url, &spec)?;
-                let dep_id = *self
-                    .url_to_id
-                    .get(&resolved_url)
-                    .ok_or_else(|| ModuleError::MissingModule(resolved_url.clone()))?;
-                if seen.insert(dep_id) {
+            let mut prev_spec: Option<&str> = None;
+            let mut prev_id = ModuleId(0);
+            for imp in &record.imports {
+                let spec = imp.specifier.as_str();
+                let dep_id = if prev_spec == Some(spec) {
+                    prev_id
+                } else {
+                    let resolved_url = self.resolve_specifier(base_url, spec)?;
+                    let id = *self
+                        .url_to_id
+                        .get(&resolved_url)
+                        .ok_or(ModuleError::MissingModule(resolved_url))?;
+                    prev_spec = Some(spec);
+                    prev_id = id;
+                    id
+                };
+                imp_t.push(dep_id);
+                if seen_stamp[dep_id.index()] != stamp {
+                    seen_stamp[dep_id.index()] = stamp;
                     deps.push(dep_id);
                 }
             }
-            all_deps[i] = deps;
+
+            let mut prev_exp_spec: Option<&str> = None;
+            let mut prev_exp_id = ModuleId(0);
+            for exp in &record.exports {
+                match &exp.kind {
+                    ExportKind::Local { exported, .. } => {
+                        directs.entry(exported.as_str()).or_insert(DirectExport::Local);
+                    }
+                    ExportKind::Default { .. } => {
+                        directs.entry("default").or_insert(DirectExport::Default);
+                    }
+                    ExportKind::ReExportNamespace {
+                        specifier,
+                        exported,
+                    } => {
+                        let spec = specifier.as_str();
+                        let dep_id = if prev_exp_spec == Some(spec) {
+                            prev_exp_id
+                        } else {
+                            let resolved_url = self.resolve_specifier(base_url, spec)?;
+                            let id = *self
+                                .url_to_id
+                                .get(&resolved_url)
+                                .ok_or(ModuleError::MissingModule(resolved_url))?;
+                            prev_exp_spec = Some(spec);
+                            prev_exp_id = id;
+                            id
+                        };
+                        if seen_stamp[dep_id.index()] != stamp {
+                            seen_stamp[dep_id.index()] = stamp;
+                            deps.push(dep_id);
+                        }
+                        directs
+                            .entry(exported.as_str())
+                            .or_insert(DirectExport::NamespaceReExport { target: dep_id });
+                    }
+                    ExportKind::ReExportNamed {
+                        specifier,
+                        imported,
+                        exported,
+                    } => {
+                        let spec = specifier.as_str();
+                        let dep_id = if prev_exp_spec == Some(spec) {
+                            prev_exp_id
+                        } else {
+                            let resolved_url = self.resolve_specifier(base_url, spec)?;
+                            let id = *self
+                                .url_to_id
+                                .get(&resolved_url)
+                                .ok_or(ModuleError::MissingModule(resolved_url))?;
+                            prev_exp_spec = Some(spec);
+                            prev_exp_id = id;
+                            id
+                        };
+                        if seen_stamp[dep_id.index()] != stamp {
+                            seen_stamp[dep_id.index()] = stamp;
+                            deps.push(dep_id);
+                        }
+                        directs
+                            .entry(exported.as_str())
+                            .or_insert(DirectExport::NamedReExport {
+                                target: dep_id,
+                                imported: imported.as_str(),
+                            });
+                    }
+                    ExportKind::ReExportAll { specifier } => {
+                        let spec = specifier.as_str();
+                        let dep_id = if prev_exp_spec == Some(spec) {
+                            prev_exp_id
+                        } else {
+                            let resolved_url = self.resolve_specifier(base_url, spec)?;
+                            let id = *self
+                                .url_to_id
+                                .get(&resolved_url)
+                                .ok_or(ModuleError::MissingModule(resolved_url))?;
+                            prev_exp_spec = Some(spec);
+                            prev_exp_id = id;
+                            id
+                        };
+                        if seen_stamp[dep_id.index()] != stamp {
+                            seen_stamp[dep_id.index()] = stamp;
+                            deps.push(dep_id);
+                        }
+                        stars.push(dep_id);
+                    }
+                }
+            }
+
+            all_deps.push(deps);
+            import_targets.push(imp_t);
+            star_targets.push(stars);
+            direct_exports.push(directs);
         }
 
-        for (i, deps) in all_deps.into_iter().enumerate() {
-            self.modules[i].dependencies = deps;
-            self.modules[i].resolved_imports.clear();
-        }
-
-        // 2. Run Tarjan's SCC algorithm over dependency edges (u -> dep).
-        //    Tarjan pops SCCs in reverse topological order: leaves (dependencies) come first!
-        let (sccs, module_scc) = compute_tarjan_sccs(&self.modules);
-        for (i, &scc_idx) in module_scc.iter().enumerate() {
-            self.modules[i].scc_id = scc_idx;
-        }
+        // 2. Run iterative Tarjan's SCC algorithm over dependency edges (u -> dep).
+        //    Tarjan pops SCCs in reverse topological order: leaves (dependencies) come first.
+        let (sccs, module_scc) = compute_tarjan_sccs_adj(&all_deps);
 
         // 3. Build flattened topological evaluation order (dependencies before dependents).
         let mut eval_order = Vec::with_capacity(count);
@@ -446,29 +566,29 @@ impl ModuleGraph {
             eval_order.extend_from_slice(scc);
         }
 
-        // 4. Resolve every import binding (handling re-exports, `export *`, and circular SCCs).
+        // 4. Resolve every import binding using pre-resolved adjacency, direct export
+        //    maps, and cycle-safe memoization (zero String allocs on repeated barrel lookups).
+        let mut resolved_all: Vec<BTreeMap<String, ResolvedBinding>> = Vec::with_capacity(count);
+        let mut export_memo: BTreeMap<(ModuleId, &str), ResolvedBinding> = BTreeMap::new();
+        let mut visited: BTreeSet<(ModuleId, &str)> = BTreeSet::new();
+
         for i in 0..count {
             let importer_id = ModuleId(i as u32);
-            let importer_url = self.modules[i].url.clone();
-            let importer_scc = self.modules[i].scc_id;
-            let imports = self.modules[i].imports.clone();
-
+            let importer_scc = module_scc[i];
+            let scc_len = sccs[importer_scc].len();
+            let imports = &self.modules[i].imports;
+            let targets = &import_targets[i];
             let mut resolved_map = BTreeMap::new();
-            for imp in imports {
-                let target_url = self.resolve_specifier(&importer_url, &imp.specifier)?;
-                let target_id = *self
-                    .url_to_id
-                    .get(&target_url)
-                    .ok_or_else(|| ModuleError::MissingModule(target_url.clone()))?;
 
-                match imp.kind {
+            for (j, imp) in imports.iter().enumerate() {
+                let target_id = targets[j];
+                match &imp.kind {
                     ImportKind::SideEffect => {}
                     ImportKind::Namespace { local } => {
-                        let is_live_cyclic =
-                            importer_scc == self.modules[target_id.index()].scc_id
-                                && sccs[importer_scc].len() > 1;
+                        let is_live_cyclic = importer_scc == module_scc[target_id.index()]
+                            && (scc_len > 1 || target_id == importer_id);
                         resolved_map.insert(
-                            local,
+                            local.clone(),
                             ResolvedBinding {
                                 target_module: target_id,
                                 target_export: String::from("*"),
@@ -478,149 +598,68 @@ impl ModuleGraph {
                         );
                     }
                     ImportKind::Default { local } => {
-                        let mut visited = BTreeSet::new();
-                        let mut binding =
-                            self.resolve_export(target_id, "default", &mut visited)?;
-                        if importer_scc == self.modules[binding.target_module.index()].scc_id
-                            && (sccs[importer_scc].len() > 1 || binding.target_module == importer_id)
+                        visited.clear();
+                        let mut hit_cycle = false;
+                        let mut binding = resolve_export_indexed(
+                            &self.modules,
+                            &direct_exports,
+                            &star_targets,
+                            target_id,
+                            "default",
+                            &mut visited,
+                            &mut export_memo,
+                            &mut hit_cycle,
+                        )?;
+                        if importer_scc == module_scc[binding.target_module.index()]
+                            && (scc_len > 1 || binding.target_module == importer_id)
                         {
                             binding.is_live_cyclic = true;
                         }
-                        resolved_map.insert(local, binding);
+                        resolved_map.insert(local.clone(), binding);
                     }
                     ImportKind::Named { imported, local } => {
-                        let mut visited = BTreeSet::new();
-                        let mut binding =
-                            self.resolve_export(target_id, &imported, &mut visited)?;
-                        if importer_scc == self.modules[binding.target_module.index()].scc_id
-                            && (sccs[importer_scc].len() > 1 || binding.target_module == importer_id)
+                        visited.clear();
+                        let mut hit_cycle = false;
+                        let mut binding = resolve_export_indexed(
+                            &self.modules,
+                            &direct_exports,
+                            &star_targets,
+                            target_id,
+                            imported.as_str(),
+                            &mut visited,
+                            &mut export_memo,
+                            &mut hit_cycle,
+                        )?;
+                        if importer_scc == module_scc[binding.target_module.index()]
+                            && (scc_len > 1 || binding.target_module == importer_id)
                         {
                             binding.is_live_cyclic = true;
                         }
-                        resolved_map.insert(local, binding);
+                        resolved_map.insert(local.clone(), binding);
                     }
                 }
             }
-            self.modules[i].resolved_imports = resolved_map;
+            resolved_all.push(resolved_map);
+        }
+
+        drop(direct_exports);
+        drop(export_memo);
+
+        for (i, ((deps, resolved), &scc_idx)) in all_deps
+            .into_iter()
+            .zip(resolved_all.into_iter())
+            .zip(module_scc.iter())
+            .enumerate()
+        {
+            self.modules[i].dependencies = deps;
+            self.modules[i].resolved_imports = resolved;
+            self.modules[i].scc_id = scc_idx;
         }
 
         self.sccs = sccs;
         self.eval_order = eval_order;
         self.linked = true;
         Ok(&self.eval_order)
-    }
-
-    /// Recursively resolves `export_name` on `module_id` (following `export { ... } from`
-    /// and `export * from` while preventing infinite recursion and detecting ambiguity).
-    fn resolve_export(
-        &self,
-        module_id: ModuleId,
-        export_name: &str,
-        visited: &mut BTreeSet<(ModuleId, String)>,
-    ) -> Result<ResolvedBinding, ModuleError> {
-        let key = (module_id, String::from(export_name));
-        if !visited.insert(key) {
-            return Err(ModuleError::MissingExport {
-                module: self.modules[module_id.index()].url.clone(),
-                name: String::from(export_name),
-            });
-        }
-
-        let record = &self.modules[module_id.index()];
-
-        // Direct local / default / named re-export / namespace re-export match first.
-        for exp in &record.exports {
-            match &exp.kind {
-                ExportKind::Local { exported, .. } if exported == export_name => {
-                    return Ok(ResolvedBinding {
-                        target_module: module_id,
-                        target_export: exported.clone(),
-                        is_live_cyclic: false,
-                        is_namespace: false,
-                    });
-                }
-                ExportKind::Default { .. } if export_name == "default" => {
-                    return Ok(ResolvedBinding {
-                        target_module: module_id,
-                        target_export: String::from("default"),
-                        is_live_cyclic: false,
-                        is_namespace: false,
-                    });
-                }
-                ExportKind::ReExportNamespace {
-                    specifier,
-                    exported,
-                } if exported == export_name => {
-                    let target_url = self.resolve_specifier(&record.url, specifier)?;
-                    let target_id = *self
-                        .url_to_id
-                        .get(&target_url)
-                        .ok_or(ModuleError::MissingModule(target_url))?;
-                    return Ok(ResolvedBinding {
-                        target_module: target_id,
-                        target_export: String::from("*"),
-                        is_live_cyclic: false,
-                        is_namespace: true,
-                    });
-                }
-                ExportKind::ReExportNamed {
-                    specifier,
-                    imported,
-                    exported,
-                } if exported == export_name => {
-                    let target_url = self.resolve_specifier(&record.url, specifier)?;
-                    let target_id = *self
-                        .url_to_id
-                        .get(&target_url)
-                        .ok_or(ModuleError::MissingModule(target_url))?;
-                    return self.resolve_export(target_id, imported, visited);
-                }
-                _ => {}
-            }
-        }
-
-        // ES2022 §16.2.1.6.3: `export * from` never forwards `"default"`.
-        if export_name == "default" {
-            return Err(ModuleError::MissingExport {
-                module: record.url.clone(),
-                name: String::from("default"),
-            });
-        }
-
-        // Search `export * from "..."` targets; detect ambiguity if two distinct targets export it.
-        let mut star_match: Option<ResolvedBinding> = None;
-        for exp in &record.exports {
-            if let ExportKind::ReExportAll { specifier } = &exp.kind {
-                let target_url = self.resolve_specifier(&record.url, specifier)?;
-                let target_id = *self
-                    .url_to_id
-                    .get(&target_url)
-                    .ok_or(ModuleError::MissingModule(target_url))?;
-                match self.resolve_export(target_id, export_name, visited) {
-                    Ok(found) => {
-                        if let Some(prev) = &star_match {
-                            if prev.target_module != found.target_module
-                                || prev.target_export != found.target_export
-                            {
-                                return Err(ModuleError::AmbiguousExport {
-                                    module: record.url.clone(),
-                                    name: String::from(export_name),
-                                });
-                            }
-                        } else {
-                            star_match = Some(found);
-                        }
-                    }
-                    Err(ModuleError::MissingExport { .. }) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-
-        star_match.ok_or_else(|| ModuleError::MissingExport {
-            module: record.url.clone(),
-            name: String::from(export_name),
-        })
     }
 
     /// Returns the topological evaluation order (dependencies before dependents).
@@ -679,75 +718,213 @@ impl ModuleGraph {
 }
 
 // ---------------------------------------------------------------------------
-// Tarjan's Strongly Connected Components (SCC)
+// Indexed Export Resolution & Iterative Tarjan SCC
 // ---------------------------------------------------------------------------
 
-fn compute_tarjan_sccs(modules: &[ModuleRecord]) -> (Vec<Vec<ModuleId>>, Vec<usize>) {
-    struct TarjanState {
-        index: usize,
-        indices: Vec<Option<usize>>,
-        lowlink: Vec<usize>,
-        on_stack: Vec<bool>,
-        stack: Vec<usize>,
-        sccs: Vec<Vec<ModuleId>>,
-        module_scc: Vec<usize>,
+enum DirectExport<'a> {
+    Local,
+    Default,
+    NamedReExport { target: ModuleId, imported: &'a str },
+    NamespaceReExport { target: ModuleId },
+}
+
+type DirectExportMap<'a> = BTreeMap<&'a str, DirectExport<'a>>;
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_export_indexed<'a>(
+    modules: &[ModuleRecord],
+    direct_exports: &[DirectExportMap<'a>],
+    star_targets: &[Vec<ModuleId>],
+    module_id: ModuleId,
+    export_name: &'a str,
+    visited: &mut BTreeSet<(ModuleId, &'a str)>,
+    memo: &mut BTreeMap<(ModuleId, &'a str), ResolvedBinding>,
+    hit_cycle: &mut bool,
+) -> Result<ResolvedBinding, ModuleError> {
+    if let Some(cached) = memo.get(&(module_id, export_name)) {
+        return Ok(cached.clone());
+    }
+    if !visited.insert((module_id, export_name)) {
+        *hit_cycle = true;
+        return Err(ModuleError::MissingExport {
+            module: modules[module_id.index()].url.clone(),
+            name: String::from(export_name),
+        });
     }
 
-    fn strongconnect(v: usize, modules: &[ModuleRecord], st: &mut TarjanState) {
-        st.indices[v] = Some(st.index);
-        st.lowlink[v] = st.index;
-        st.index += 1;
-        st.stack.push(v);
-        st.on_stack[v] = true;
-
-        for &dep in &modules[v].dependencies {
-            let w = dep.index();
-            if st.indices[w].is_none() {
-                strongconnect(w, modules, st);
-                if st.lowlink[w] < st.lowlink[v] {
-                    st.lowlink[v] = st.lowlink[w];
+    let idx = module_id.index();
+    if let Some(direct) = direct_exports[idx].get(export_name) {
+        let res = match *direct {
+            DirectExport::Local => Ok(ResolvedBinding {
+                target_module: module_id,
+                target_export: String::from(export_name),
+                is_live_cyclic: false,
+                is_namespace: false,
+            }),
+            DirectExport::Default => Ok(ResolvedBinding {
+                target_module: module_id,
+                target_export: String::from("default"),
+                is_live_cyclic: false,
+                is_namespace: false,
+            }),
+            DirectExport::NamespaceReExport { target } => Ok(ResolvedBinding {
+                target_module: target,
+                target_export: String::from("*"),
+                is_live_cyclic: false,
+                is_namespace: true,
+            }),
+            DirectExport::NamedReExport { target, imported } => {
+                let mut sub_cycle = false;
+                let r = resolve_export_indexed(
+                    modules,
+                    direct_exports,
+                    star_targets,
+                    target,
+                    imported,
+                    visited,
+                    memo,
+                    &mut sub_cycle,
+                );
+                if sub_cycle {
+                    *hit_cycle = true;
+                } else if let Ok(ref b) = r {
+                    memo.insert((module_id, export_name), b.clone());
                 }
-            } else if st.on_stack[w] {
-                let w_idx = st.indices[w].unwrap();
-                if w_idx < st.lowlink[v] {
-                    st.lowlink[v] = w_idx;
+                return r;
+            }
+        };
+        if let Ok(ref b) = res {
+            memo.insert((module_id, export_name), b.clone());
+        }
+        return res;
+    }
+
+    // ES2022 §16.2.1.6.3: `export * from` never forwards `"default"`.
+    if export_name == "default" {
+        return Err(ModuleError::MissingExport {
+            module: modules[idx].url.clone(),
+            name: String::from("default"),
+        });
+    }
+
+    let mut star_match: Option<ResolvedBinding> = None;
+    let mut any_cycle = false;
+    for &target_id in &star_targets[idx] {
+        let mut sub_cycle = false;
+        match resolve_export_indexed(
+            modules,
+            direct_exports,
+            star_targets,
+            target_id,
+            export_name,
+            visited,
+            memo,
+            &mut sub_cycle,
+        ) {
+            Ok(found) => {
+                if let Some(ref prev) = star_match {
+                    if prev.target_module != found.target_module
+                        || prev.target_export != found.target_export
+                    {
+                        return Err(ModuleError::AmbiguousExport {
+                            module: modules[idx].url.clone(),
+                            name: String::from(export_name),
+                        });
+                    }
+                } else {
+                    star_match = Some(found);
+                }
+            }
+            Err(ModuleError::MissingExport { .. }) => {}
+            Err(e) => return Err(e),
+        }
+        if sub_cycle {
+            any_cycle = true;
+        }
+    }
+
+    if any_cycle {
+        *hit_cycle = true;
+    }
+
+    match star_match {
+        Some(binding) => {
+            if !any_cycle {
+                memo.insert((module_id, export_name), binding.clone());
+            }
+            Ok(binding)
+        }
+        None => Err(ModuleError::MissingExport {
+            module: modules[idx].url.clone(),
+            name: String::from(export_name),
+        }),
+    }
+}
+
+/// Iterative Tarjan SCC over adjacency lists (`u -> deps`).
+/// Avoids recursion stack overflow on deep dependency chains and contains zero panicking unwraps.
+fn compute_tarjan_sccs_adj(adj: &[Vec<ModuleId>]) -> (Vec<Vec<ModuleId>>, Vec<usize>) {
+    const UNVISITED: usize = usize::MAX;
+    let n = adj.len();
+    let mut index: usize = 0;
+    let mut indices = vec![UNVISITED; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::with_capacity(n.min(64));
+    let mut call_stack: Vec<(usize, usize)> = Vec::with_capacity(n.min(64));
+    let mut sccs = Vec::new();
+    let mut module_scc = vec![0usize; n];
+
+    for start in 0..n {
+        if indices[start] != UNVISITED {
+            continue;
+        }
+        indices[start] = index;
+        lowlink[start] = index;
+        index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some((v, next_dep)) = call_stack.pop() {
+            let deps = &adj[v];
+            if next_dep < deps.len() {
+                let w = deps[next_dep].index();
+                call_stack.push((v, next_dep + 1));
+                if indices[w] == UNVISITED {
+                    indices[w] = index;
+                    lowlink[w] = index;
+                    index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] && indices[w] < lowlink[v] {
+                    lowlink[v] = indices[w];
+                }
+            } else {
+                if lowlink[v] == indices[v] {
+                    let scc_id = sccs.len();
+                    let mut component = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        module_scc[w] = scc_id;
+                        component.push(ModuleId(w as u32));
+                        if w == v {
+                            break;
+                        }
+                    }
+                    sccs.push(component);
+                }
+                if let Some(&(parent, _)) = call_stack.last() {
+                    if lowlink[v] < lowlink[parent] {
+                        lowlink[parent] = lowlink[v];
+                    }
                 }
             }
         }
-
-        if Some(st.lowlink[v]) == st.indices[v] {
-            let scc_id = st.sccs.len();
-            let mut component = Vec::new();
-            while let Some(w) = st.stack.pop() {
-                st.on_stack[w] = false;
-                st.module_scc[w] = scc_id;
-                component.push(ModuleId(w as u32));
-                if w == v {
-                    break;
-                }
-            }
-            st.sccs.push(component);
-        }
     }
 
-    let n = modules.len();
-    let mut st = TarjanState {
-        index: 0,
-        indices: vec![None; n],
-        lowlink: vec![0; n],
-        on_stack: vec![false; n],
-        stack: Vec::new(),
-        sccs: Vec::new(),
-        module_scc: vec![0; n],
-    };
-
-    for v in 0..n {
-        if st.indices[v].is_none() {
-            strongconnect(v, modules, &mut st);
-        }
-    }
-
-    (st.sccs, st.module_scc)
+    (sccs, module_scc)
 }
 
 // ---------------------------------------------------------------------------
@@ -768,9 +945,40 @@ fn split_scheme_and_authority(url: &str) -> (Option<&str>, &str) {
     }
 }
 
-fn normalize_path(path: &str) -> String {
-    let leading_slash = path.starts_with('/');
-    let mut parts: Vec<&str> = Vec::new();
+fn is_path_normalized(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() || (bytes.len() == 1 && bytes[0] == b'/') {
+        return true;
+    }
+    if bytes[0] == b'.' && (bytes.len() == 1 || bytes[1] == b'/' || (bytes[1] == b'.' && (bytes.len() == 2 || bytes[2] == b'/'))) {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            let next = bytes.get(i + 1).copied();
+            if next == Some(b'/') {
+                return false;
+            }
+            if next == Some(b'.') {
+                let next2 = bytes.get(i + 2).copied();
+                if next2.is_none() || next2 == Some(b'/') {
+                    return false;
+                }
+                if next2 == Some(b'.') {
+                    let next3 = bytes.get(i + 3).copied();
+                    if next3.is_none() || next3 == Some(b'/') {
+                        return false;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+fn push_normalized_segments<'a>(parts: &mut Vec<&'a str>, path: &'a str, leading_slash: bool) {
     for seg in path.split('/') {
         match seg {
             "" | "." => {}
@@ -788,7 +996,17 @@ fn normalize_path(path: &str) -> String {
             other => parts.push(other),
         }
     }
-    let mut out = String::new();
+}
+
+fn format_normalized_url(prefix: Option<&str>, leading_slash: bool, parts: &[&str]) -> String {
+    let mut cap = prefix.map_or(0, str::len) + usize::from(leading_slash);
+    for (i, seg) in parts.iter().enumerate() {
+        cap += seg.len() + usize::from(i > 0);
+    }
+    let mut out = String::with_capacity(cap);
+    if let Some(p) = prefix {
+        out.push_str(p);
+    }
     if leading_slash {
         out.push('/');
     }
@@ -798,24 +1016,61 @@ fn normalize_path(path: &str) -> String {
         }
         out.push_str(seg);
     }
-    if out.is_empty() && leading_slash {
-        out.push('/');
-    }
     out
+}
+
+fn normalize_path(path: &str) -> Cow<'_, str> {
+    if is_path_normalized(path) {
+        return Cow::Borrowed(path);
+    }
+    let leading_slash = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    push_normalized_segments(&mut parts, path, leading_slash);
+    Cow::Owned(format_normalized_url(None, leading_slash, &parts))
 }
 
 fn normalize_url(url: &str) -> String {
     let (prefix, path) = split_scheme_and_authority(url);
-    let norm = normalize_path(path);
     match prefix {
         Some(p) => {
-            let mut out = String::with_capacity(p.len() + norm.len());
-            out.push_str(p);
-            out.push_str(&norm);
-            out
+            if is_path_normalized(path) {
+                let mut out = String::with_capacity(p.len() + path.len());
+                out.push_str(p);
+                out.push_str(path);
+                out
+            } else {
+                let leading_slash = path.starts_with('/');
+                let mut parts: Vec<&str> = Vec::new();
+                push_normalized_segments(&mut parts, path, leading_slash);
+                format_normalized_url(Some(p), leading_slash, &parts)
+            }
         }
-        None => norm,
+        None => normalize_path(path).into_owned(),
     }
+}
+
+fn normalize_joined_url(target: &str, suffix: &str) -> String {
+    if suffix.is_empty() {
+        return normalize_url(target);
+    }
+    let (prefix, target_path) = split_scheme_and_authority(target);
+    let leading_slash = target_path.starts_with('/');
+    if is_path_normalized(target_path)
+        && is_path_normalized(suffix)
+        && !(target_path.ends_with('/') && suffix.starts_with('/'))
+    {
+        let mut out = String::with_capacity(target.len() + suffix.len());
+        if let Some(p) = prefix {
+            out.push_str(p);
+        }
+        out.push_str(target_path);
+        out.push_str(suffix);
+        return out;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    push_normalized_segments(&mut parts, target_path, leading_slash);
+    push_normalized_segments(&mut parts, suffix, leading_slash);
+    format_normalized_url(prefix, leading_slash, &parts)
 }
 
 fn resolve_relative_url(base_url: &str, specifier: &str) -> Result<String, ModuleError> {
@@ -826,8 +1081,13 @@ fn resolve_relative_url(base_url: &str, specifier: &str) -> Result<String, Modul
         let (prefix, _) = split_scheme_and_authority(base_url);
         let norm = normalize_path(specifier);
         return Ok(match prefix {
-            Some(p) => format!("{p}{norm}"),
-            None => norm,
+            Some(p) => {
+                let mut out = String::with_capacity(p.len() + norm.len());
+                out.push_str(p);
+                out.push_str(&norm);
+                out
+            }
+            None => norm.into_owned(),
         });
     }
     if specifier.starts_with("./") || specifier.starts_with("../") {
@@ -836,14 +1096,11 @@ fn resolve_relative_url(base_url: &str, specifier: &str) -> Result<String, Modul
             Some(idx) => &base_path[..=idx],
             None => "",
         };
-        let mut combined = String::with_capacity(base_dir.len() + specifier.len());
-        combined.push_str(base_dir);
-        combined.push_str(specifier);
-        let norm = normalize_path(&combined);
-        return Ok(match prefix {
-            Some(p) => format!("{p}{norm}"),
-            None => norm,
-        });
+        let leading_slash = base_dir.starts_with('/');
+        let mut parts: Vec<&str> = Vec::new();
+        push_normalized_segments(&mut parts, base_dir, leading_slash);
+        push_normalized_segments(&mut parts, specifier, leading_slash);
+        return Ok(format_normalized_url(prefix, leading_slash, &parts));
     }
     Err(ModuleError::UnresolvedSpecifier {
         from: String::from(base_url),
@@ -860,21 +1117,22 @@ pub fn parse_module_source(source: &str) -> Result<(Vec<ImportSpec>, Vec<ExportB
     let cleaned = strip_comments(source);
     let mut imports = Vec::new();
     let mut exports = Vec::new();
+    let mut line = 0usize;
 
-    for (line_idx, raw_stmt) in split_statements(&cleaned).into_iter().enumerate() {
-        let line = line_idx + 1;
-        let stmt = raw_stmt.trim();
-        if stmt.is_empty() {
+    for stmt in StatementIter::new(&cleaned) {
+        line += 1;
+        let first = stmt.as_bytes()[0];
+        if first != b'i' && first != b'e' {
             continue;
         }
-        if is_keyword_prefix(stmt, "import") {
+        if first == b'i' && is_keyword_prefix(stmt, "import") {
             let rest = stmt["import".len()..].trim();
             // Skip dynamic `import(...)` or `import.meta`.
             if rest.starts_with('(') || rest.starts_with('.') {
                 continue;
             }
             parse_import_stmt(rest, line, &mut imports)?;
-        } else if is_keyword_prefix(stmt, "export") {
+        } else if first == b'e' && is_keyword_prefix(stmt, "export") {
             let rest = stmt["export".len()..].trim();
             parse_export_stmt(rest, line, &mut exports)?;
         }
@@ -883,127 +1141,172 @@ pub fn parse_module_source(source: &str) -> Result<(Vec<ImportSpec>, Vec<ExportB
     Ok((imports, exports))
 }
 
+#[inline]
 fn is_keyword_prefix(s: &str, kw: &str) -> bool {
     if !s.starts_with(kw) {
         return false;
     }
-    match s.as_bytes().get(kw.len()) {
+    match s[kw.len()..].chars().next() {
         None => true,
-        Some(&b) => !is_ident_char(b as char),
+        Some(c) => !is_ident_char(c),
     }
 }
 
+#[inline]
 fn is_ident_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '$'
+    c.is_ascii_alphanumeric() || c == '_' || c == '$' || (!c.is_ascii() && c.is_alphanumeric())
 }
 
-fn strip_comments(src: &str) -> String {
+/// Strips `//` and `/* ... */` comments while preserving quoted strings and valid UTF-8.
+/// Borrows `src` directly with zero allocations when no comments are present.
+fn strip_comments<'a>(src: &'a str) -> Cow<'a, str> {
     let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
     let mut i = 0;
     let mut in_quote: Option<u8> = None;
+    let mut out: Option<String> = None;
+    let mut span_start = 0usize;
 
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = in_quote {
-            out.push(b as char);
             if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                if b == q {
+                    in_quote = None;
+                }
                 i += 1;
-                out.push(bytes[i] as char);
-            } else if b == q {
-                in_quote = None;
             }
-            i += 1;
             continue;
         }
         if b == b'\'' || b == b'"' || b == b'`' {
             in_quote = Some(b);
-            out.push(b as char);
             i += 1;
             continue;
         }
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let buf = out.get_or_insert_with(|| String::with_capacity(src.len()));
+            buf.push_str(&src[span_start..i]);
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
+            span_start = i;
             continue;
         }
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let buf = out.get_or_insert_with(|| String::with_capacity(src.len()));
+            buf.push_str(&src[span_start..i]);
             i += 2;
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 if bytes[i] == b'\n' {
-                    out.push('\n');
+                    buf.push('\n');
                 }
                 i += 1;
             }
             i = (i + 2).min(bytes.len());
-            out.push(' ');
+            buf.push(' ');
+            span_start = i;
             continue;
         }
-        out.push(b as char);
         i += 1;
     }
-    out
+
+    match out {
+        None => Cow::Borrowed(src),
+        Some(mut buf) => {
+            buf.push_str(&src[span_start..]);
+            Cow::Owned(buf)
+        }
+    }
 }
 
-/// Splits top-level statements by `;` or newline when not inside `{ ... }` or quotes.
-fn split_statements(src: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut brace_depth: usize = 0;
-    let mut paren_depth: usize = 0;
-    let mut in_quote: Option<char> = None;
-    let mut escaped = false;
+/// Zero-copy iterator yielding trimmed top-level statements split on `;` or `\n`
+/// outside `{ ... }`, `( ... )`, and quoted strings.
+struct StatementIter<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
 
-    for ch in src.chars() {
-        if let Some(q) = in_quote {
-            cur.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                in_quote = None;
-            }
-            continue;
+impl<'a> StatementIter<'a> {
+    #[inline]
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
         }
-        match ch {
-            '\'' | '"' | '`' => {
-                in_quote = Some(ch);
-                cur.push(ch);
-            }
-            '{' => {
-                brace_depth += 1;
-                cur.push(ch);
-            }
-            '}' => {
-                brace_depth = brace_depth.saturating_sub(1);
-                cur.push(ch);
-            }
-            '(' => {
-                paren_depth += 1;
-                cur.push(ch);
-            }
-            ')' => {
-                paren_depth = paren_depth.saturating_sub(1);
-                cur.push(ch);
-            }
-            ';' | '\n' if brace_depth == 0 && paren_depth == 0 => {
-                let trimmed = cur.trim();
-                if !trimmed.is_empty() {
-                    out.push(String::from(trimmed));
+    }
+}
+
+impl<'a> Iterator for StatementIter<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let len = self.bytes.len();
+        while self.pos < len {
+            let start = self.pos;
+            let mut i = start;
+            let mut brace_depth: usize = 0;
+            let mut paren_depth: usize = 0;
+            let mut in_quote: Option<u8> = None;
+
+            while i < len {
+                let b = self.bytes[i];
+                if let Some(q) = in_quote {
+                    if b == b'\\' && i + 1 < len {
+                        i += 2;
+                    } else {
+                        if b == q {
+                            in_quote = None;
+                        }
+                        i += 1;
+                    }
+                    continue;
                 }
-                cur.clear();
+                match b {
+                    b'\'' | b'"' | b'`' => {
+                        in_quote = Some(b);
+                        i += 1;
+                    }
+                    b'{' => {
+                        brace_depth += 1;
+                        i += 1;
+                    }
+                    b'}' => {
+                        brace_depth = brace_depth.saturating_sub(1);
+                        i += 1;
+                    }
+                    b'(' => {
+                        paren_depth += 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        paren_depth = paren_depth.saturating_sub(1);
+                        i += 1;
+                    }
+                    b';' | b'\n' if brace_depth == 0 && paren_depth == 0 => {
+                        self.pos = i + 1;
+                        let trimmed = self.src[start..i].trim();
+                        if !trimmed.is_empty() {
+                            return Some(trimmed);
+                        }
+                        break;
+                    }
+                    _ => i += 1,
+                }
             }
-            _ => cur.push(ch),
+            if i == len {
+                self.pos = len;
+                let trimmed = self.src[start..len].trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
         }
+        None
     }
-    let trimmed = cur.trim();
-    if !trimmed.is_empty() {
-        out.push(String::from(trimmed));
-    }
-    out
 }
 
 fn parse_quoted_string(s: &str, line: usize) -> Result<String, ModuleError> {
@@ -1052,8 +1355,8 @@ fn split_clause_and_from(s: &str) -> Option<(&str, &str)> {
             b'{' => brace_depth += 1,
             b'}' => brace_depth = brace_depth.saturating_sub(1),
             _ if brace_depth == 0 && bytes[i..].starts_with(b"from") => {
-                let before_ok = i == 0 || !is_ident_char(bytes[i - 1] as char);
-                let after_ok = i + 4 >= bytes.len() || !is_ident_char(bytes[i + 4] as char);
+                let before_ok = s[..i].chars().next_back().map_or(true, |c| !is_ident_char(c));
+                let after_ok = s[i + 4..].chars().next().map_or(true, |c| !is_ident_char(c));
                 if before_ok && after_ok {
                     last_from = Some(i);
                 }
@@ -1082,10 +1385,12 @@ fn parse_alias_list(braced: &str, line: usize) -> Result<Vec<(String, String)>, 
         if item.is_empty() {
             continue;
         }
-        let tokens: Vec<&str> = item.split_whitespace().collect();
-        match tokens.as_slice() {
-            [name] => out.push((String::from(*name), String::from(*name))),
-            [orig, "as", alias] => out.push((String::from(*orig), String::from(*alias))),
+        let mut it = item.split_whitespace();
+        match (it.next(), it.next(), it.next(), it.next()) {
+            (Some(name), None, None, None) => out.push((String::from(name), String::from(name))),
+            (Some(orig), Some("as"), Some(alias), None) => {
+                out.push((String::from(orig), String::from(alias)))
+            }
             _ => {
                 return Err(ModuleError::ParseError {
                     line,
@@ -1095,6 +1400,15 @@ fn parse_alias_list(braced: &str, line: usize) -> Result<Vec<(String, String)>, 
         }
     }
     Ok(out)
+}
+
+#[inline]
+fn parse_star_as(clause: &str) -> Option<&str> {
+    let mut it = clause.split_whitespace();
+    match (it.next(), it.next(), it.next(), it.next()) {
+        (Some("*"), Some("as"), Some(alias), None) => Some(alias),
+        _ => None,
+    }
 }
 
 fn parse_import_stmt(
@@ -1120,9 +1434,20 @@ fn parse_import_stmt(
     let specifier = parse_quoted_string(from_part, line)?;
 
     if clause.starts_with('{') {
-        for (imported, local) in parse_alias_list(clause, line)? {
+        let aliases = parse_alias_list(clause, line)?;
+        let last = aliases.len().saturating_sub(1);
+        let mut spec_opt = Some(specifier);
+        for (i, (imported, local)) in aliases.into_iter().enumerate() {
+            let spec = if i == last {
+                match spec_opt.take() {
+                    Some(s) => s,
+                    None => String::new(),
+                }
+            } else {
+                spec_opt.as_deref().map_or_else(String::new, String::from)
+            };
             out.push(ImportSpec {
-                specifier: specifier.clone(),
+                specifier: spec,
                 kind: ImportKind::Named { imported, local },
             });
         }
@@ -1130,12 +1455,11 @@ fn parse_import_stmt(
     }
 
     if clause.starts_with('*') {
-        let tokens: Vec<&str> = clause.split_whitespace().collect();
-        if tokens.len() == 3 && tokens[0] == "*" && tokens[1] == "as" {
+        if let Some(alias) = parse_star_as(clause) {
             out.push(ImportSpec {
                 specifier,
                 kind: ImportKind::Namespace {
-                    local: String::from(tokens[2]),
+                    local: String::from(alias),
                 },
             });
             return Ok(());
@@ -1171,12 +1495,11 @@ fn parse_import_stmt(
             }
             return Ok(());
         } else if tail.starts_with('*') {
-            let tokens: Vec<&str> = tail.split_whitespace().collect();
-            if tokens.len() == 3 && tokens[0] == "*" && tokens[1] == "as" {
+            if let Some(alias) = parse_star_as(tail) {
                 out.push(ImportSpec {
                     specifier,
                     kind: ImportKind::Namespace {
-                        local: String::from(tokens[2]),
+                        local: String::from(alias),
                     },
                 });
                 return Ok(());
@@ -1222,21 +1545,21 @@ fn parse_export_stmt(
                 message: String::from("missing 'from' in export * statement"),
             })?;
         let specifier = parse_quoted_string(from_part, line)?;
-        let tokens: Vec<&str> = clause.split_whitespace().collect();
-        match tokens.as_slice() {
-            ["*"] => {
+        let mut it = clause.split_whitespace();
+        match (it.next(), it.next(), it.next(), it.next()) {
+            (Some("*"), None, None, None) => {
                 out.push(ExportBinding {
                     exported_name: String::from("*"),
                     kind: ExportKind::ReExportAll { specifier },
                 });
                 return Ok(());
             }
-            ["*", "as", alias] => {
+            (Some("*"), Some("as"), Some(alias), None) => {
                 out.push(ExportBinding {
-                    exported_name: String::from(*alias),
+                    exported_name: String::from(alias),
                     kind: ExportKind::ReExportNamespace {
                         specifier,
-                        exported: String::from(*alias),
+                        exported: String::from(alias),
                     },
                 });
                 return Ok(());
@@ -1304,9 +1627,9 @@ fn extract_decl_name(s: &str) -> Option<String> {
         {
             let after = trimmed[kw.len()..].trim();
             let after = after.strip_prefix('*').map_or(after, str::trim);
-            let name: String = after.chars().take_while(|&c| is_ident_char(c)).collect();
-            if !name.is_empty() {
-                return Some(name);
+            let end = after.find(|c: char| !is_ident_char(c)).unwrap_or(after.len());
+            if end > 0 {
+                return Some(String::from(&after[..end]));
             }
         }
     }
