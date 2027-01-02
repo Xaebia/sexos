@@ -169,18 +169,34 @@ pub fn discover_foreplay_bundles(disk: &mut dyn LauncherDisk) -> Vec<ForeplayGam
     found
 }
 
+/// 256-byte O(1) lookup table for safe CLI token bytes: printable ASCII (`0x21..=0x7E`)
+/// excluding shell metacharacters, backslashes, control bytes (`<= 0x20`), DEL (`0x7F`),
+/// and C1/non-ASCII bytes (`>= 0x80`).
+const SAFE_ARG_BYTE: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut b = 0x21usize;
+    while b <= 0x7E {
+        lut[b] = !matches!(
+            b as u8,
+            b'\\' | b';' | b'|' | b'&' | b'$' | b'`' | b'>' | b'<' | b'(' | b')' | b'\'' | b'"'
+        );
+        b += 1;
+    }
+    lut
+};
+
+#[inline]
+fn is_safe_arg_bytes(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| SAFE_ARG_BYTE[b as usize])
+}
+
 /// Validates a safe non-flag CLI argument token (no leading `-`, whitespace, control chars,
 /// `..`, backslashes, or shell metacharacters).
 pub fn validate_arg_token(tok: &str, max_len: usize) -> Result<&str, &'static str> {
     if tok.is_empty() || tok.len() > max_len || tok.starts_with('-') {
         return Err("invalid or flag-like launch token");
     }
-    if tok.contains("..")
-        || tok.bytes().any(|b| {
-            !b.is_ascii_graphic()
-                || matches!(b, b'\\' | b';' | b'|' | b'&' | b'$' | b'`' | b'>' | b'<' | b'(' | b')' | b'\'' | b'"')
-        })
-    {
+    if tok.contains("..") || !is_safe_arg_bytes(tok.as_bytes()) {
         return Err("unsafe launch token rejected");
     }
     Ok(tok)
@@ -196,13 +212,10 @@ pub fn validate_project_path(path: &str) -> Result<&str, &'static str> {
     if rel.starts_with('/') || rel.starts_with('-') || rel.ends_with('/') {
         return Err("unsafe project path rejected");
     }
-    if rel.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+    if !is_safe_arg_bytes(rel.as_bytes()) {
         return Err("unsafe project path rejected");
     }
-    if rel.bytes().any(|b| {
-        !b.is_ascii_graphic()
-            || matches!(b, b'\\' | b';' | b'|' | b'&' | b'$' | b'`' | b'>' | b'<' | b'(' | b')' | b'\'' | b'"')
-    }) {
+    if rel.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
         return Err("unsafe project path rejected");
     }
     Ok(path)
@@ -217,16 +230,14 @@ pub fn is_confined_bundle_dir(dir: &str) -> bool {
     })
 }
 
-/// Validates user-supplied launch args (rejects control chars, NUL, `..`, and shell metacharacters).
+/// Validates user-supplied launch args (rejects control chars, NUL, DEL/C1, `..`, and shell metacharacters).
 pub fn sanitize_extra_args(raw: &str) -> Result<Vec<String>, &'static str> {
+    if raw.len() > crate::MAX_MANIFEST_BYTES {
+        return Err("unsafe launch argument rejected");
+    }
     let mut out = Vec::new();
     for tok in raw.split_ascii_whitespace() {
-        if tok.contains("..")
-            || tok.bytes().any(|b| {
-                !b.is_ascii_graphic()
-                    || matches!(b, b'\\' | b';' | b'|' | b'&' | b'$' | b'`' | b'>' | b'<' | b'(' | b')' | b'\'' | b'"')
-            })
-        {
+        if tok.contains("..") || !is_safe_arg_bytes(tok.as_bytes()) {
             return Err("unsafe launch argument rejected");
         }
         out.push(tok.to_string());

@@ -8,6 +8,7 @@
 //! * `templates/fernbank-island/island_config.json`
 //! * SexOS `crates/sex-pkg` manifest and catalog item grammar (`valid_name`, `valid_rel`).
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -100,21 +101,30 @@ impl PluginStatus {
     }
 }
 
-/// Minimal strict `no_std` JSON AST for Foreplay manifests.
+/// Minimal strict zero-copy `no_std` JSON AST for Foreplay manifests.
 #[derive(Clone, Debug, PartialEq)]
-enum JsonVal {
+enum JsonVal<'a> {
     Null,
     Bool(bool),
     Num { val: f64, exact_u64: Option<u64> },
-    Str(String),
-    Arr(Vec<JsonVal>),
-    Obj(BTreeMap<String, JsonVal>),
+    Str(Cow<'a, str>),
+    Arr(Vec<JsonVal<'a>>),
+    Obj(Vec<(Cow<'a, str>, JsonVal<'a>)>),
 }
 
-impl JsonVal {
+#[inline]
+fn obj_get<'a, 'b>(entries: &'b [(Cow<'a, str>, JsonVal<'a>)], key: &str) -> Option<&'b JsonVal<'a>> {
+    // Search from the back so duplicate keys match BTreeMap's last-write-wins semantics.
+    entries
+        .iter()
+        .rev()
+        .find_map(|(k, v)| (k.as_ref() == key).then_some(v))
+}
+
+impl<'a> JsonVal<'a> {
     fn as_str(&self) -> Option<&str> {
         match self {
-            Self::Str(s) => Some(s.as_str()),
+            Self::Str(s) => Some(s.as_ref()),
             _ => None,
         }
     }
@@ -145,14 +155,14 @@ impl JsonVal {
         }
     }
 
-    fn as_obj(&self) -> Option<&BTreeMap<String, JsonVal>> {
+    fn as_obj(&self) -> Option<&[(Cow<'a, str>, JsonVal<'a>)]> {
         match self {
-            Self::Obj(m) => Some(m),
+            Self::Obj(m) => Some(m.as_slice()),
             _ => None,
         }
     }
 
-    fn as_arr(&self) -> Option<&[JsonVal]> {
+    fn as_arr(&self) -> Option<&[JsonVal<'a>]> {
         match self {
             Self::Arr(a) => Some(a.as_slice()),
             _ => None,
@@ -182,38 +192,54 @@ impl JsonVal {
 }
 
 struct JsonParser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u16> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u16),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u16),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u16),
+        _ => None,
+    }
 }
 
 impl<'a> JsonParser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
+            input,
             bytes: input.as_bytes(),
             pos: 0,
         }
     }
 
+    #[inline]
     fn skip_ws(&mut self) {
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut i = self.pos;
+        while i < len && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
         }
+        self.pos = i;
     }
 
+    #[inline]
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
 
+    #[inline]
     fn next(&mut self) -> Option<u8> {
         let b = self.peek()?;
         self.pos += 1;
         Some(b)
     }
 
+    #[inline]
     fn expect(&mut self, expected: u8) -> Result<(), BundleError> {
         if self.next() == Some(expected) {
             Ok(())
@@ -222,7 +248,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_val(&mut self, depth: usize) -> Result<JsonVal, BundleError> {
+    fn parse_val(&mut self, depth: usize) -> Result<JsonVal<'a>, BundleError> {
         if depth > MAX_JSON_DEPTH {
             return Err(BundleError::InvalidJson("nesting depth exceeded"));
         }
@@ -257,145 +283,180 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_str(&mut self) -> Result<String, BundleError> {
+    fn parse_str(&mut self) -> Result<Cow<'a, str>, BundleError> {
         self.expect(b'"')?;
-        let mut out = String::new();
-        while let Some(b) = self.next() {
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => match self.next() {
-                    Some(b'"') => out.push('"'),
-                    Some(b'\\') => out.push('\\'),
-                    Some(b'/') => out.push('/'),
-                    Some(b'b') => out.push('\u{0008}'),
-                    Some(b'f') => out.push('\u{000C}'),
-                    Some(b'n') => out.push('\n'),
-                    Some(b'r') => out.push('\r'),
-                    Some(b't') => out.push('\t'),
-                    Some(b'u') => {
-                        let cp = self.parse_hex4()?;
-                        let ch = if (0xD800..=0xDBFF).contains(&cp) {
-                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                return Err(BundleError::InvalidJson("unpaired UTF-16 surrogate"));
-                            }
-                            self.pos += 2;
-                            let low = self.parse_hex4()?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return Err(BundleError::InvalidJson("invalid UTF-16 low surrogate"));
-                            }
-                            let combined = 0x10000
-                                + (((cp as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                            char::from_u32(combined)
-                                .ok_or(BundleError::InvalidJson("invalid Unicode scalar"))?
-                        } else {
-                            char::from_u32(cp as u32)
-                                .ok_or(BundleError::InvalidJson("invalid Unicode scalar"))?
-                        };
-                        out.push(ch);
-                    }
-                    _ => return Err(BundleError::InvalidJson("invalid string escape")),
-                },
-                0x00..=0x1F => return Err(BundleError::InvalidJson("unescaped control character")),
-                _ if b < 0x80 => out.push(b as char),
-                _ => {
-                    // Decode UTF-8 sequence starting at `self.pos - 1`.
-                    let start = self.pos - 1;
-                    let rest = core::str::from_utf8(&self.bytes[start..])
-                        .ok()
-                        .or_else(|| {
-                            let end = (start + 4).min(self.bytes.len());
-                            for len in (2..=(end - start)).rev() {
-                                if let Ok(s) = core::str::from_utf8(&self.bytes[start..start + len]) {
-                                    return Some(s);
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut seg_start = self.pos;
+        let mut i = self.pos;
+        // Zero-copy fast path: borrow directly from input when string has no escapes.
+        while i < len {
+            let b = bytes[i];
+            if b == b'"' {
+                self.pos = i + 1;
+                return Ok(Cow::Borrowed(&self.input[seg_start..i]));
+            }
+            if b == b'\\' {
+                break;
+            }
+            if b < 0x20 {
+                return Err(BundleError::InvalidJson("unescaped control character"));
+            }
+            i += 1;
+        }
+        if i >= len {
+            return Err(BundleError::InvalidJson("unterminated string"));
+        }
+
+        let mut out = String::with_capacity((i - seg_start) + 16);
+        self.pos = i;
+        loop {
+            if self.pos > seg_start {
+                out.push_str(&self.input[seg_start..self.pos]);
+            }
+            match self.next() {
+                Some(b'"') => return Ok(Cow::Owned(out)),
+                Some(b'\\') => {
+                    match self.next() {
+                        Some(b'"') => out.push('"'),
+                        Some(b'\\') => out.push('\\'),
+                        Some(b'/') => out.push('/'),
+                        Some(b'b') => out.push('\u{0008}'),
+                        Some(b'f') => out.push('\u{000C}'),
+                        Some(b'n') => out.push('\n'),
+                        Some(b'r') => out.push('\r'),
+                        Some(b't') => out.push('\t'),
+                        Some(b'u') => {
+                            let cp = self.parse_hex4()?;
+                            let ch = if (0xD800..=0xDBFF).contains(&cp) {
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return Err(BundleError::InvalidJson("unpaired UTF-16 surrogate"));
                                 }
-                            }
-                            None
-                        })
-                        .ok_or(BundleError::InvalidJson("invalid UTF-8 in string"))?;
-                    let ch = rest
-                        .chars()
-                        .next()
-                        .ok_or(BundleError::InvalidJson("invalid UTF-8 in string"))?;
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
+                                self.pos += 2;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(BundleError::InvalidJson("invalid UTF-16 low surrogate"));
+                                }
+                                let combined = 0x10000
+                                    + (((cp as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                char::from_u32(combined)
+                                    .ok_or(BundleError::InvalidJson("invalid Unicode scalar"))?
+                            } else {
+                                char::from_u32(cp as u32)
+                                    .ok_or(BundleError::InvalidJson("invalid Unicode scalar"))?
+                            };
+                            out.push(ch);
+                        }
+                        _ => return Err(BundleError::InvalidJson("invalid string escape")),
+                    }
+                    seg_start = self.pos;
+                    let mut j = self.pos;
+                    while j < len {
+                        let b = bytes[j];
+                        if b == b'"' || b == b'\\' {
+                            break;
+                        }
+                        if b < 0x20 {
+                            return Err(BundleError::InvalidJson("unescaped control character"));
+                        }
+                        j += 1;
+                    }
+                    self.pos = j;
                 }
+                _ => return Err(BundleError::InvalidJson("unterminated string")),
             }
         }
-        Err(BundleError::InvalidJson("unterminated string"))
     }
 
+    #[inline]
     fn parse_hex4(&mut self) -> Result<u16, BundleError> {
         let slice = self
             .bytes
             .get(self.pos..self.pos + 4)
             .ok_or(BundleError::InvalidJson("truncated \\u escape"))?;
-        let s = core::str::from_utf8(slice)
-            .map_err(|_| BundleError::InvalidJson("invalid \\u escape"))?;
-        let val =
-            u16::from_str_radix(s, 16).map_err(|_| BundleError::InvalidJson("invalid hex"))?;
+        let d0 = hex_nibble(slice[0]).ok_or(BundleError::InvalidJson("invalid hex"))?;
+        let d1 = hex_nibble(slice[1]).ok_or(BundleError::InvalidJson("invalid hex"))?;
+        let d2 = hex_nibble(slice[2]).ok_or(BundleError::InvalidJson("invalid hex"))?;
+        let d3 = hex_nibble(slice[3]).ok_or(BundleError::InvalidJson("invalid hex"))?;
         self.pos += 4;
-        Ok(val)
+        Ok((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
     }
 
-    fn parse_num(&mut self) -> Result<JsonVal, BundleError> {
+    fn parse_num(&mut self) -> Result<JsonVal<'a>, BundleError> {
         let start = self.pos;
+        let bytes = self.bytes;
+        let len = bytes.len();
         let mut is_negative = false;
         let mut has_frac_or_exp = false;
-        if self.peek() == Some(b'-') {
+        let mut int_acc: Option<u64> = Some(0);
+        if self.pos < len && bytes[self.pos] == b'-' {
             is_negative = true;
+            int_acc = None;
             self.pos += 1;
         }
         match self.next() {
             Some(b'0') => {}
-            Some(b'1'..=b'9') => {
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
+            Some(b @ b'1'..=b'9') => {
+                if let Some(acc) = int_acc.as_mut() {
+                    *acc = (b - b'0') as u64;
+                }
+                while self.pos < len && bytes[self.pos].is_ascii_digit() {
+                    let d = (bytes[self.pos] - b'0') as u64;
+                    if let Some(acc) = int_acc {
+                        int_acc = acc.checked_mul(10).and_then(|v| v.checked_add(d));
+                    }
                     self.pos += 1;
                 }
             }
             _ => return Err(BundleError::InvalidJson("invalid number")),
         }
-        if self.peek() == Some(b'.') {
+        if self.pos < len && bytes[self.pos] == b'.' {
             has_frac_or_exp = true;
             self.pos += 1;
             let frac_start = self.pos;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
+            while self.pos < len && bytes[self.pos].is_ascii_digit() {
                 self.pos += 1;
             }
             if self.pos == frac_start {
                 return Err(BundleError::InvalidJson("empty fraction"));
             }
         }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
+        if self.pos < len && matches!(bytes[self.pos], b'e' | b'E') {
             has_frac_or_exp = true;
             self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
+            if self.pos < len && matches!(bytes[self.pos], b'+' | b'-') {
                 self.pos += 1;
             }
             let exp_start = self.pos;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
+            while self.pos < len && bytes[self.pos].is_ascii_digit() {
                 self.pos += 1;
             }
             if self.pos == exp_start {
                 return Err(BundleError::InvalidJson("empty exponent"));
             }
         }
-        let s = core::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| BundleError::InvalidJson("invalid number utf8"))?;
+        if !is_negative && !has_frac_or_exp {
+            if let Some(u) = int_acc {
+                return Ok(JsonVal::Num {
+                    val: u as f64,
+                    exact_u64: Some(u),
+                });
+            }
+        }
+        let s = &self.input[start..self.pos];
         let val = s
             .parse::<f64>()
             .map_err(|_| BundleError::InvalidJson("number out of range"))?;
         if !val.is_finite() {
             return Err(BundleError::InvalidJson("non-finite number"));
         }
-        let exact_u64 = if !is_negative && !has_frac_or_exp {
-            s.parse::<u64>().ok()
-        } else {
-            None
-        };
-        Ok(JsonVal::Num { val, exact_u64 })
+        Ok(JsonVal::Num {
+            val,
+            exact_u64: None,
+        })
     }
 
-    fn parse_arr(&mut self, depth: usize) -> Result<JsonVal, BundleError> {
+    fn parse_arr(&mut self, depth: usize) -> Result<JsonVal<'a>, BundleError> {
         self.expect(b'[')?;
         let mut items = Vec::new();
         self.skip_ws();
@@ -414,13 +475,13 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_obj(&mut self, depth: usize) -> Result<JsonVal, BundleError> {
+    fn parse_obj(&mut self, depth: usize) -> Result<JsonVal<'a>, BundleError> {
         self.expect(b'{')?;
-        let mut map = BTreeMap::new();
+        let mut entries = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(JsonVal::Obj(map));
+            return Ok(JsonVal::Obj(entries));
         }
         loop {
             self.skip_ws();
@@ -428,18 +489,18 @@ impl<'a> JsonParser<'a> {
             self.skip_ws();
             self.expect(b':')?;
             let val = self.parse_val(depth)?;
-            map.insert(key, val);
+            entries.push((key, val));
             self.skip_ws();
             match self.next() {
                 Some(b',') => continue,
-                Some(b'}') => return Ok(JsonVal::Obj(map)),
+                Some(b'}') => return Ok(JsonVal::Obj(entries)),
                 _ => return Err(BundleError::InvalidJson("expected ',' or '}'")),
             }
         }
     }
 }
 
-fn parse_json_root(input: &str) -> Result<JsonVal, BundleError> {
+fn parse_json_root<'a>(input: &'a str) -> Result<JsonVal<'a>, BundleError> {
     if input.len() > MAX_MANIFEST_BYTES {
         return Err(BundleError::TooLarge);
     }
@@ -532,27 +593,32 @@ impl FpProject {
         let obj = root
             .as_obj()
             .ok_or(BundleError::InvalidProject("root must be a JSON object"))?;
-        let name = match obj.get("name") {
-            Some(v) => v
-                .as_str()
-                .ok_or(BundleError::InvalidProject("name must be a string"))?
-                .trim()
-                .to_string(),
+        let name = match obj_get(obj, "name") {
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or(BundleError::InvalidProject("name must be a string"))?
+                    .trim();
+                if s.len() > 128 || s.chars().any(char::is_control) {
+                    return Err(BundleError::InvalidProject("invalid characters in project name"));
+                }
+                s.to_string()
+            }
             None => String::new(),
         };
         let mut launch = ProjectLaunch::default();
-        if let Some(lv) = obj.get("launch") {
+        if let Some(lv) = obj_get(obj, "launch") {
             let lobj = lv
                 .as_obj()
                 .ok_or(BundleError::InvalidProject("launch must be a JSON object"))?;
-            if let Some(v) = lobj.get("level") {
+            if let Some(v) = obj_get(lobj, "level") {
                 launch.level = Some(
                     v.as_str()
                         .ok_or(BundleError::InvalidProject("launch.level must be a string"))?
                         .to_string(),
                 );
             }
-            if let Some(v) = lobj.get("spawn") {
+            if let Some(v) = obj_get(lobj, "spawn") {
                 let s = v
                     .as_str()
                     .ok_or(BundleError::InvalidProject("launch.spawn must be a string"))?;
@@ -561,7 +627,7 @@ impl FpProject {
                 }
                 launch.spawn = Some(s.to_string());
             }
-            if let Some(v) = lobj.get("width") {
+            if let Some(v) = obj_get(lobj, "width") {
                 let w = v
                     .as_u32()
                     .ok_or(BundleError::InvalidProject("launch.width must be an integer"))?;
@@ -570,7 +636,7 @@ impl FpProject {
                 }
                 launch.width = Some(w);
             }
-            if let Some(v) = lobj.get("height") {
+            if let Some(v) = obj_get(lobj, "height") {
                 let h = v
                     .as_u32()
                     .ok_or(BundleError::InvalidProject("launch.height must be an integer"))?;
@@ -579,7 +645,7 @@ impl FpProject {
                 }
                 launch.height = Some(h);
             }
-            if let Some(v) = lobj.get("render_scale") {
+            if let Some(v) = obj_get(lobj, "render_scale") {
                 let s = v
                     .as_f64()
                     .ok_or(BundleError::InvalidProject("launch.render_scale must be a number"))?
@@ -589,7 +655,7 @@ impl FpProject {
                 }
                 launch.render_scale = Some(s);
             }
-            if let Some(v) = lobj.get("frame_budget_ms") {
+            if let Some(v) = obj_get(lobj, "frame_budget_ms") {
                 let b = v
                     .as_f64()
                     .ok_or(BundleError::InvalidProject("launch.frame_budget_ms must be a number"))?
@@ -599,14 +665,14 @@ impl FpProject {
                 }
                 launch.frame_budget_ms = Some(b);
             }
-            if let Some(v) = lobj.get("fixed_resolution") {
+            if let Some(v) = obj_get(lobj, "fixed_resolution") {
                 launch.fixed_resolution = Some(
                     v.as_bool()
                         .ok_or(BundleError::InvalidProject("launch.fixed_resolution must be bool"))?,
                 );
             }
         }
-        let plugins = match obj.get("plugins") {
+        let plugins = match obj_get(obj, "plugins") {
             Some(v) => {
                 let list = v
                     .as_string_list()
@@ -671,17 +737,16 @@ impl PluginManifest {
         let obj = root
             .as_obj()
             .ok_or(BundleError::InvalidPlugin("root must be a JSON object"))?;
-        let id = obj
-            .get("id")
+        let id = obj_get(obj, "id")
             .and_then(JsonVal::as_str)
             .ok_or(BundleError::InvalidPlugin("missing id"))?
             .to_string();
         validate_bundle_id(&id)?;
-        let status = match obj.get("status").and_then(JsonVal::as_str) {
+        let status = match obj_get(obj, "status").and_then(JsonVal::as_str) {
             Some(s) => PluginStatus::parse(s)?,
             None => PluginStatus::Shipping,
         };
-        let paths = match obj.get("paths") {
+        let paths = match obj_get(obj, "paths") {
             Some(v) => {
                 let list = v
                     .as_string_list()
@@ -694,7 +759,7 @@ impl PluginManifest {
             None => Vec::new(),
         };
         let mut controls = BTreeMap::new();
-        if let Some(cv) = obj.get("controls") {
+        if let Some(cv) = obj_get(obj, "controls") {
             let cobj = cv
                 .as_obj()
                 .ok_or(BundleError::InvalidPlugin("controls must be object"))?;
@@ -702,17 +767,17 @@ impl PluginManifest {
                 let act = v
                     .as_str()
                     .ok_or(BundleError::InvalidPlugin("control action must be string"))?;
-                controls.insert(k.clone(), act.to_string());
+                controls.insert(k.as_ref().to_string(), act.to_string());
             }
         }
         let str_field = |k: &str| {
-            obj.get(k)
+            obj_get(obj, k)
                 .and_then(JsonVal::as_str)
                 .unwrap_or("")
                 .to_string()
         };
         let list_field = |k: &str| -> Result<Vec<String>, BundleError> {
-            match obj.get(k) {
+            match obj_get(obj, k) {
                 Some(v) => v
                     .as_string_list()
                     .ok_or(BundleError::InvalidPlugin("expected string array")),
@@ -772,26 +837,26 @@ impl IslandConfig {
             .as_obj()
             .ok_or(BundleError::InvalidIslandConfig("root must be a JSON object"))?;
         let req_str = |k: &str| {
-            obj.get(k)
+            obj_get(obj, k)
                 .and_then(JsonVal::as_str)
                 .map(str::to_string)
                 .ok_or(BundleError::InvalidIslandConfig("missing string field"))
         };
         let req_f32 = |k: &str| {
-            obj.get(k)
+            obj_get(obj, k)
                 .and_then(JsonVal::as_f64)
                 .map(|n| n as f32)
                 .filter(|n| n.is_finite())
                 .ok_or(BundleError::InvalidIslandConfig("missing numeric field"))
         };
         let req_vec3 = |k: &str| {
-            obj.get(k)
+            obj_get(obj, k)
                 .and_then(JsonVal::as_vec3)
                 .ok_or(BundleError::InvalidIslandConfig("missing vec3 field"))
         };
         let id = req_str("id")?;
         validate_bundle_id(&id)?;
-        let raw_roots = match obj.get("recycled_asset_roots") {
+        let raw_roots = match obj_get(obj, "recycled_asset_roots") {
             Some(v) => v
                 .as_string_list()
                 .ok_or(BundleError::InvalidIslandConfig("recycled_asset_roots must be array"))?,
@@ -808,8 +873,7 @@ impl IslandConfig {
             schema_version: req_str("schema_version")?,
             id,
             name: req_str("name")?,
-            seed: obj
-                .get("seed")
+            seed: obj_get(obj, "seed")
                 .and_then(JsonVal::as_u64)
                 .ok_or(BundleError::InvalidIslandConfig("missing seed"))?,
             island_radius_m,
@@ -855,6 +919,9 @@ pub struct SexshopManifest {
 impl SexshopManifest {
     /// Parse a `sex-pkg` key=value manifest carrying Foreplay (`fpkit_*`) metadata.
     pub fn parse(text: &str) -> Result<Self, BundleError> {
+        if text.len() > MAX_MANIFEST_BYTES {
+            return Err(BundleError::TooLarge);
+        }
         let mut name = None;
         let mut version = None;
         let mut program = None;
@@ -900,7 +967,12 @@ impl SexshopManifest {
                     "microphone" => grants |= GRANT_MICROPHONE,
                     _ => return Err(BundleError::InvalidSexshopManifest("unknown grant")),
                 },
-                "engine" => engine = v.to_string(),
+                "engine" => {
+                    if v.len() > 64 || v.bytes().any(|b| b < 0x20 || b >= 0x7F) {
+                        return Err(BundleError::InvalidSexshopManifest("invalid engine name"));
+                    }
+                    engine = v.to_string();
+                }
                 "fpkit_level" => {
                     if !HOSTED_LEVELS.contains(&v) {
                         return Err(BundleError::UnsupportedLevel(v.to_string()));
@@ -958,7 +1030,7 @@ impl SexshopManifest {
 
     /// Render a `sex-pkg` manifest text block accepted by `crates/sex-pkg`.
     pub fn to_manifest_text(&self) -> String {
-        let mut s = String::new();
+        let mut s = String::with_capacity(512);
         let _ = writeln!(s, "name={}", self.name);
         let _ = writeln!(s, "version={}", self.version);
         let _ = writeln!(s, "program={}", self.program);
@@ -980,7 +1052,14 @@ impl SexshopManifest {
         let _ = writeln!(s, "fpkit_level={}", self.level);
         let _ = writeln!(s, "fpkit_project={}", self.project_file);
         if !self.plugins.is_empty() {
-            let _ = writeln!(s, "fpkit_plugins={}", self.plugins.join(","));
+            s.push_str("fpkit_plugins=");
+            for (i, plugin) in self.plugins.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                s.push_str(plugin);
+            }
+            s.push('\n');
         }
         let _ = writeln!(s, "fpkit_fullscreen={}", self.fullscreen_default as u8);
         let _ = writeln!(s, "fpkit_gamepad={}", self.gamepad_supported as u8);

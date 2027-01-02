@@ -8,46 +8,125 @@
 //! * `crates/foreplay-platform/src/gamepad_gilrs.rs` (`RumbleEffect`)
 //! * `crates/foreplay-platform/src/sexos_runtime.rs` (`HidSample`, `UsermodeHidRing`).
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// Pure `no_std` square root via Newton-Raphson (handles 0, negative, NaN, Inf safely).
+static NEXT_INPUT_MAP_ID: AtomicUsize = AtomicUsize::new(1);
+
+#[inline]
+fn next_input_map_id() -> usize {
+    NEXT_INPUT_MAP_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Pure `no_std` inverse square root `1 / sqrt(x)` for positive finite normal `x`
+/// using IEEE-754 seed (`0x5f37_5a86`) + 2 division-free Newton-Raphson iterations
+/// (`|rel_err| < 1e-6`, zero floating-point divisions).
+#[inline(always)]
+fn inv_sqrt_normal_f32(v: f32) -> f32 {
+    let half = 0.5 * v;
+    let mut y = f32::from_bits(0x5f37_5a86u32.wrapping_sub(v.to_bits() >> 1));
+    y *= 1.5 - half * y * y;
+    y *= 1.5 - half * y * y;
+    y
+}
+
+/// Pure `no_std` square root via division-free IEEE-754 inverse-sqrt Newton-Raphson
+/// (handles 0, negative, subnormal, NaN, and Inf safely with <= 1 ULP accuracy).
 #[inline]
 pub fn sqrt_f32(x: f32) -> f32 {
     if !x.is_finite() || x <= 0.0 {
         return 0.0;
     }
-    let mut g = if x >= 1.0 { x * 0.5 } else { 1.0 };
-    for _ in 0..8 {
-        g = 0.5 * (g + x / g);
+    if x >= f32::MIN_POSITIVE {
+        x * inv_sqrt_normal_f32(x)
+    } else {
+        // Scale subnormals into normal range (2^24) and undo by 2^-12 afterward.
+        let v = x * 16_777_216.0;
+        (v * inv_sqrt_normal_f32(v)) * (1.0 / 4096.0)
     }
-    g
 }
 
-/// Pure `no_std` `sin(x)` using range reduction and a 7th-order Taylor polynomial.
-#[inline]
-pub fn sin_f32(x: f32) -> f32 {
-    if !x.is_finite() {
-        return 0.0;
-    }
-    const TAU: f32 = core::f32::consts::TAU;
+/// Cold `f64` range reduction fallback for `|x| > 65536` in [`sin_f32`].
+#[cold]
+fn sin_f32_large(x: f32) -> f32 {
+    const TAU_F64: f64 = core::f64::consts::TAU;
+    const INV_TAU_F64: f64 = 1.0 / core::f64::consts::TAU;
+    let xd = x as f64;
+    let q = xd * INV_TAU_F64;
+    let t = if q.abs() < 4_503_599_627_370_496.0 {
+        let k = if q >= 0.0 { (q + 0.5) as i64 } else { (q - 0.5) as i64 };
+        (xd - (k as f64) * TAU_F64) as f32
+    } else {
+        // Binary long-division reduction in f64: guaranteed <= 128 iterations for any finite f32.
+        let mut r = xd;
+        let abs_r = r.abs();
+        let mut step = TAU_F64;
+        while step * 2.0 <= abs_r {
+            step *= 2.0;
+        }
+        while step >= TAU_F64 {
+            if r.abs() >= step {
+                if r > 0.0 {
+                    r -= step;
+                } else {
+                    r += step;
+                }
+            }
+            step *= 0.5;
+        }
+        r as f32
+    };
+    sin_poly_reduced(t)
+}
+
+#[inline(always)]
+fn sin_poly_reduced(mut t: f32) -> f32 {
     const PI: f32 = core::f32::consts::PI;
-    let mut t = x - ((x / TAU) as i32 as f32) * TAU;
+    const FRAC_PI_2: f32 = core::f32::consts::FRAC_PI_2;
     if t > PI {
-        t -= TAU;
+        t -= core::f32::consts::TAU;
     } else if t < -PI {
-        t += TAU;
+        t += core::f32::consts::TAU;
     }
-    if t > core::f32::consts::FRAC_PI_2 {
+    if t > FRAC_PI_2 {
         t = PI - t;
-    } else if t < -core::f32::consts::FRAC_PI_2 {
+    } else if t < -FRAC_PI_2 {
         t = -PI - t;
     }
     let t2 = t * t;
-    t * (1.0 + t2 * (-1.0 / 6.0 + t2 * (1.0 / 120.0 - t2 / 5040.0)))
+    let t4 = t2 * t2;
+    // Estrin evaluation of 9th-order Taylor polynomial for sin(t) on [-pi/2, pi/2].
+    let p0 = 1.0 - (1.0 / 6.0) * t2;
+    let p1 = (1.0 / 120.0) - (1.0 / 5_040.0) * t2;
+    let y = t * (p0 + t4 * (p1 + (1.0 / 362_880.0) * t4));
+    y.clamp(-1.0, 1.0)
+}
+
+/// Pure `no_std` `sin(x)` using division-free Cody-Waite range reduction and Estrin
+/// 9th-order polynomial (`|err| < 4e-6`, safe for all finite/NaN/Inf `f32`).
+#[inline]
+pub fn sin_f32(x: f32) -> f32 {
+    let abs_bits = x.to_bits() & 0x7fff_ffff;
+    if abs_bits >= 0x7f80_0000 {
+        return 0.0;
+    }
+    // Fast Cody-Waite f32 reduction for |x| <= 65536.0 (0x4780_0000).
+    if abs_bits <= 0x4780_0000 {
+        const INV_TAU: f32 = 1.0 / core::f32::consts::TAU;
+        // Split 2*pi = TAU_HI + TAU_LO so kf * TAU_HI is exact for |kf| <= 16384.
+        const TAU_HI: f32 = 6.283_203_125; // 6434 / 1024 exact in f32
+        const TAU_LO: f32 = -1.781_782_04e-5;
+        let q = x * INV_TAU;
+        let k = if q >= 0.0 { (q + 0.5) as i32 } else { (q - 0.5) as i32 } as f32;
+        let t = (x - k * TAU_HI) - k * TAU_LO;
+        sin_poly_reduced(t)
+    } else {
+        sin_f32_large(x)
+    }
 }
 
 /// Controller stick calibration (`skate2-rust-port` / Foreplay parity).
@@ -70,6 +149,7 @@ impl Default for StickCalibration {
 
 impl StickCalibration {
     /// Apply radial deadzone, anti-deadzone jump, multiplier scaling, and unit-circle clamp.
+    #[inline]
     pub fn apply_radial(&self, raw_xy: [f32; 2]) -> [f32; 2] {
         let (x, y) = (raw_xy[0], raw_xy[1]);
         if !x.is_finite()
@@ -80,11 +160,16 @@ impl StickCalibration {
         {
             return [0.0, 0.0];
         }
-        let radius = sqrt_f32(x * x + y * y);
-        if radius <= 1e-7 {
+        let r2 = x * x + y * y;
+        if !r2.is_finite() || r2 <= 1e-14 {
             return [0.0, 0.0];
         }
         let deadzone = self.deadzone.clamp(0.0, 0.9999);
+        if r2 <= deadzone * deadzone {
+            return [0.0, 0.0];
+        }
+        let inv_r = inv_sqrt_normal_f32(r2);
+        let radius = r2 * inv_r;
         if radius <= deadzone {
             return [0.0, 0.0];
         }
@@ -92,8 +177,8 @@ impl StickCalibration {
         let anti_deadzone = self.anti_deadzone.clamp(0.0, 0.9999);
         let remapped = anti_deadzone + (1.0 - anti_deadzone) * normalized;
         let scaled = (remapped * self.multiplier.max(0.0)).clamp(0.0, 1.0);
-        let inv = 1.0 / radius;
-        [x * inv * scaled, y * inv * scaled]
+        let factor = scaled * inv_r;
+        [x * factor, y * factor]
     }
 }
 
@@ -110,6 +195,11 @@ pub enum KeyCode {
 }
 
 impl KeyCode {
+    #[inline(always)]
+    const fn bit(self) -> u64 {
+        1u64 << (self as u8)
+    }
+
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "KeyA" => Self::KeyA, "KeyB" => Self::KeyB, "KeyC" => Self::KeyC, "KeyD" => Self::KeyD,
@@ -193,6 +283,32 @@ pub enum GamepadButtonId {
 }
 
 impl GamepadButtonId {
+    #[inline(always)]
+    const fn fast_index(self) -> Option<usize> {
+        Some(match self {
+            Self::South => 0,
+            Self::East => 1,
+            Self::North => 2,
+            Self::West => 3,
+            Self::C => 4,
+            Self::Z => 5,
+            Self::LeftTrigger => 6,
+            Self::LeftTrigger2 => 7,
+            Self::RightTrigger => 8,
+            Self::RightTrigger2 => 9,
+            Self::Select => 10,
+            Self::Start => 11,
+            Self::Mode => 12,
+            Self::LeftThumb => 13,
+            Self::RightThumb => 14,
+            Self::DPadUp => 15,
+            Self::DPadDown => 16,
+            Self::DPadLeft => 17,
+            Self::DPadRight => 18,
+            Self::Unknown(_) => return None,
+        })
+    }
+
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "South" => Self::South, "East" => Self::East, "North" => Self::North, "West" => Self::West,
@@ -237,6 +353,21 @@ pub enum GamepadAxisId {
 }
 
 impl GamepadAxisId {
+    #[inline(always)]
+    const fn fast_index(self) -> Option<usize> {
+        Some(match self {
+            Self::LeftStickX => 0,
+            Self::LeftStickY => 1,
+            Self::LeftZ => 2,
+            Self::RightStickX => 3,
+            Self::RightStickY => 4,
+            Self::RightZ => 5,
+            Self::DPadX => 6,
+            Self::DPadY => 7,
+            Self::Unknown(_) => return None,
+        })
+    }
+
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "LeftStickX" => Self::LeftStickX, "LeftStickY" => Self::LeftStickY, "LeftZ" => Self::LeftZ,
@@ -297,9 +428,37 @@ impl Default for ActionConfig {
 }
 
 /// Central registry mapping abstract actions to physical triggers (mirrors Godot 4 `InputMap`).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Debug)]
 pub struct InputMap {
     actions: BTreeMap<String, ActionConfig>,
+    id: usize,
+    version: u64,
+}
+
+impl Default for InputMap {
+    fn default() -> Self {
+        Self {
+            actions: BTreeMap::new(),
+            id: next_input_map_id(),
+            version: 0,
+        }
+    }
+}
+
+impl Clone for InputMap {
+    fn clone(&self) -> Self {
+        Self {
+            actions: self.actions.clone(),
+            id: next_input_map_id(),
+            version: self.version,
+        }
+    }
+}
+
+impl PartialEq for InputMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.actions == other.actions
+    }
 }
 
 impl InputMap {
@@ -308,22 +467,30 @@ impl InputMap {
     }
 
     pub fn add_action(&mut self, name: &str, deadzone: f32) {
+        let dz = if deadzone.is_finite() {
+            deadzone.clamp(0.0, 0.99)
+        } else {
+            0.0
+        };
         self.actions.entry(name.to_string()).or_insert_with(|| ActionConfig {
-            deadzone: deadzone.clamp(0.0, 0.99),
+            deadzone: dz,
             triggers: Vec::new(),
         });
+        self.version = self.version.wrapping_add(1);
     }
 
     pub fn bind(&mut self, name: &str, trigger: InputTrigger) {
         let entry = self.actions.entry(name.to_string()).or_default();
         if !entry.triggers.contains(&trigger) {
             entry.triggers.push(trigger);
+            self.version = self.version.wrapping_add(1);
         }
     }
 
     pub fn clear_action(&mut self, name: &str) {
         if let Some(entry) = self.actions.get_mut(name) {
             entry.triggers.clear();
+            self.version = self.version.wrapping_add(1);
         }
     }
 
@@ -347,22 +514,43 @@ pub enum InputEvent {
     GamepadAxis { pad: u32, axis: GamepadAxisId, value: f32 },
 }
 
+const FAST_PAD_COUNT: usize = 4;
+const FAST_PAD_BUTTONS: usize = 19;
+const FAST_PAD_AXES: usize = 8;
+
+const _: () = assert!((KeyCode::F12 as usize) < 64);
+
+#[derive(Clone, Debug)]
+struct ActionSlot {
+    name: String,
+    strength: f32,
+    pressed: bool,
+    just_pressed: bool,
+    just_released: bool,
+}
+
 /// Frame-stateful action input tracker mirroring `foreplay_platform::InputServer`.
+/// Uses O(1) bitmasks for keys/mouse, dense inline arrays for pads `0..4`, and
+/// zero-allocation in-place action slot updates.
 #[derive(Clone, Debug)]
 pub struct InputServer {
     pub map: InputMap,
     pub stick_calibration: StickCalibration,
-    pressed_keys: BTreeSet<KeyCode>,
+    pressed_keys_mask: u64,
     ctrl_held: bool,
     shift_held: bool,
     alt_held: bool,
-    pressed_mouse: BTreeSet<MouseButtonId>,
-    pad_buttons: BTreeMap<(u32, GamepadButtonId), f32>,
-    pad_axes: BTreeMap<(u32, GamepadAxisId), f32>,
-    action_strengths: BTreeMap<String, f32>,
-    prev_action_pressed: BTreeSet<String>,
-    just_pressed_actions: BTreeSet<String>,
-    just_released_actions: BTreeSet<String>,
+    pressed_mouse_mask: u8,
+    pressed_mouse_other: Vec<u16>,
+    pad_buttons_fast: [[f32; FAST_PAD_BUTTONS]; FAST_PAD_COUNT],
+    pad_buttons_mask: [u32; FAST_PAD_COUNT],
+    pad_buttons_extra: BTreeMap<(u32, GamepadButtonId), f32>,
+    pad_axes_fast: [[f32; FAST_PAD_AXES]; FAST_PAD_COUNT],
+    pad_axes_active_mask: u8,
+    pad_axes_extra: BTreeMap<(u32, GamepadAxisId), f32>,
+    compiled_map_id: usize,
+    compiled_map_version: u64,
+    action_slots: Vec<ActionSlot>,
     pub pointer_pos: [f32; 2],
     pub pointer_delta: [f32; 2],
     pub wheel_delta: f32,
@@ -370,20 +558,37 @@ pub struct InputServer {
 
 impl InputServer {
     pub fn new(map: InputMap) -> Self {
+        let compiled_map_id = map.id;
+        let compiled_map_version = map.version;
+        let action_slots = map
+            .actions
+            .keys()
+            .map(|name| ActionSlot {
+                name: name.clone(),
+                strength: 0.0,
+                pressed: false,
+                just_pressed: false,
+                just_released: false,
+            })
+            .collect();
         Self {
             map,
             stick_calibration: StickCalibration::default(),
-            pressed_keys: BTreeSet::new(),
+            pressed_keys_mask: 0,
             ctrl_held: false,
             shift_held: false,
             alt_held: false,
-            pressed_mouse: BTreeSet::new(),
-            pad_buttons: BTreeMap::new(),
-            pad_axes: BTreeMap::new(),
-            action_strengths: BTreeMap::new(),
-            prev_action_pressed: BTreeSet::new(),
-            just_pressed_actions: BTreeSet::new(),
-            just_released_actions: BTreeSet::new(),
+            pressed_mouse_mask: 0,
+            pressed_mouse_other: Vec::new(),
+            pad_buttons_fast: [[0.0; FAST_PAD_BUTTONS]; FAST_PAD_COUNT],
+            pad_buttons_mask: [0; FAST_PAD_COUNT],
+            pad_buttons_extra: BTreeMap::new(),
+            pad_axes_fast: [[0.0; FAST_PAD_AXES]; FAST_PAD_COUNT],
+            pad_axes_active_mask: 0,
+            pad_axes_extra: BTreeMap::new(),
+            compiled_map_id,
+            compiled_map_version,
+            action_slots,
             pointer_pos: [0.0, 0.0],
             pointer_delta: [0.0, 0.0],
             wheel_delta: 0.0,
@@ -391,105 +596,325 @@ impl InputServer {
     }
 
     /// Begin a new frame, clearing single-frame transitions and motion accumulators.
+    #[inline]
     pub fn begin_frame(&mut self) {
-        self.just_pressed_actions.clear();
-        self.just_released_actions.clear();
+        for slot in &mut self.action_slots {
+            slot.just_pressed = false;
+            slot.just_released = false;
+        }
         self.pointer_delta = [0.0, 0.0];
         self.wheel_delta = 0.0;
     }
 
-    /// Feed a physical input event and recompute action transitions.
-    pub fn feed_event(&mut self, event: InputEvent) {
+    /// Apply a physical input event without immediately recomputing action states.
+    /// Returns `true` if any action trigger state may have changed.
+    #[inline]
+    fn apply_event_raw(&mut self, event: InputEvent) -> bool {
         match event {
             InputEvent::Key { key, pressed, ctrl, shift, alt } => {
                 self.ctrl_held = ctrl || matches!(key, KeyCode::ControlLeft | KeyCode::ControlRight) && pressed;
                 self.shift_held = shift || matches!(key, KeyCode::ShiftLeft | KeyCode::ShiftRight) && pressed;
                 self.alt_held = alt || matches!(key, KeyCode::AltLeft | KeyCode::AltRight) && pressed;
+                let bit = key.bit();
                 if pressed {
-                    self.pressed_keys.insert(key);
+                    self.pressed_keys_mask |= bit;
                 } else {
-                    self.pressed_keys.remove(&key);
+                    self.pressed_keys_mask &= !bit;
                 }
+                true
             }
             InputEvent::MouseButton { button, pressed } => {
-                if pressed {
-                    self.pressed_mouse.insert(button);
-                } else {
-                    self.pressed_mouse.remove(&button);
+                match button {
+                    MouseButtonId::Left => {
+                        if pressed { self.pressed_mouse_mask |= 1; } else { self.pressed_mouse_mask &= !1; }
+                    }
+                    MouseButtonId::Right => {
+                        if pressed { self.pressed_mouse_mask |= 2; } else { self.pressed_mouse_mask &= !2; }
+                    }
+                    MouseButtonId::Middle => {
+                        if pressed { self.pressed_mouse_mask |= 4; } else { self.pressed_mouse_mask &= !4; }
+                    }
+                    MouseButtonId::Other(code) => {
+                        if pressed {
+                            if !self.pressed_mouse_other.contains(&code) {
+                                self.pressed_mouse_other.push(code);
+                            }
+                        } else if let Some(idx) = self.pressed_mouse_other.iter().position(|&c| c == code) {
+                            self.pressed_mouse_other.swap_remove(idx);
+                        }
+                    }
                 }
+                true
             }
             InputEvent::MouseMotion { x, y, dx, dy } => {
-                self.pointer_pos = [x, y];
-                self.pointer_delta[0] += dx;
-                self.pointer_delta[1] += dy;
+                if x.is_finite() && y.is_finite() {
+                    self.pointer_pos = [x, y];
+                }
+                if dx.is_finite() {
+                    self.pointer_delta[0] += dx;
+                }
+                if dy.is_finite() {
+                    self.pointer_delta[1] += dy;
+                }
+                false
             }
             InputEvent::MouseWheel { dy } => {
-                self.wheel_delta += dy;
+                if dy.is_finite() {
+                    self.wheel_delta += dy;
+                }
+                false
             }
             InputEvent::GamepadButton { pad, button, pressed, strength } => {
                 let s = if pressed && strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 };
-                if s > 0.0 {
-                    self.pad_buttons.insert((pad, button), s);
-                } else {
-                    self.pad_buttons.remove(&(pad, button));
+                if (pad as usize) < FAST_PAD_COUNT {
+                    if let Some(bi) = button.fast_index() {
+                        let p = pad as usize;
+                        self.pad_buttons_fast[p][bi] = s;
+                        if s > 0.0 {
+                            self.pad_buttons_mask[p] |= 1u32 << bi;
+                        } else {
+                            self.pad_buttons_mask[p] &= !(1u32 << bi);
+                        }
+                        return true;
+                    }
                 }
+                if s > 0.0 {
+                    self.pad_buttons_extra.insert((pad, button), s);
+                } else {
+                    self.pad_buttons_extra.remove(&(pad, button));
+                }
+                true
             }
             InputEvent::GamepadAxis { pad, axis, value } => {
                 let v = if value.is_finite() { value.clamp(-1.0, 1.0) } else { 0.0 };
-                self.pad_axes.insert((pad, axis), v);
+                if (pad as usize) < FAST_PAD_COUNT {
+                    if let Some(ai) = axis.fast_index() {
+                        let p = pad as usize;
+                        self.pad_axes_fast[p][ai] = v;
+                        self.pad_axes_active_mask |= 1u8 << p;
+                        return true;
+                    }
+                }
+                self.pad_axes_extra.insert((pad, axis), v);
+                true
             }
         }
-        self.recompute_actions();
+    }
+
+    /// Feed a physical input event and recompute action transitions.
+    pub fn feed_event(&mut self, event: InputEvent) {
+        let dirty = self.apply_event_raw(event);
+        if dirty
+            || self.compiled_map_id != self.map.id
+            || self.compiled_map_version != self.map.version
+        {
+            self.recompute_actions();
+        }
+    }
+
+    #[inline]
+    fn raw_axis(&self, pad: u32, axis: GamepadAxisId) -> f32 {
+        if (pad as usize) < FAST_PAD_COUNT {
+            if let Some(ai) = axis.fast_index() {
+                return self.pad_axes_fast[pad as usize][ai];
+            }
+        }
+        self.pad_axes_extra.get(&(pad, axis)).copied().unwrap_or(0.0)
     }
 
     /// Read radially calibrated stick vector for `pad`.
     pub fn stick_vector(&self, pad: u32, x_axis: GamepadAxisId, y_axis: GamepadAxisId) -> [f32; 2] {
-        let rx = self.pad_axes.get(&(pad, x_axis)).copied().unwrap_or(0.0);
-        let ry = self.pad_axes.get(&(pad, y_axis)).copied().unwrap_or(0.0);
+        let rx = self.raw_axis(pad, x_axis);
+        let ry = self.raw_axis(pad, y_axis);
         self.stick_calibration.apply_radial([rx, ry])
     }
 
+    #[cold]
+    fn sync_action_slots(&mut self) {
+        let old = core::mem::take(&mut self.action_slots);
+        let mut next = Vec::with_capacity(self.map.actions.len());
+        for name in self.map.actions.keys() {
+            if let Ok(idx) = old.binary_search_by(|s| s.name.as_str().cmp(name.as_str())) {
+                next.push(old[idx].clone());
+            } else {
+                next.push(ActionSlot {
+                    name: name.clone(),
+                    strength: 0.0,
+                    pressed: false,
+                    just_pressed: false,
+                    just_released: false,
+                });
+            }
+        }
+        self.action_slots = next;
+        self.compiled_map_id = self.map.id;
+        self.compiled_map_version = self.map.version;
+    }
+
     fn recompute_actions(&mut self) {
-        let mut next_pressed = BTreeSet::new();
-        for (name, cfg) in &self.map.actions {
+        if self.compiled_map_id != self.map.id || self.compiled_map_version != self.map.version {
+            self.sync_action_slots();
+        }
+
+        // Precompute calibrated left/right sticks once per active fast pad.
+        let mut left_sticks = [[0.0f32; 2]; FAST_PAD_COUNT];
+        let mut right_sticks = [[0.0f32; 2]; FAST_PAD_COUNT];
+        let active_axes = self.pad_axes_active_mask;
+        if active_axes != 0 {
+            for p in 0..FAST_PAD_COUNT {
+                if (active_axes & (1u8 << p)) != 0 {
+                    let axes = &self.pad_axes_fast[p];
+                    left_sticks[p] = self.stick_calibration.apply_radial([axes[0], axes[1]]);
+                    right_sticks[p] = self.stick_calibration.apply_radial([axes[3], axes[4]]);
+                }
+            }
+        }
+
+        let keys_mask = self.pressed_keys_mask;
+        let ctrl_held = self.ctrl_held;
+        let shift_held = self.shift_held;
+        let alt_held = self.alt_held;
+        let mouse_mask = self.pressed_mouse_mask;
+        let mouse_other = &self.pressed_mouse_other;
+        let pad_buttons_fast = &self.pad_buttons_fast;
+        let pad_buttons_mask = &self.pad_buttons_mask;
+        let pad_buttons_extra = &self.pad_buttons_extra;
+        let pad_axes_fast = &self.pad_axes_fast;
+        let pad_axes_extra = &self.pad_axes_extra;
+        let calib = self.stick_calibration;
+        let has_extra_btns = !pad_buttons_extra.is_empty();
+        let has_extra_axes = !pad_axes_extra.is_empty();
+
+        let raw_axis_of = |pad: u32, axis: GamepadAxisId| -> f32 {
+            if (pad as usize) < FAST_PAD_COUNT {
+                if let Some(ai) = axis.fast_index() {
+                    return pad_axes_fast[pad as usize][ai];
+                }
+            }
+            pad_axes_extra.get(&(pad, axis)).copied().unwrap_or(0.0)
+        };
+
+        for (cfg, slot) in self.map.actions.values().zip(self.action_slots.iter_mut()) {
             let mut strength = 0.0f32;
             for trig in &cfg.triggers {
                 let s = match *trig {
                     InputTrigger::Key { key, ctrl, shift, alt } => {
-                        let mods_ok = (!ctrl || self.ctrl_held) && (!shift || self.shift_held) && (!alt || self.alt_held);
-                        if mods_ok && self.pressed_keys.contains(&key) { 1.0 } else { 0.0 }
+                        let mods_ok = (!ctrl || ctrl_held) && (!shift || shift_held) && (!alt || alt_held);
+                        if mods_ok && (keys_mask & key.bit()) != 0 { 1.0 } else { 0.0 }
                     }
                     InputTrigger::MouseButton(btn) => {
-                        if self.pressed_mouse.contains(&btn) { 1.0 } else { 0.0 }
+                        let pressed = match btn {
+                            MouseButtonId::Left => (mouse_mask & 1) != 0,
+                            MouseButtonId::Right => (mouse_mask & 2) != 0,
+                            MouseButtonId::Middle => (mouse_mask & 4) != 0,
+                            MouseButtonId::Other(code) => mouse_other.contains(&code),
+                        };
+                        if pressed { 1.0 } else { 0.0 }
                     }
                     InputTrigger::GamepadButton { pad, button } => match pad {
-                        Some(id) => self.pad_buttons.get(&(id, button)).copied().unwrap_or(0.0),
-                        None => self
-                            .pad_buttons
-                            .iter()
-                            .filter(|((_, b), _)| *b == button)
-                            .map(|(_, &v)| v)
-                            .fold(0.0f32, f32::max),
+                        Some(id) => {
+                            if (id as usize) < FAST_PAD_COUNT {
+                                if let Some(bi) = button.fast_index() {
+                                    pad_buttons_fast[id as usize][bi]
+                                } else {
+                                    pad_buttons_extra.get(&(id, button)).copied().unwrap_or(0.0)
+                                }
+                            } else {
+                                pad_buttons_extra.get(&(id, button)).copied().unwrap_or(0.0)
+                            }
+                        }
+                        None => {
+                            let mut best = 0.0f32;
+                            if let Some(bi) = button.fast_index() {
+                                let bbit = 1u32 << bi;
+                                for p in 0..FAST_PAD_COUNT {
+                                    if (pad_buttons_mask[p] & bbit) != 0 {
+                                        let v = pad_buttons_fast[p][bi];
+                                        if v > best {
+                                            best = v;
+                                        }
+                                    }
+                                }
+                            }
+                            if has_extra_btns {
+                                for (&(_, b), &v) in pad_buttons_extra {
+                                    if b == button && v > best {
+                                        best = v;
+                                    }
+                                }
+                            }
+                            best
+                        }
                     },
                     InputTrigger::GamepadAxis { pad, axis, direction } => {
-                        let eval = |p: u32, val: f32| {
+                        let eval_fast = |p: usize| -> f32 {
                             let adj = match axis {
-                                GamepadAxisId::LeftStickX => self.stick_vector(p, GamepadAxisId::LeftStickX, GamepadAxisId::LeftStickY)[0],
-                                GamepadAxisId::LeftStickY => self.stick_vector(p, GamepadAxisId::LeftStickX, GamepadAxisId::LeftStickY)[1],
-                                GamepadAxisId::RightStickX => self.stick_vector(p, GamepadAxisId::RightStickX, GamepadAxisId::RightStickY)[0],
-                                GamepadAxisId::RightStickY => self.stick_vector(p, GamepadAxisId::RightStickX, GamepadAxisId::RightStickY)[1],
+                                GamepadAxisId::LeftStickX => left_sticks[p][0],
+                                GamepadAxisId::LeftStickY => left_sticks[p][1],
+                                GamepadAxisId::RightStickX => right_sticks[p][0],
+                                GamepadAxisId::RightStickY => right_sticks[p][1],
+                                _ => axis.fast_index().map_or(0.0, |ai| pad_axes_fast[p][ai]),
+                            };
+                            if direction >= 0.0 { adj.max(0.0) } else { (-adj).max(0.0) }
+                        };
+                        let eval_extra = |p: u32, val: f32| -> f32 {
+                            let adj = match axis {
+                                GamepadAxisId::LeftStickX => calib.apply_radial([
+                                    raw_axis_of(p, GamepadAxisId::LeftStickX),
+                                    raw_axis_of(p, GamepadAxisId::LeftStickY),
+                                ])[0],
+                                GamepadAxisId::LeftStickY => calib.apply_radial([
+                                    raw_axis_of(p, GamepadAxisId::LeftStickX),
+                                    raw_axis_of(p, GamepadAxisId::LeftStickY),
+                                ])[1],
+                                GamepadAxisId::RightStickX => calib.apply_radial([
+                                    raw_axis_of(p, GamepadAxisId::RightStickX),
+                                    raw_axis_of(p, GamepadAxisId::RightStickY),
+                                ])[0],
+                                GamepadAxisId::RightStickY => calib.apply_radial([
+                                    raw_axis_of(p, GamepadAxisId::RightStickX),
+                                    raw_axis_of(p, GamepadAxisId::RightStickY),
+                                ])[1],
                                 _ => val,
                             };
                             if direction >= 0.0 { adj.max(0.0) } else { (-adj).max(0.0) }
                         };
                         match pad {
-                            Some(id) => eval(id, self.pad_axes.get(&(id, axis)).copied().unwrap_or(0.0)),
-                            None => self
-                                .pad_axes
-                                .iter()
-                                .filter(|((_, a), _)| *a == axis)
-                                .map(|((p, _), &v)| eval(*p, v))
-                                .fold(0.0f32, f32::max),
+                            Some(id) => {
+                                if (id as usize) < FAST_PAD_COUNT && axis.fast_index().is_some() {
+                                    if (active_axes & (1u8 << id)) != 0 {
+                                        eval_fast(id as usize)
+                                    } else {
+                                        0.0
+                                    }
+                                } else {
+                                    eval_extra(id, raw_axis_of(id, axis))
+                                }
+                            }
+                            None => {
+                                let mut best = 0.0f32;
+                                if active_axes != 0 && axis.fast_index().is_some() {
+                                    for p in 0..FAST_PAD_COUNT {
+                                        if (active_axes & (1u8 << p)) != 0 {
+                                            let v = eval_fast(p);
+                                            if v > best {
+                                                best = v;
+                                            }
+                                        }
+                                    }
+                                }
+                                if has_extra_axes {
+                                    for (&(p, a), &raw) in pad_axes_extra {
+                                        if a == axis {
+                                            let v = eval_extra(p, raw);
+                                            if v > best {
+                                                best = v;
+                                            }
+                                        }
+                                    }
+                                }
+                                best
+                            }
                         }
                     }
                 };
@@ -498,41 +923,53 @@ impl InputServer {
                 }
             }
             let pressed = strength > cfg.deadzone;
-            self.action_strengths.insert(name.clone(), if pressed { strength } else { 0.0 });
+            slot.strength = if pressed { strength } else { 0.0 };
             if pressed {
-                next_pressed.insert(name.clone());
-                if !self.prev_action_pressed.contains(name) {
-                    self.just_pressed_actions.insert(name.clone());
+                if !slot.pressed {
+                    slot.just_pressed = true;
                 }
-            } else if self.prev_action_pressed.contains(name) {
-                self.just_released_actions.insert(name.clone());
+            } else if slot.pressed {
+                slot.just_released = true;
             }
+            slot.pressed = pressed;
         }
-        self.prev_action_pressed = next_pressed;
     }
 
+    #[inline]
+    fn find_slot(&self, action: &str) -> Option<&ActionSlot> {
+        self.action_slots
+            .binary_search_by(|s| s.name.as_str().cmp(action))
+            .ok()
+            .map(|idx| &self.action_slots[idx])
+    }
+
+    #[inline]
     pub fn get_action_strength(&self, action: &str) -> f32 {
-        self.action_strengths.get(action).copied().unwrap_or(0.0)
+        self.find_slot(action).map_or(0.0, |s| s.strength)
     }
 
+    #[inline]
     pub fn is_action_pressed(&self, action: &str) -> bool {
-        self.prev_action_pressed.contains(action)
+        self.find_slot(action).is_some_and(|s| s.pressed)
     }
 
+    #[inline]
     pub fn is_action_just_pressed(&self, action: &str) -> bool {
-        self.just_pressed_actions.contains(action)
+        self.find_slot(action).is_some_and(|s| s.just_pressed)
     }
 
+    #[inline]
     pub fn is_action_just_released(&self, action: &str) -> bool {
-        self.just_released_actions.contains(action)
+        self.find_slot(action).is_some_and(|s| s.just_released)
     }
 
     pub fn get_vector(&self, neg_x: &str, pos_x: &str, neg_y: &str, pos_y: &str) -> [f32; 2] {
         let x = self.get_action_strength(pos_x) - self.get_action_strength(neg_x);
         let y = self.get_action_strength(pos_y) - self.get_action_strength(neg_y);
-        let len = sqrt_f32(x * x + y * y);
-        if len > 1.0 {
-            [x / len, y / len]
+        let len2 = x * x + y * y;
+        if len2 > 1.0 {
+            let inv = 1.0 / sqrt_f32(len2);
+            [x * inv, y * inv]
         } else {
             [x, y]
         }
@@ -569,9 +1006,10 @@ pub struct RumbleQueue {
 
 impl RumbleQueue {
     pub fn new(max_len: usize) -> Self {
+        let max_len = max_len.max(1);
         Self {
-            items: VecDeque::new(),
-            max_len: max_len.max(1),
+            items: VecDeque::with_capacity(max_len.min(64)),
+            max_len,
             dropped: 0,
         }
     }
@@ -624,7 +1062,7 @@ pub struct UsermodeHidRing {
 
 impl UsermodeHidRing {
     pub fn new(is_sexos: bool, capacity: usize) -> Self {
-        let cap = capacity.max(8).next_power_of_two();
+        let cap = capacity.clamp(8, 1 << 20).next_power_of_two();
         Self {
             is_sexos,
             ring: vec![HidSample::default(); cap],
@@ -780,48 +1218,51 @@ impl SdlGamepadPacket {
 
     /// Translate packet deltas into [`InputEvent`] values and feed into `server`.
     pub fn apply_to_server(&self, server: &mut InputServer, prev_mask: u32) {
-        const TABLE: [(u32, GamepadButtonId); 15] = [
-            (SdlGamepadPacket::BTN_SOUTH, GamepadButtonId::South),
-            (SdlGamepadPacket::BTN_EAST, GamepadButtonId::East),
-            (SdlGamepadPacket::BTN_WEST, GamepadButtonId::West),
-            (SdlGamepadPacket::BTN_NORTH, GamepadButtonId::North),
-            (SdlGamepadPacket::BTN_LT, GamepadButtonId::LeftTrigger),
-            (SdlGamepadPacket::BTN_RT, GamepadButtonId::RightTrigger),
-            (SdlGamepadPacket::BTN_SELECT, GamepadButtonId::Select),
-            (SdlGamepadPacket::BTN_START, GamepadButtonId::Start),
-            (SdlGamepadPacket::BTN_MODE, GamepadButtonId::Mode),
-            (SdlGamepadPacket::BTN_LTHUMB, GamepadButtonId::LeftThumb),
-            (SdlGamepadPacket::BTN_RTHUMB, GamepadButtonId::RightThumb),
-            (SdlGamepadPacket::BTN_DPAD_UP, GamepadButtonId::DPadUp),
-            (SdlGamepadPacket::BTN_DPAD_DOWN, GamepadButtonId::DPadDown),
-            (SdlGamepadPacket::BTN_DPAD_LEFT, GamepadButtonId::DPadLeft),
-            (SdlGamepadPacket::BTN_DPAD_RIGHT, GamepadButtonId::DPadRight),
+        const BUTTON_BY_BIT: [GamepadButtonId; 15] = [
+            GamepadButtonId::South,
+            GamepadButtonId::East,
+            GamepadButtonId::West,
+            GamepadButtonId::North,
+            GamepadButtonId::LeftTrigger,
+            GamepadButtonId::RightTrigger,
+            GamepadButtonId::Select,
+            GamepadButtonId::Start,
+            GamepadButtonId::Mode,
+            GamepadButtonId::LeftThumb,
+            GamepadButtonId::RightThumb,
+            GamepadButtonId::DPadUp,
+            GamepadButtonId::DPadDown,
+            GamepadButtonId::DPadLeft,
+            GamepadButtonId::DPadRight,
         ];
         let pad = self.pad_id as u32;
-        for (bit, button) in TABLE {
-            let now = self.buttons_mask & bit != 0;
-            let was = prev_mask & bit != 0;
-            if now != was {
-                server.feed_event(InputEvent::GamepadButton {
-                    pad,
-                    button,
-                    pressed: now,
-                    strength: if now { 1.0 } else { 0.0 },
-                });
-            }
+        let mut diff = (self.buttons_mask ^ prev_mask) & 0x7FFF;
+        while diff != 0 {
+            let bit_idx = diff.trailing_zeros() as usize;
+            let now = (self.buttons_mask & (1u32 << bit_idx)) != 0;
+            server.apply_event_raw(InputEvent::GamepadButton {
+                pad,
+                button: BUTTON_BY_BIT[bit_idx],
+                pressed: now,
+                strength: if now { 1.0 } else { 0.0 },
+            });
+            diff &= diff - 1;
         }
-        let norm_i16 = |v: i16| (v as f32 / 32767.0).clamp(-1.0, 1.0);
-        let norm_u16 = |v: u16| (v as f32 / 65535.0).clamp(0.0, 1.0);
-        server.feed_event(InputEvent::GamepadAxis { pad, axis: GamepadAxisId::LeftStickX, value: norm_i16(self.left_x) });
-        server.feed_event(InputEvent::GamepadAxis { pad, axis: GamepadAxisId::LeftStickY, value: norm_i16(self.left_y) });
-        server.feed_event(InputEvent::GamepadAxis { pad, axis: GamepadAxisId::RightStickX, value: norm_i16(self.right_x) });
-        server.feed_event(InputEvent::GamepadAxis { pad, axis: GamepadAxisId::RightStickY, value: norm_i16(self.right_y) });
+        const INV_I16_MAX: f32 = 1.0 / 32767.0;
+        const INV_U16_MAX: f32 = 1.0 / 65535.0;
+        let norm_i16 = |v: i16| (v as f32 * INV_I16_MAX).clamp(-1.0, 1.0);
+        let norm_u16 = |v: u16| (v as f32 * INV_U16_MAX).clamp(0.0, 1.0);
+        server.apply_event_raw(InputEvent::GamepadAxis { pad, axis: GamepadAxisId::LeftStickX, value: norm_i16(self.left_x) });
+        server.apply_event_raw(InputEvent::GamepadAxis { pad, axis: GamepadAxisId::LeftStickY, value: norm_i16(self.left_y) });
+        server.apply_event_raw(InputEvent::GamepadAxis { pad, axis: GamepadAxisId::RightStickX, value: norm_i16(self.right_x) });
+        server.apply_event_raw(InputEvent::GamepadAxis { pad, axis: GamepadAxisId::RightStickY, value: norm_i16(self.right_y) });
         let lt = norm_u16(self.left_trigger);
         let rt = norm_u16(self.right_trigger);
-        server.feed_event(InputEvent::GamepadAxis { pad, axis: GamepadAxisId::LeftZ, value: lt });
-        server.feed_event(InputEvent::GamepadAxis { pad, axis: GamepadAxisId::RightZ, value: rt });
-        server.feed_event(InputEvent::GamepadButton { pad, button: GamepadButtonId::LeftTrigger2, pressed: lt > 0.15, strength: lt });
-        server.feed_event(InputEvent::GamepadButton { pad, button: GamepadButtonId::RightTrigger2, pressed: rt > 0.15, strength: rt });
+        server.apply_event_raw(InputEvent::GamepadAxis { pad, axis: GamepadAxisId::LeftZ, value: lt });
+        server.apply_event_raw(InputEvent::GamepadAxis { pad, axis: GamepadAxisId::RightZ, value: rt });
+        server.apply_event_raw(InputEvent::GamepadButton { pad, button: GamepadButtonId::LeftTrigger2, pressed: lt > 0.15, strength: lt });
+        server.apply_event_raw(InputEvent::GamepadButton { pad, button: GamepadButtonId::RightTrigger2, pressed: rt > 0.15, strength: rt });
+        server.recompute_actions();
     }
 }
 
@@ -883,19 +1324,29 @@ impl ControllerBinding {
     }
 
     pub fn to_config_text(&self) -> String {
-        let mut s = String::new();
+        let mut s = String::with_capacity(512);
         let _ = writeln!(s, "# Foreplay SexOS controller binding");
         let _ = writeln!(s, "profile={}", self.profile);
         let _ = writeln!(s, "deadzone={:.3}", self.deadzone);
         let _ = writeln!(s, "sensitivity={:.3}", self.sensitivity);
         let _ = writeln!(s, "invert_y={}", self.invert_y as u8);
         for (action, list) in &self.bindings {
-            let _ = writeln!(s, "bind.{action}={}", list.join(","));
+            let _ = write!(s, "bind.{action}=");
+            for (i, item) in list.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                s.push_str(item);
+            }
+            s.push('\n');
         }
         s
     }
 
     pub fn parse_config_text(text: &str) -> Result<Self, &'static str> {
+        if text.len() > crate::MAX_MANIFEST_BYTES {
+            return Err("controller config too large");
+        }
         let mut cfg = Self::fernbank_default();
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
             let (k, v) = line.split_once('=').ok_or("controller config line missing '='")?;

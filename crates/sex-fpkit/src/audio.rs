@@ -26,13 +26,29 @@ pub const fn clamp_sample_rate(hz: u32) -> u32 {
 /// (`NaN`, `Inf`) become `0`. Volume scaling is applied by the backing [`AudioSink`].
 #[inline]
 pub fn f32_to_i16(sample: f32) -> (i16, bool) {
-    if !sample.is_finite() {
+    let abs_bits = sample.to_bits() & 0x7fff_ffff;
+    if abs_bits >= 0x7f80_0000 {
         return (0, false);
     }
-    let clipped = sample < -1.0 || sample > 1.0;
-    let clamped = sample.clamp(-1.0, 1.0);
-    let scaled = (clamped * 32767.0).clamp(i16::MIN as f32, i16::MAX as f32);
-    (scaled as i16, clipped)
+    if abs_bits <= 0x3f80_0000 {
+        return ((sample * 32767.0) as i16, false);
+    }
+    if sample > 0.0 {
+        (i16::MAX, true)
+    } else {
+        (-32767, true)
+    }
+}
+
+/// Exact division-free `x / 100` (truncating toward zero) for `|x| <= 3_276_800`.
+/// Uses reciprocal multiplier `ceil(2^32 / 100) = 42_949_673`, bit-exact for all
+/// `i16 * (0..=100)` products.
+#[inline(always)]
+const fn div100_i32_exact(x: i32) -> i16 {
+    let sign = x >> 31;
+    let abs_x = (x ^ sign).wrapping_sub(sign) as u32;
+    let q = ((abs_x as u64 * 42_949_673u64) >> 32) as i32;
+    ((q ^ sign).wrapping_sub(sign)) as i16
 }
 
 /// Audio configuration for a Foreplay game session.
@@ -165,15 +181,15 @@ impl AudioRingPump {
         let room = sink.room();
         let to_write = frames.len().min(room);
         let written = if to_write > 0 {
-            sink.write_frames(&frames[..to_write])
+            sink.write_frames(&frames[..to_write]).min(to_write)
         } else {
             0
         };
+        let mut nonsilent = 0u64;
         for f in &frames[..written] {
-            if f[0] != 0 || f[1] != 0 {
-                stats.nonsilent_frames = stats.nonsilent_frames.saturating_add(1);
-            }
+            nonsilent += ((f[0] | f[1]) != 0) as u64;
         }
+        stats.nonsilent_frames = stats.nonsilent_frames.saturating_add(nonsilent);
         stats.frames_submitted = stats.frames_submitted.saturating_add(written as u64);
         stats.frames_dropped_full = stats
             .frames_dropped_full
@@ -187,22 +203,52 @@ impl AudioRingPump {
         if !self.stats.open || self.paused || frames.is_empty() {
             return 0;
         }
-        self.scratch.clear();
-        self.scratch.reserve(frames.len());
+        let room = sink.room();
+        let to_write = frames.len().min(room);
         let mut clipped = 0u64;
-        for f in frames {
-            let (l, cl) = f32_to_i16(f[0]);
-            let (r, cr) = f32_to_i16(f[1]);
-            if cl {
-                clipped += 1;
+        let mut nonsilent_all = 0u64;
+
+        if to_write > 0 {
+            self.scratch.resize(to_write, [0, 0]);
+            for (dst, src) in self.scratch[..to_write].iter_mut().zip(&frames[..to_write]) {
+                let (l, cl) = f32_to_i16(src[0]);
+                let (r, cr) = f32_to_i16(src[1]);
+                clipped += cl as u64 + cr as u64;
+                nonsilent_all += ((l | r) != 0) as u64;
+                *dst = [l, r];
             }
-            if cr {
-                clipped += 1;
-            }
-            self.scratch.push([l, r]);
+        }
+
+        // Count clipping over any overflow tail without allocating or converting into scratch.
+        for src in &frames[to_write..] {
+            let bl = src[0].to_bits() & 0x7fff_ffff;
+            let br = src[1].to_bits() & 0x7fff_ffff;
+            clipped += (bl > 0x3f80_0000 && bl < 0x7f80_0000) as u64
+                + (br > 0x3f80_0000 && br < 0x7f80_0000) as u64;
         }
         self.stats.clipped_samples = self.stats.clipped_samples.saturating_add(clipped);
-        Self::submit_slice(&mut self.stats, sink, &self.scratch)
+
+        let written = if to_write > 0 {
+            sink.write_frames(&self.scratch[..to_write]).min(to_write)
+        } else {
+            0
+        };
+        let nonsilent = if written == to_write {
+            nonsilent_all
+        } else {
+            let mut acc = 0u64;
+            for f in &self.scratch[..written] {
+                acc += ((f[0] | f[1]) != 0) as u64;
+            }
+            acc
+        };
+        self.stats.nonsilent_frames = self.stats.nonsilent_frames.saturating_add(nonsilent);
+        self.stats.frames_submitted = self.stats.frames_submitted.saturating_add(written as u64);
+        self.stats.frames_dropped_full = self
+            .stats
+            .frames_dropped_full
+            .saturating_add((frames.len().saturating_sub(written)) as u64);
+        written
     }
 
     /// Target frame count to keep queued ahead of playback.
@@ -258,25 +304,68 @@ impl MemoryAudioSink {
 
     /// Simulate Bell draining `frames` out of the ring toward the sound card.
     pub fn drain_frames(&mut self, frames: usize) -> Vec<[i16; 2]> {
-        if self.paused {
-            return Vec::new();
-        }
-        let mut out = Vec::with_capacity(frames.min(self.count));
-        for _ in 0..frames {
-            if self.count == 0 {
-                self.underruns = self.underruns.saturating_add(1);
-                break;
-            }
-            let sample = self.ring[self.head];
-            self.head = (self.head + 1) % self.ring.len();
-            self.count -= 1;
-            self.total_drained = self.total_drained.saturating_add(1);
-            out.push([
-                ((sample[0] as i32 * self.volume_percent as i32) / 100) as i16,
-                ((sample[1] as i32 * self.volume_percent as i32) / 100) as i16,
-            ]);
-        }
+        let mut out = Vec::new();
+        let _ = self.drain_frames_into(frames, &mut out);
         out
+    }
+
+    /// Zero-allocation variant of [`Self::drain_frames`] writing into a caller-owned buffer.
+    pub fn drain_frames_into(&mut self, frames: usize, out: &mut Vec<[i16; 2]>) -> usize {
+        out.clear();
+        if self.paused || frames == 0 {
+            return 0;
+        }
+        let n = frames.min(self.count);
+        if frames > self.count {
+            self.underruns = self.underruns.saturating_add(1);
+        }
+        if n == 0 {
+            return 0;
+        }
+        let cap = self.ring.len();
+        let first = n.min(cap - self.head);
+        let second = n - first;
+        let vol = self.volume_percent.min(100);
+
+        if vol == 100 {
+            out.reserve(n);
+            out.extend_from_slice(&self.ring[self.head..self.head + first]);
+            if second > 0 {
+                out.extend_from_slice(&self.ring[..second]);
+            }
+        } else if vol == 0 {
+            out.resize(n, [0, 0]);
+        } else {
+            out.resize(n, [0, 0]);
+            let v = vol as i32;
+            for (dst, src) in out[..first]
+                .iter_mut()
+                .zip(&self.ring[self.head..self.head + first])
+            {
+                *dst = [
+                    div100_i32_exact(src[0] as i32 * v),
+                    div100_i32_exact(src[1] as i32 * v),
+                ];
+            }
+            if second > 0 {
+                for (dst, src) in out[first..n].iter_mut().zip(&self.ring[..second]) {
+                    *dst = [
+                        div100_i32_exact(src[0] as i32 * v),
+                        div100_i32_exact(src[1] as i32 * v),
+                    ];
+                }
+            }
+        }
+
+        if second > 0 {
+            self.head = second;
+        } else {
+            let next_head = self.head + first;
+            self.head = if next_head == cap { 0 } else { next_head };
+        }
+        self.count -= n;
+        self.total_drained = self.total_drained.saturating_add(n as u64);
+        n
     }
 }
 
@@ -300,15 +389,25 @@ impl AudioSink for MemoryAudioSink {
     }
 
     fn write_frames(&mut self, frames: &[[i16; 2]]) -> usize {
-        if !self.open {
+        if !self.open || frames.is_empty() {
             return 0;
         }
         let n = frames.len().min(self.room());
-        for f in &frames[..n] {
-            self.ring[self.tail] = *f;
-            self.tail = (self.tail + 1) % self.ring.len();
-            self.count += 1;
+        if n == 0 {
+            return 0;
         }
+        let cap = self.ring.len();
+        let first = n.min(cap - self.tail);
+        self.ring[self.tail..self.tail + first].copy_from_slice(&frames[..first]);
+        let second = n - first;
+        if second > 0 {
+            self.ring[..second].copy_from_slice(&frames[first..n]);
+            self.tail = second;
+        } else {
+            let next_tail = self.tail + first;
+            self.tail = if next_tail == cap { 0 } else { next_tail };
+        }
+        self.count += n;
         self.total_written = self.total_written.saturating_add(n as u64);
         n
     }

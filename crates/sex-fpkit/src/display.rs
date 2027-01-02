@@ -6,10 +6,56 @@
 //! `DisplaySettings`, `DirtyRect`, `SilkResizeHandshake`, `SexOsScanoutSurface`)
 //! and `crates/foreplay-showcase/src/launch.rs` (`LaunchOptions`).
 
-use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
+
+/// Fill an RGBA8 byte slice (multiple of 4 bytes) using `memset` for uniform bytes
+/// or a 64-byte (16-pixel) wide tile for SIMD-friendly throughput.
+#[inline]
+fn fill_rgba_slice(buf: &mut [u8], rgba: [u8; 4]) {
+    if rgba[0] == rgba[1] && rgba[1] == rgba[2] && rgba[2] == rgba[3] {
+        buf.fill(rgba[0]);
+        return;
+    }
+    let mut tile = [0u8; 64];
+    for chunk in tile.chunks_exact_mut(4) {
+        chunk.copy_from_slice(&rgba);
+    }
+    let mut chunks = buf.chunks_exact_mut(64);
+    for chunk in &mut chunks {
+        chunk.copy_from_slice(&tile);
+    }
+    for px in chunks.into_remainder().chunks_exact_mut(4) {
+        px.copy_from_slice(&rgba);
+    }
+}
+
+/// Convert packed RGBA8 bytes (`src.len() == dst.len() * 4`) to `0x00RRGGBB` XRGB8888
+/// using 8-pixel unrolled endian-swap + shift (`bswap`/`rev32` + `shr 8`), zero unsafe.
+#[inline]
+fn blit_rgba_to_xrgb_slice(src: &[u8], dst: &mut [u32]) {
+    let mut src_chunks = src.chunks_exact(32);
+    let mut dst_chunks = dst.chunks_exact_mut(8);
+    for (s, d) in (&mut src_chunks).zip(&mut dst_chunks) {
+        d[0] = u32::from_le_bytes([s[0], s[1], s[2], s[3]]).swap_bytes() >> 8;
+        d[1] = u32::from_le_bytes([s[4], s[5], s[6], s[7]]).swap_bytes() >> 8;
+        d[2] = u32::from_le_bytes([s[8], s[9], s[10], s[11]]).swap_bytes() >> 8;
+        d[3] = u32::from_le_bytes([s[12], s[13], s[14], s[15]]).swap_bytes() >> 8;
+        d[4] = u32::from_le_bytes([s[16], s[17], s[18], s[19]]).swap_bytes() >> 8;
+        d[5] = u32::from_le_bytes([s[20], s[21], s[22], s[23]]).swap_bytes() >> 8;
+        d[6] = u32::from_le_bytes([s[24], s[25], s[26], s[27]]).swap_bytes() >> 8;
+        d[7] = u32::from_le_bytes([s[28], s[29], s[30], s[31]]).swap_bytes() >> 8;
+    }
+    for (px, out) in src_chunks
+        .remainder()
+        .chunks_exact(4)
+        .zip(dst_chunks.into_remainder().iter_mut())
+    {
+        *out = u32::from_le_bytes([px[0], px[1], px[2], px[3]]).swap_bytes() >> 8;
+    }
+}
 
 /// Target execution host (mirrors `foreplay_platform::HostTarget`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -163,12 +209,17 @@ impl SexOsScanoutSurface {
     pub fn new(width: u32, height: u32) -> Self {
         let w = width.max(1);
         let h = height.max(1);
-        let pitch = (w as usize) * 4;
+        let pitch = (w as usize)
+            .checked_mul(4)
+            .expect("scanout surface pitch overflow");
+        let total_bytes = pitch
+            .checked_mul(h as usize)
+            .expect("scanout surface byte length overflow");
         Self {
             width: w,
             height: h,
             pitch,
-            pixels: vec![0; pitch * (h as usize)],
+            pixels: vec![0; total_bytes],
             dirty_rect: Some(DirtyRect::new(0, 0, w, h)),
             handshake: SilkResizeHandshake::default(),
         }
@@ -233,17 +284,25 @@ impl SexOsScanoutSurface {
     pub fn request_silk_resize(&mut self, new_width: u32, new_height: u32) {
         self.handshake.pending_width = new_width.max(1);
         self.handshake.pending_height = new_height.max(1);
-        self.handshake.request_generation += 1;
+        self.handshake.request_generation = self.handshake.request_generation.saturating_add(1);
     }
 
     pub fn ack_silk_resize(&mut self) {
         if !self.handshake.is_pending() {
             return;
         }
-        self.width = self.handshake.pending_width;
-        self.height = self.handshake.pending_height;
-        self.pitch = (self.width as usize) * 4;
-        self.pixels.resize(self.pitch * (self.height as usize), 0);
+        let w = self.handshake.pending_width.max(1);
+        let h = self.handshake.pending_height.max(1);
+        let pitch = (w as usize)
+            .checked_mul(4)
+            .expect("scanout surface pitch overflow");
+        let total_bytes = pitch
+            .checked_mul(h as usize)
+            .expect("scanout surface byte length overflow");
+        self.width = w;
+        self.height = h;
+        self.pitch = pitch;
+        self.pixels.resize(total_bytes, 0);
         self.pixels.fill(0);
         self.handshake.acked_generation = self.handshake.request_generation;
         self.mark_all_dirty();
@@ -268,10 +327,34 @@ impl SexOsScanoutSurface {
         Some(rgba)
     }
 
-    pub fn clear(&mut self, rgba: [u8; 4]) {
-        for chunk in self.pixels.chunks_exact_mut(4) {
-            chunk.copy_from_slice(&rgba);
+    /// Fill an axis-aligned rectangle clamped to surface bounds using wide-tile stores
+    /// and a single dirty-rect update.
+    pub fn fill_rect(&mut self, x: u32, y: u32, width: u32, height: u32, rgba: [u8; 4]) {
+        if x >= self.width || y >= self.height || width == 0 || height == 0 {
+            return;
         }
+        let cw = width.min(self.width - x);
+        let ch = height.min(self.height - y);
+        if cw == 0 || ch == 0 {
+            return;
+        }
+        if x == 0 && cw == self.width {
+            let start = (y as usize) * self.pitch;
+            let end = start + (ch as usize) * self.pitch;
+            fill_rgba_slice(&mut self.pixels[start..end], rgba);
+        } else {
+            let row_bytes = (cw as usize) * 4;
+            let x_off = (x as usize) * 4;
+            for row in y..(y + ch) {
+                let start = (row as usize) * self.pitch + x_off;
+                fill_rgba_slice(&mut self.pixels[start..start + row_bytes], rgba);
+            }
+        }
+        self.mark_dirty(DirtyRect::new(x, y, cw, ch));
+    }
+
+    pub fn clear(&mut self, rgba: [u8; 4]) {
+        fill_rgba_slice(&mut self.pixels, rgba);
         self.mark_all_dirty();
     }
 
@@ -283,11 +366,21 @@ impl SexOsScanoutSurface {
         let copy_w = (self.width as usize).min(dst_stride_px);
         let max_rows = dst.len() / dst_stride_px;
         let copy_h = (self.height as usize).min(max_rows);
-        for y in 0..copy_h {
-            let src_row = &self.pixels[y * self.pitch..y * self.pitch + copy_w * 4];
-            let dst_row = &mut dst[y * dst_stride_px..y * dst_stride_px + copy_w];
-            for (x, px) in src_row.chunks_exact(4).enumerate() {
-                dst_row[x] = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
+        if copy_w == 0 || copy_h == 0 {
+            return copy_h;
+        }
+        if copy_w == self.width as usize && dst_stride_px == copy_w {
+            let total_px = copy_h * copy_w;
+            blit_rgba_to_xrgb_slice(&self.pixels[..total_px * 4], &mut dst[..total_px]);
+        } else {
+            let src_row_bytes = copy_w * 4;
+            for y in 0..copy_h {
+                let src_off = y * self.pitch;
+                let dst_off = y * dst_stride_px;
+                blit_rgba_to_xrgb_slice(
+                    &self.pixels[src_off..src_off + src_row_bytes],
+                    &mut dst[dst_off..dst_off + copy_w],
+                );
             }
         }
         copy_h
@@ -562,36 +655,35 @@ impl LaunchArgs {
 
     /// Format arguments as a single space-separated command line string.
     pub fn to_cmdline(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        if self.play {
-            parts.push("--play".to_string());
-        } else {
-            parts.push("--still".to_string());
-        }
+        let mut out = String::with_capacity(128);
+        out.push_str(if self.play { "--play" } else { "--still" });
         if let Some(fs) = self.fullscreen {
-            parts.push(if fs { "--fullscreen" } else { "--windowed" }.to_string());
+            out.push_str(if fs { " --fullscreen" } else { " --windowed" });
         }
         if !self.spawn.is_empty() {
-            parts.push(format!("--spawn {}", self.spawn));
+            out.push_str(" --spawn ");
+            out.push_str(&self.spawn);
         }
         if let Some(w) = self.width {
-            parts.push(format!("--width {w}"));
+            let _ = write!(out, " --width {w}");
         }
         if let Some(h) = self.height {
-            parts.push(format!("--height {h}"));
+            let _ = write!(out, " --height {h}");
         }
         if let Some(p) = &self.project {
-            parts.push(format!("--project {p}"));
+            out.push_str(" --project ");
+            out.push_str(p);
         }
         if let Some(c) = &self.controller_profile {
-            parts.push(format!("--controller-profile {c}"));
+            out.push_str(" --controller-profile ");
+            out.push_str(c);
         }
         if !self.audio_enabled {
-            parts.push("--no-audio".to_string());
+            out.push_str(" --no-audio");
         }
         if self.bench_frames > 0 {
-            parts.push(format!("--bench {}", self.bench_frames));
+            let _ = write!(out, " --bench {}", self.bench_frames);
         }
-        parts.join(" ")
+        out
     }
 }

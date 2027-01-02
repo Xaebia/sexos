@@ -41,76 +41,93 @@ pub struct SdlRawEvent {
     pub detail: i32,
 }
 
+/// 90-byte O(1) PS/2 set-1 scancode lookup table (`Option<KeyCode>` is 1 byte via niche).
+const PS2_SCANCODE_LUT: [Option<KeyCode>; 0x59] = {
+    let mut lut = [None; 0x59];
+    lut[0x01] = Some(KeyCode::Escape);
+    lut[0x02] = Some(KeyCode::Num1);
+    lut[0x03] = Some(KeyCode::Num2);
+    lut[0x04] = Some(KeyCode::Num3);
+    lut[0x05] = Some(KeyCode::Num4);
+    lut[0x06] = Some(KeyCode::Num5);
+    lut[0x07] = Some(KeyCode::Num6);
+    lut[0x08] = Some(KeyCode::Num7);
+    lut[0x09] = Some(KeyCode::Num8);
+    lut[0x0A] = Some(KeyCode::Num9);
+    lut[0x0B] = Some(KeyCode::Num0);
+    lut[0x0E] = Some(KeyCode::Backspace);
+    lut[0x0F] = Some(KeyCode::Tab);
+    lut[0x10] = Some(KeyCode::KeyQ);
+    lut[0x11] = Some(KeyCode::KeyW);
+    lut[0x12] = Some(KeyCode::KeyE);
+    lut[0x13] = Some(KeyCode::KeyR);
+    lut[0x14] = Some(KeyCode::KeyT);
+    lut[0x15] = Some(KeyCode::KeyY);
+    lut[0x16] = Some(KeyCode::KeyU);
+    lut[0x17] = Some(KeyCode::KeyI);
+    lut[0x18] = Some(KeyCode::KeyO);
+    lut[0x19] = Some(KeyCode::KeyP);
+    lut[0x1C] = Some(KeyCode::Enter);
+    lut[0x1D] = Some(KeyCode::ControlLeft);
+    lut[0x1E] = Some(KeyCode::KeyA);
+    lut[0x1F] = Some(KeyCode::KeyS);
+    lut[0x20] = Some(KeyCode::KeyD);
+    lut[0x21] = Some(KeyCode::KeyF);
+    lut[0x22] = Some(KeyCode::KeyG);
+    lut[0x23] = Some(KeyCode::KeyH);
+    lut[0x24] = Some(KeyCode::KeyJ);
+    lut[0x25] = Some(KeyCode::KeyK);
+    lut[0x26] = Some(KeyCode::KeyL);
+    lut[0x2A] = Some(KeyCode::ShiftLeft);
+    lut[0x2C] = Some(KeyCode::KeyZ);
+    lut[0x2D] = Some(KeyCode::KeyX);
+    lut[0x2E] = Some(KeyCode::KeyC);
+    lut[0x2F] = Some(KeyCode::KeyV);
+    lut[0x30] = Some(KeyCode::KeyB);
+    lut[0x31] = Some(KeyCode::KeyN);
+    lut[0x32] = Some(KeyCode::KeyM);
+    lut[0x36] = Some(KeyCode::ShiftRight);
+    lut[0x38] = Some(KeyCode::AltLeft);
+    lut[0x39] = Some(KeyCode::Space);
+    lut[0x48] = Some(KeyCode::ArrowUp);
+    lut[0x4B] = Some(KeyCode::ArrowLeft);
+    lut[0x4D] = Some(KeyCode::ArrowRight);
+    lut[0x50] = Some(KeyCode::ArrowDown);
+    lut[0x57] = Some(KeyCode::F11);
+    lut[0x58] = Some(KeyCode::F12);
+    lut
+};
+
 /// Maps SexOS Shell PS/2 set-1 scancodes (including grey movement keys from
-/// `SDL_sexosvideo.c`) to [`KeyCode`].
+/// `SDL_sexosvideo.c`) to [`KeyCode`] in O(1) via a 90-byte lookup table.
+#[inline]
 pub const fn ps2_scancode_to_keycode(code: i32) -> Option<KeyCode> {
-    Some(match code {
-        0x01 => KeyCode::Escape,
-        0x02 => KeyCode::Num1,
-        0x03 => KeyCode::Num2,
-        0x04 => KeyCode::Num3,
-        0x05 => KeyCode::Num4,
-        0x06 => KeyCode::Num5,
-        0x07 => KeyCode::Num6,
-        0x08 => KeyCode::Num7,
-        0x09 => KeyCode::Num8,
-        0x0A => KeyCode::Num9,
-        0x0B => KeyCode::Num0,
-        0x0E => KeyCode::Backspace,
-        0x0F => KeyCode::Tab,
-        0x10 => KeyCode::KeyQ,
-        0x11 => KeyCode::KeyW,
-        0x12 => KeyCode::KeyE,
-        0x13 => KeyCode::KeyR,
-        0x14 => KeyCode::KeyT,
-        0x15 => KeyCode::KeyY,
-        0x16 => KeyCode::KeyU,
-        0x17 => KeyCode::KeyI,
-        0x18 => KeyCode::KeyO,
-        0x19 => KeyCode::KeyP,
-        0x1C => KeyCode::Enter,
-        0x1D => KeyCode::ControlLeft,
-        0x1E => KeyCode::KeyA,
-        0x1F => KeyCode::KeyS,
-        0x20 => KeyCode::KeyD,
-        0x21 => KeyCode::KeyF,
-        0x22 => KeyCode::KeyG,
-        0x23 => KeyCode::KeyH,
-        0x24 => KeyCode::KeyJ,
-        0x25 => KeyCode::KeyK,
-        0x26 => KeyCode::KeyL,
-        0x2A => KeyCode::ShiftLeft,
-        0x2C => KeyCode::KeyZ,
-        0x2D => KeyCode::KeyX,
-        0x2E => KeyCode::KeyC,
-        0x2F => KeyCode::KeyV,
-        0x30 => KeyCode::KeyB,
-        0x31 => KeyCode::KeyN,
-        0x32 => KeyCode::KeyM,
-        0x36 => KeyCode::ShiftRight,
-        0x38 => KeyCode::AltLeft,
-        0x39 => KeyCode::Space,
-        0x48 => KeyCode::ArrowUp,
-        0x4B => KeyCode::ArrowLeft,
-        0x4D => KeyCode::ArrowRight,
-        0x50 => KeyCode::ArrowDown,
-        0x57 => KeyCode::F11,
-        0x58 => KeyCode::F12,
-        _ => return None,
-    })
+    if code >= 0 && (code as usize) < PS2_SCANCODE_LUT.len() {
+        PS2_SCANCODE_LUT[code as usize]
+    } else {
+        None
+    }
 }
 
 /// Maps SexOS pointer button indices (`0` left, `1` middle, `2` right) to [`MouseButtonId`].
+#[inline]
 pub const fn sdl_mouse_button(detail: i32) -> MouseButtonId {
     match detail {
         1 => MouseButtonId::Middle,
         2 => MouseButtonId::Right,
         0 => MouseButtonId::Left,
-        other => MouseButtonId::Other(if other < 0 { 0 } else { other as u16 }),
+        other => MouseButtonId::Other(if other < 0 {
+            0
+        } else if other > u16::MAX as i32 {
+            u16::MAX
+        } else {
+            other as u16
+        }),
     }
 }
 
 /// Decodes a [`SdlRawEvent`] into a [`PlatformInputEvent`] for [`crate::runtime::FpkitSession`].
+#[inline]
 pub fn decode_sdl_event(ev: &SdlRawEvent, last_pointer: &mut [f32; 2]) -> Option<PlatformInputEvent> {
     match ev.kind {
         SEX_SDL_KEY | SEX_SDL_KEY_UP => {
@@ -126,8 +143,10 @@ pub fn decode_sdl_event(ev: &SdlRawEvent, last_pointer: &mut [f32; 2]) -> Option
         SEX_SDL_POINTER => match ev.pointer {
             SEX_SDL_PTR_MOVE => {
                 let (x, y) = (ev.x as f32, ev.y as f32);
-                let dx = x - last_pointer[0];
-                let dy = y - last_pointer[1];
+                let prev_x = if last_pointer[0].is_finite() { last_pointer[0] } else { x };
+                let prev_y = if last_pointer[1].is_finite() { last_pointer[1] } else { y };
+                let dx = x - prev_x;
+                let dy = y - prev_y;
                 *last_pointer = [x, y];
                 Some(PlatformInputEvent::MouseMotion { x, y, dx, dy })
             }
