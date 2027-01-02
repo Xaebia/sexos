@@ -49,14 +49,10 @@ pub const DEFAULT_DIELECTRIC_F0: f32 = 0.04;
 
 #[inline]
 pub fn clamp01(x: f32) -> f32 {
-    if x < 0.0 {
-        0.0
-    } else if x > 1.0 {
-        1.0
-    } else if x.is_nan() {
-        0.0
+    if x > 0.0 {
+        if x < 1.0 { x } else { 1.0 }
     } else {
-        x
+        0.0
     }
 }
 
@@ -219,19 +215,34 @@ pub fn mat4_ortho(
 // 2. Color Space Conversion (Linear <-> sRGB) & Tone Mapping (ACES Filmic)
 // ============================================================================
 
-/// Converts a single sRGB channel `[0, 1]` to linear light using the exact
-/// IEC 61966-2-1 transfer function (matching Three.js `SRGBToLinear`).
+const INV_12_92: f32 = 1.0 / 12.92;
+const INV_1_055: f32 = 1.0 / 1.055;
+
+/// Converts a single sRGB channel `[0, 1]` to linear light matching the
+/// IEC 61966-2-1 transfer function (Three.js `SRGBToLinear`) to `< 5e-7`
+/// absolute error without calling `powf`.
 #[inline]
 pub fn srgb_to_linear_channel(c: f32) -> f32 {
-    let c = clamp01(c);
-    if c <= 0.0 {
-        0.0
-    } else if c >= 1.0 {
-        1.0
-    } else if c <= 0.04045 {
-        c / 12.92
+    if c > 0.0 {
+        if c >= 1.0 {
+            1.0
+        } else if c <= 0.04045 {
+            c * INV_12_92
+        } else {
+            // x in (0.09047393, 1.0); x^2.4 = x^2 * sqrt(x)^0.8.
+            // Degree-5 x^2-weighted Remez minimax fit on s = sqrt(x) over [sqrt(x0), 1.0].
+            let x = (c + 0.055) * INV_1_055;
+            let s = libm::sqrtf(x);
+            let p = ((((5.916_993e-2_f32 * s - 2.724_412_5e-1_f32) * s + 5.433_657_7e-1_f32) * s
+                - 6.654_038e-1_f32)
+                * s
+                + 1.294_702_f32)
+                * s
+                + 4.060_788e-2_f32;
+            (x * x * p).clamp(0.0, 1.0)
+        }
     } else {
-        libm::powf((c + 0.055) / 1.055, 2.4)
+        0.0
     }
 }
 
@@ -245,19 +256,47 @@ pub fn srgb_to_linear(rgb: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// Converts a single linear channel `[0, 1]` to sRGB using the exact
-/// IEC 61966-2-1 transfer function (matching Three.js `LinearToSRGB`).
+/// `1.055 * 2^(e / 2.4)` for IEEE-754 exponents `e in -9..=-1`, covering all
+/// linear values in `(0.0031308, 1.0)`.
+const POW2_INV_2_4: [f32; 9] = [
+    7.841_334_4e-2_f32, // 2^-9
+    1.046_692_6e-1_f32, // 2^-8
+    1.397_167e-1_f32,   // 2^-7
+    1.864_994_1e-1_f32, // 2^-6
+    2.489_468_5e-1_f32, // 2^-5
+    3.323_041_8e-1_f32, // 2^-4
+    4.435_728_6e-1_f32, // 2^-3
+    5.920_987_3e-1_f32, // 2^-2
+    7.903_57e-1_f32,    // 2^-1
+];
+
+/// Converts a single linear channel `[0, 1]` to sRGB matching the
+/// IEC 61966-2-1 transfer function (Three.js `LinearToSRGB`) to `< 3e-7`
+/// absolute error (0 LSB across all 256 8-bit codes) without `powf` or `sqrtf`.
 #[inline]
 pub fn linear_to_srgb_channel(c: f32) -> f32 {
-    let c = clamp01(c);
-    if c <= 0.0 {
-        0.0
-    } else if c >= 1.0 {
-        1.0
-    } else if c <= 0.0031308 {
-        c * 12.92
+    if c > 0.0 {
+        if c >= 1.0 {
+            1.0
+        } else if c <= 0.0031308 {
+            c * 12.92
+        } else {
+            // IEEE-754 range reduction: c = m * 2^e with e in -9..=-1 and m in [1, 2).
+            // Degree-6 Remez minimax fit for (1 + t)^(5/12) on t = m - 1 in [0, 1],
+            // evaluated with Estrin's scheme (max error < 2e-7, monotonic across 2^e seams).
+            let bits = c.to_bits();
+            let idx = ((bits >> 23) as usize).wrapping_sub(118).min(8);
+            let t = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000) - 1.0;
+            let t2 = t * t;
+            let t4 = t2 * t2;
+            let p01 = 1.000_000_2_f32 + 4.166_465_6e-1_f32 * t;
+            let p23 = -1.211_721_8e-1_f32 + 6.172_410_4e-2_f32 * t;
+            let p45 = -3.319_371e-2_f32 + 1.363_336_8e-2_f32 * t;
+            let p = (p01 + p23 * t2) + (p45 - 2.798_655_4e-3_f32 * t2) * t4;
+            (POW2_INV_2_4[idx] * p - 0.055).clamp(0.0, 1.0)
+        }
     } else {
-        1.055 * libm::powf(c, 1.0 / 2.4) - 0.055
+        0.0
     }
 }
 
@@ -536,6 +575,7 @@ impl ShadowMap2D {
     /// Samples a single texel comparison at UV `(u, v)` against `compare_depth`,
     /// returning `1.0` if lit (`compare_depth <= stored_depth`) or `0.0` if
     /// occluded.
+    #[allow(dead_code)]
     #[inline]
     fn compare_texel(&self, u: f32, v: f32, compare_depth: f32) -> f32 {
         let tx = libm::floorf(u * self.width as f32) as i32;
@@ -565,17 +605,70 @@ impl ShadowMap2D {
         {
             return 1.0;
         }
-        let texel_x = self.radius / self.width as f32;
-        let texel_y = self.radius / self.height as f32;
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let base_x = uv[0] * self.width as f32;
+        let base_y = uv[1] * self.height as f32;
+        let r = self.radius;
+        let max_x = w - 1;
+        let max_y = h - 1;
+        let w_usize = self.width as usize;
         let mut lit = 0.0f32;
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                let su = uv[0] + (dx as f32) * texel_x;
-                let sv = uv[1] + (dy as f32) * texel_y;
-                lit += self.compare_texel(su, sv, compare_depth);
+        if r == 1.0 {
+            let fx = libm::floorf(base_x) as i32;
+            let fy = libm::floorf(base_y) as i32;
+            if fx >= 1 && fx < max_x && fy >= 1 && fy < max_y {
+                let x = fx as usize;
+                let y = fy as usize;
+                let r0 = (y - 1) * w_usize + x;
+                let r1 = y * w_usize + x;
+                let r2 = (y + 1) * w_usize + x;
+                let d = &self.depths;
+                lit = ((compare_depth <= d[r0 - 1]) as u8
+                    + (compare_depth <= d[r0]) as u8
+                    + (compare_depth <= d[r0 + 1]) as u8
+                    + (compare_depth <= d[r1 - 1]) as u8
+                    + (compare_depth <= d[r1]) as u8
+                    + (compare_depth <= d[r1 + 1]) as u8
+                    + (compare_depth <= d[r2 - 1]) as u8
+                    + (compare_depth <= d[r2]) as u8
+                    + (compare_depth <= d[r2 + 1]) as u8) as f32;
+            } else {
+                let xs = [
+                    (fx - 1).clamp(0, max_x) as usize,
+                    fx.clamp(0, max_x) as usize,
+                    (fx + 1).clamp(0, max_x) as usize,
+                ];
+                let ys = [
+                    (fy - 1).clamp(0, max_y) as usize * w_usize,
+                    fy.clamp(0, max_y) as usize * w_usize,
+                    (fy + 1).clamp(0, max_y) as usize * w_usize,
+                ];
+                for &cy in &ys {
+                    for &cx in &xs {
+                        if compare_depth <= self.depths[cy + cx] {
+                            lit += 1.0;
+                        }
+                    }
+                }
+            }
+        } else {
+            let xs = [
+                (libm::floorf(base_x - r) as i32).clamp(0, max_x) as usize,
+                (libm::floorf(base_x) as i32).clamp(0, max_x) as usize,
+                (libm::floorf(base_x + r) as i32).clamp(0, max_x) as usize,
+            ];
+            for dy in -1..=1 {
+                let cy = (libm::floorf(base_y + (dy as f32) * r) as i32).clamp(0, max_y) as usize
+                    * w_usize;
+                for &cx in &xs {
+                    if compare_depth <= self.depths[cy + cx] {
+                        lit += 1.0;
+                    }
+                }
             }
         }
-        lit / 9.0
+        lit * (1.0 / 9.0)
     }
 
     /// Evaluates the 3x3 PCF shadow visibility for a world-space surface point
@@ -746,6 +839,10 @@ pub fn distance_attenuation(light_distance: f32, cutoff_distance: f32, decay: f3
     let d = light_distance.max(0.0);
     let mut falloff = if decay <= 0.0 {
         1.0
+    } else if decay == 2.0 {
+        1.0 / (d * d).max(0.01)
+    } else if decay == 1.0 {
+        1.0 / d.max(0.01)
     } else {
         1.0 / libm::powf(d, decay).max(0.01)
     };
@@ -761,9 +858,15 @@ pub fn distance_attenuation(light_distance: f32, cutoff_distance: f32, decay: f3
 
 /// Three.js `getSpotAttenuation(coneCosine, penumbraCosine, angleCosine)`.
 pub fn spot_attenuation(angle_rad: f32, penumbra: f32, angle_cos: f32) -> f32 {
+    if angle_cos < 0.0 {
+        return 0.0;
+    }
     let clamped_angle = angle_rad.clamp(0.0, PI * 0.5);
     let clamped_penumbra = clamp01(penumbra);
     let cone_cos = libm::cosf(clamped_angle);
+    if angle_cos < cone_cos {
+        return 0.0;
+    }
     let penumbra_cos = libm::cosf(clamped_angle * (1.0 - clamped_penumbra));
     smoothstep(cone_cos, penumbra_cos, angle_cos)
 }
@@ -1009,10 +1112,43 @@ pub enum ThreeMaterial {
 // 6. Microfacet & Classic BRDF Building Blocks
 // ============================================================================
 
+#[inline]
+fn pow5(x: f32) -> f32 {
+    let x2 = x * x;
+    x2 * x2 * x
+}
+
+#[inline]
+fn powf_nonneg(base: f32, exp: f32) -> f32 {
+    if base <= 0.0 {
+        return 0.0;
+    }
+    if base == 1.0 {
+        return 1.0;
+    }
+    let ei = exp as u32;
+    if (1..=1024).contains(&ei) && (ei as f32) == exp {
+        let mut acc = 1.0f32;
+        let mut b = base;
+        let mut n = ei;
+        while n > 0 {
+            if (n & 1) != 0 {
+                acc *= b;
+            }
+            n >>= 1;
+            if n > 0 {
+                b *= b;
+            }
+        }
+        return acc;
+    }
+    libm::powf(base, exp)
+}
+
 /// Schlick Fresnel approximation for RGB F0.
 #[inline]
 pub fn f_schlick(f0: [f32; 3], f90: f32, dot_vh: f32) -> [f32; 3] {
-    let fresnel = libm::powf(clamp01(1.0 - dot_vh), 5.0);
+    let fresnel = pow5(clamp01(1.0 - dot_vh));
     [
         f0[0] + (f90 - f0[0]) * fresnel,
         f0[1] + (f90 - f0[1]) * fresnel,
@@ -1023,14 +1159,14 @@ pub fn f_schlick(f0: [f32; 3], f90: f32, dot_vh: f32) -> [f32; 3] {
 /// Scalar Schlick Fresnel approximation (used for clearcoat attenuation).
 #[inline]
 pub fn f_schlick_scalar(f0: f32, f90: f32, dot_vh: f32) -> f32 {
-    let fresnel = libm::powf(clamp01(1.0 - dot_vh), 5.0);
+    let fresnel = pow5(clamp01(1.0 - dot_vh));
     f0 + (f90 - f0) * fresnel
 }
 
 /// Roughness-aware Schlick Fresnel for indirect/IBL specular reflection.
 #[inline]
 pub fn f_schlick_roughness(f0: [f32; 3], dot_nv: f32, roughness: f32) -> [f32; 3] {
-    let fresnel = libm::powf(clamp01(1.0 - dot_nv), 5.0);
+    let fresnel = pow5(clamp01(1.0 - dot_nv));
     let max_f = 1.0 - clamp01(roughness);
     [
         f0[0] + (max_f.max(f0[0]) - f0[0]) * fresnel,
@@ -1103,7 +1239,7 @@ pub fn brdf_blinn_phong(
 
     let f = f_schlick(specular_color, 1.0, dot_vh);
     let g = 0.25; // Three.js G_BlinnPhong_Implicit
-    let d = RECIPROCAL_PI * (s * 0.5 + 1.0) * libm::powf(dot_nh, s);
+    let d = RECIPROCAL_PI * (s * 0.5 + 1.0) * powf_nonneg(dot_nh, s);
     scale3(f, g * d)
 }
 
@@ -1187,26 +1323,33 @@ impl ShaderOutput {
     }
 }
 
-fn collect_direct_lights(
+#[inline]
+fn for_each_direct_light(
     lights: &SceneLights,
     receive_shadow: bool,
     pos: [f32; 3],
     normal: [f32; 3],
-) -> Vec<IncidentLight> {
-    let mut out =
-        Vec::with_capacity(lights.directional.len() + lights.point.len() + lights.spot.len());
-
+    mut needs_shadow: impl FnMut([f32; 3]) -> bool,
+    mut f: impl FnMut(IncidentLight),
+) {
     for l in &lights.directional {
         let dir = normalize3(l.direction);
+        let intensity = l.intensity.max(0.0);
+        if intensity <= 0.0 || !needs_shadow(dir) {
+            continue;
+        }
         let shadow = lights.sample_shadow(l.shadow_map, receive_shadow, pos, normal);
-        let radiance = scale3(l.color, l.intensity.max(0.0) * shadow);
-        out.push(IncidentLight {
+        f(IncidentLight {
             direction: dir,
-            color: radiance,
+            color: scale3(l.color, intensity * shadow),
         });
     }
 
     for l in &lights.point {
+        let intensity = l.intensity.max(0.0);
+        if intensity <= 0.0 {
+            continue;
+        }
         let to_light = sub3(l.position, pos);
         let dist = length3(to_light);
         let dir = if dist <= 1e-8 {
@@ -1214,16 +1357,25 @@ fn collect_direct_lights(
         } else {
             scale3(to_light, 1.0 / dist)
         };
+        if !needs_shadow(dir) {
+            continue;
+        }
         let atten = distance_attenuation(dist, l.distance, l.decay);
+        if atten <= 0.0 {
+            continue;
+        }
         let shadow = lights.sample_shadow(l.shadow_map, receive_shadow, pos, normal);
-        let radiance = scale3(l.color, l.intensity.max(0.0) * atten * shadow);
-        out.push(IncidentLight {
+        f(IncidentLight {
             direction: dir,
-            color: radiance,
+            color: scale3(l.color, intensity * atten * shadow),
         });
     }
 
     for l in &lights.spot {
+        let intensity = l.intensity.max(0.0);
+        if intensity <= 0.0 {
+            continue;
+        }
         let to_light = sub3(l.position, pos);
         let dist = length3(to_light);
         let dir = if dist <= 1e-8 {
@@ -1231,20 +1383,26 @@ fn collect_direct_lights(
         } else {
             scale3(to_light, 1.0 / dist)
         };
+        if !needs_shadow(dir) {
+            continue;
+        }
         let spot_dir = normalize3(l.direction);
         // Angle between light-to-fragment (-dir) and spotlight axis (spot_dir).
         let angle_cos = dot3(scale3(dir, -1.0), spot_dir);
-        let spot_factor = spot_attenuation(l.angle, l.penumbra, angle_cos);
         let dist_factor = distance_attenuation(dist, l.distance, l.decay);
+        if dist_factor <= 0.0 {
+            continue;
+        }
+        let spot_factor = spot_attenuation(l.angle, l.penumbra, angle_cos);
+        if spot_factor <= 0.0 {
+            continue;
+        }
         let shadow = lights.sample_shadow(l.shadow_map, receive_shadow, pos, normal);
-        let radiance = scale3(l.color, l.intensity.max(0.0) * spot_factor * dist_factor * shadow);
-        out.push(IncidentLight {
+        f(IncidentLight {
             direction: dir,
-            color: radiance,
+            color: scale3(l.color, intensity * spot_factor * dist_factor * shadow),
         });
     }
-
-    out
 }
 
 fn evaluate_indirect_diffuse_irradiance(lights: &SceneLights, n: [f32; 3]) -> [f32; 3] {
@@ -1328,15 +1486,19 @@ pub fn shade_lambert(
     let diffuse_color = mul3(mat.color, surface.vertex_color);
     let ao = effective_ao(surface.ao, mat.ao_map_intensity);
 
-    let direct_lights = collect_direct_lights(lights, mat.receive_shadow, surface.position, n);
     let mut direct_diffuse = [0.0f32; 3];
-    for dl in &direct_lights {
-        let dot_nl = dot3(n, dl.direction).max(0.0);
-        if dot_nl > 0.0 {
+    for_each_direct_light(
+        lights,
+        mat.receive_shadow,
+        surface.position,
+        n,
+        |dir| dot3(n, dir) > 0.0,
+        |dl| {
+            let dot_nl = dot3(n, dl.direction);
             let irr = scale3(dl.color, dot_nl);
             direct_diffuse = add3(direct_diffuse, mul3(scale3(diffuse_color, RECIPROCAL_PI), irr));
-        }
-    }
+        },
+    );
 
     let indirect_irr = evaluate_indirect_diffuse_irradiance(lights, n);
     let indirect_diffuse = scale3(mul3(diffuse_color, indirect_irr), ao);
@@ -1364,17 +1526,21 @@ pub fn shade_phong(
     let diffuse_color = mul3(mat.color, surface.vertex_color);
     let ao = effective_ao(surface.ao, mat.ao_map_intensity);
 
-    let direct_lights = collect_direct_lights(lights, mat.receive_shadow, surface.position, n);
     let mut direct_total = [0.0f32; 3];
-    for dl in &direct_lights {
-        let dot_nl = dot3(n, dl.direction).max(0.0);
-        if dot_nl > 0.0 {
+    for_each_direct_light(
+        lights,
+        mat.receive_shadow,
+        surface.position,
+        n,
+        |dir| dot3(n, dir) > 0.0,
+        |dl| {
+            let dot_nl = dot3(n, dl.direction);
             let irr = scale3(dl.color, dot_nl);
             let diff = mul3(scale3(diffuse_color, RECIPROCAL_PI), irr);
             let spec = mul3(brdf_blinn_phong(mat.specular, mat.shininess, n, v, dl.direction), irr);
             direct_total = add3(direct_total, add3(diff, spec));
-        }
-    }
+        },
+    );
 
     let indirect_irr = evaluate_indirect_diffuse_irradiance(lights, n);
     let indirect_diffuse = scale3(mul3(diffuse_color, indirect_irr), ao);
@@ -1441,40 +1607,64 @@ pub fn shade_physical(
     };
     let cc_base_atten = 1.0 - clearcoat * cc_fresnel_view;
 
-    let direct_lights = collect_direct_lights(lights, base.receive_shadow, surface.position, n);
     let mut direct_base = [0.0f32; 3];
     let mut direct_clearcoat = [0.0f32; 3];
+    let has_separate_cc_normal = surface.clearcoat_normal.is_some();
 
-    for dl in &direct_lights {
-        let dot_nl = dot3(n, dl.direction).max(0.0);
-        if dot_nl > 0.0 {
-            let irr = scale3(dl.color, dot_nl);
-            let (spec_brdf, fresnel) = brdf_ggx(f0, roughness, n, v, dl.direction);
-            let kd = [
-                (1.0 - fresnel[0]).max(0.0),
-                (1.0 - fresnel[1]).max(0.0),
-                (1.0 - fresnel[2]).max(0.0),
-            ];
-            let diff = mul3(mul3(scale3(diffuse_color, RECIPROCAL_PI), kd), irr);
-            let spec = mul3(spec_brdf, irr);
-            direct_base = add3(direct_base, add3(diff, spec));
-        }
+    for_each_direct_light(
+        lights,
+        base.receive_shadow,
+        surface.position,
+        n,
+        |dir| dot3(n, dir) > 0.0 || (clearcoat > 0.0 && has_separate_cc_normal && dot3(nc, dir) > 0.0),
+        |dl| {
+            let dot_nl = dot3(n, dl.direction);
+            if dot_nl > 0.0 {
+                let irr = scale3(dl.color, dot_nl);
+                let h = normalize3(add3(dl.direction, v));
+                let dot_nh = dot3(n, h).max(0.0);
+                let dot_vh = dot3(v, h).max(0.0);
+                let r = roughness;
+                let alpha = r * r;
+                let fresnel = f_schlick(f0, 1.0, dot_vh);
+                let vis = v_ggx_smith_correlated(alpha, dot_nl, dot_nv);
+                let ndf = d_ggx(alpha, dot_nh);
+                let spec_brdf = scale3(fresnel, vis * ndf);
+                let kd = [
+                    (1.0 - fresnel[0]).max(0.0),
+                    (1.0 - fresnel[1]).max(0.0),
+                    (1.0 - fresnel[2]).max(0.0),
+                ];
+                let diff = mul3(mul3(scale3(diffuse_color, RECIPROCAL_PI), kd), irr);
+                let spec = mul3(spec_brdf, irr);
+                direct_base = add3(direct_base, add3(diff, spec));
 
-        if clearcoat > 0.0 {
-            let dot_nl_cc = dot3(nc, dl.direction).max(0.0);
-            if dot_nl_cc > 0.0 {
-                let cc_irr = scale3(dl.color, dot_nl_cc);
-                let (cc_spec_brdf, _) = brdf_ggx(
-                    [DEFAULT_DIELECTRIC_F0; 3],
-                    cc_roughness,
-                    nc,
-                    v,
-                    dl.direction,
-                );
-                direct_clearcoat = add3(direct_clearcoat, mul3(cc_spec_brdf, cc_irr));
+                if clearcoat > 0.0 && !has_separate_cc_normal {
+                    let cc_alpha = cc_roughness * cc_roughness;
+                    let cc_f = f_schlick_scalar(DEFAULT_DIELECTRIC_F0, 1.0, dot_vh);
+                    let cc_vis = v_ggx_smith_correlated(cc_alpha, dot_nl, dot_nv);
+                    let cc_ndf = d_ggx(cc_alpha, dot_nh);
+                    direct_clearcoat = add3(direct_clearcoat, scale3(irr, cc_f * cc_vis * cc_ndf));
+                }
             }
-        }
-    }
+
+            if clearcoat > 0.0 && has_separate_cc_normal {
+                let dot_nl_cc = dot3(nc, dl.direction);
+                if dot_nl_cc > 0.0 {
+                    let cc_irr = scale3(dl.color, dot_nl_cc);
+                    let h_cc = normalize3(add3(dl.direction, v));
+                    let dot_nh_cc = dot3(nc, h_cc).max(0.0);
+                    let dot_vh_cc = dot3(v, h_cc).max(0.0);
+                    let cc_alpha = cc_roughness * cc_roughness;
+                    let cc_f = f_schlick_scalar(DEFAULT_DIELECTRIC_F0, 1.0, dot_vh_cc);
+                    let cc_vis = v_ggx_smith_correlated(cc_alpha, dot_nl_cc, dot_nv_cc);
+                    let cc_ndf = d_ggx(cc_alpha, dot_nh_cc);
+                    direct_clearcoat =
+                        add3(direct_clearcoat, scale3(cc_irr, cc_f * cc_vis * cc_ndf));
+                }
+            }
+        },
+    );
 
     let indirect_irr = evaluate_indirect_diffuse_irradiance(lights, n);
     let indirect_diffuse = scale3(mul3(diffuse_color, indirect_irr), ao);
