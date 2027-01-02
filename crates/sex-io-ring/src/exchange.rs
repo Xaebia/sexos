@@ -23,7 +23,7 @@
 #![forbid(unsafe_code)]
 
 use core::fmt;
-use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use crate::{sqe_flags, CachePadded, Cqe, Sqe};
 
@@ -202,10 +202,14 @@ const fn next_nonzero_gen(prev: u32) -> u32 {
     }
 }
 
-/// Packs `(tag: 48-bit, head_slot: u16)` for the ABA-free lock-free freelist head.
+/// Packs `(tag: 32-bit, free_count: u16, head_slot: u16)` for the ABA-free lock-free freelist head.
+///
+/// Packing `free_count` alongside `head_slot` and a 32-bit monotonic ABA tag inside a single
+/// `AtomicU64` lets `alloc` and `release` maintain exact live/free slot counts inside the
+/// freelist CAS itself with ZERO extra `live_count` atomic RMWs or shared cache-line traffic.
 #[inline]
-const fn pack_freelist(tag: u64, slot: u16) -> u64 {
-    ((tag & 0x0000_FFFF_FFFF_FFFF) << 16) | (slot as u64)
+const fn pack_freelist(tag: u32, free_len: u16, slot: u16) -> u64 {
+    ((tag as u64) << 32) | ((free_len as u64) << 16) | (slot as u64)
 }
 
 #[inline]
@@ -214,8 +218,13 @@ const fn unpack_freelist_slot(packed: u64) -> u16 {
 }
 
 #[inline]
-const fn unpack_freelist_tag(packed: u64) -> u64 {
-    packed >> 16
+const fn unpack_freelist_len(packed: u64) -> u16 {
+    (packed >> 16) as u16
+}
+
+#[inline]
+const fn unpack_freelist_tag(packed: u64) -> u32 {
+    (packed >> 32) as u32
 }
 
 /// 64-byte cache-line-aligned descriptor for a single slot in an [`ExchangePool`].
@@ -223,7 +232,7 @@ const fn unpack_freelist_tag(packed: u64) -> u64 {
 /// Every slot occupies its own hardware cache line so concurrent ownership transfers across
 /// independent slots never false-share. All metadata fields are mutated only while the slot is
 /// exclusively held (pre-publication in `STATE_FREE` during `alloc` or in `STATE_TRANSITIONING`
-/// during `transfer`/`release`) and never written after publishing `ctrl`.
+/// during length-changing `transfer`/`release`) and never written after publishing `ctrl`.
 #[repr(C, align(64))]
 pub struct ExchangeDescriptor {
     /// Authoritative lock-free state word packing `(generation: u32, domain: u16, pkey: u8, state: u2)`.
@@ -232,16 +241,10 @@ pub struct ExchangeDescriptor {
     phys_or_offset: AtomicU64,
     /// Active payload length in bytes.
     len: AtomicU32,
-    /// Monotonic generation counter mirror (updated strictly before publishing `ctrl`).
-    generation: AtomicU32,
     /// Intrusive freelist next-slot index (`FREE_NONE` marks end of list).
     next_free: AtomicU16,
-    /// Current owning (or target in-transit) domain identifier mirror (updated before publishing `ctrl`).
-    owner_domain: AtomicU16,
-    /// Current PKU protection key (`0..=15` on x86-64) mirror (updated before publishing `ctrl`).
-    pkey: AtomicU8,
     /// Explicit padding to exact 64 bytes.
-    _pad: [u8; 35],
+    _pad: [u8; 42],
 }
 
 impl ExchangeDescriptor {
@@ -252,11 +255,8 @@ impl ExchangeDescriptor {
             ctrl: AtomicU64::new(pack_ctrl(0, 0, 0, STATE_FREE)),
             phys_or_offset: AtomicU64::new(0),
             len: AtomicU32::new(0),
-            generation: AtomicU32::new(0),
             next_free: AtomicU16::new(FREE_NONE),
-            owner_domain: AtomicU16::new(0),
-            pkey: AtomicU8::new(0),
-            _pad: [0u8; 35],
+            _pad: [0u8; 42],
         }
     }
 
@@ -294,10 +294,15 @@ impl ExchangeDescriptor {
         self.phys_or_offset.load(Ordering::Acquire)
     }
 
-    /// Active payload length in bytes.
+    /// Active payload length in bytes (`0` when [`Self::state`] is [`SlotState::Free`]).
     #[inline]
     pub fn len(&self) -> u32 {
-        self.len.load(Ordering::Acquire)
+        let (_, _, _, state) = unpack_ctrl(self.ctrl.load(Ordering::Acquire));
+        if state == STATE_FREE {
+            0
+        } else {
+            self.len.load(Ordering::Relaxed)
+        }
     }
 
     /// Returns `true` if `len() == 0`.
@@ -507,8 +512,11 @@ impl ExchangePacket {
 
 /// Fixed-capacity `#![no_std]` lock-free exchange-heap pool (`const N: usize`).
 ///
-/// Uses an O(1) monotonic bump allocator for virgin slots paired with a 48-bit-tagged
-/// lock-free freelist for recycled slots, with zero heap allocations and zero `unsafe`.
+/// Uses a **wait-free 64-bit atomic bitset** (`fetch_and` / `fetch_or`) for slots `0..min(N, 64)`
+/// (zero CAS loops on release, zero pointer chasing, zero ABA, and single-instruction wait-free
+/// batch alloc/release) seamlessly paired with an O(1) monotonic bump allocator + 32-bit-tagged
+/// lock-free freelist for overflow slots `64..N` when `N > 64`. Zero heap allocations and
+/// `#![forbid(unsafe_code)]`.
 #[repr(C, align(64))]
 pub struct ExchangePool<const N: usize = DEFAULT_EXCHANGE_SLOTS> {
     /// Pool identity tag verified on every `try_transfer*` / `try_release` to prevent
@@ -520,12 +528,14 @@ pub struct ExchangePool<const N: usize = DEFAULT_EXCHANGE_SLOTS> {
     slot_stride: u32,
     /// Maximum permitted payload length per allocation (`u32::MAX` for unbounded logical pools).
     max_slot_len: u32,
-    /// Monotonic virgin-slot bump cursor (`0..=N`), cache-line isolated.
+    /// Wait-free free-slot bitset for slots `0..FAST_SLOTS` (`1` = free, `0` = allocated),
+    /// cache-line isolated.
+    fast_free_bits: CachePadded<AtomicU64>,
+    /// Monotonic virgin-slot bump cursor for overflow slots `FAST_SLOTS..=N`, cache-line isolated.
     bump_allocated: CachePadded<AtomicU32>,
-    /// 48-bit-tagged lock-free freelist head `(tag << 16 | slot_or_none)`, cache-line isolated.
+    /// Packed lock-free freelist head for overflow slots `64..N`
+    /// `(tag: u32 << 32 | free_len: u16 << 16 | slot_or_none: u16)`, cache-line isolated.
     freelist_head: CachePadded<AtomicU64>,
-    /// Live count of allocated (`Owned` + `InTransit`) slots, cache-line isolated.
-    live_count: CachePadded<AtomicU32>,
     /// Fixed array of 64-byte cache-line-aligned slot descriptors.
     slots: [ExchangeDescriptor; N],
 }
@@ -537,6 +547,16 @@ impl<const N: usize> ExchangePool<N> {
             N <= (FREE_NONE as usize),
             "ExchangePool capacity N must be <= 65535 (u16::MAX)"
         );
+    };
+
+    /// Number of slots backed by the wait-free 64-bit atomic bitset (`min(N, 64)`).
+    const FAST_SLOTS: usize = if N < 64 { N } else { 64 };
+
+    /// Initial bitmask with the lowest `FAST_SLOTS` bits set to `1` (free).
+    const INITIAL_FAST_BITS: u64 = if N >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << N) - 1
     };
 
     /// Creates a new empty lock-free exchange pool starting at offset `0` with `4 KiB` stride,
@@ -559,9 +579,9 @@ impl<const N: usize> ExchangePool<N> {
             base_phys_or_offset: 0,
             slot_stride: DEFAULT_SLOT_STRIDE,
             max_slot_len: u32::MAX,
-            bump_allocated: CachePadded::new(AtomicU32::new(0)),
-            freelist_head: CachePadded::new(AtomicU64::new(pack_freelist(0, FREE_NONE))),
-            live_count: CachePadded::new(AtomicU32::new(0)),
+            fast_free_bits: CachePadded::new(AtomicU64::new(Self::INITIAL_FAST_BITS)),
+            bump_allocated: CachePadded::new(AtomicU32::new(Self::FAST_SLOTS as u32)),
+            freelist_head: CachePadded::new(AtomicU64::new(pack_freelist(0, 0, FREE_NONE))),
             slots: [const { ExchangeDescriptor::empty() }; N],
         }
     }
@@ -595,9 +615,9 @@ impl<const N: usize> ExchangePool<N> {
             base_phys_or_offset,
             slot_stride,
             max_slot_len: slot_stride,
-            bump_allocated: CachePadded::new(AtomicU32::new(0)),
-            freelist_head: CachePadded::new(AtomicU64::new(pack_freelist(0, FREE_NONE))),
-            live_count: CachePadded::new(AtomicU32::new(0)),
+            fast_free_bits: CachePadded::new(AtomicU64::new(Self::INITIAL_FAST_BITS)),
+            bump_allocated: CachePadded::new(AtomicU32::new(Self::FAST_SLOTS as u32)),
+            freelist_head: CachePadded::new(AtomicU64::new(pack_freelist(0, 0, FREE_NONE))),
             slots: [const { ExchangeDescriptor::empty() }; N],
         }
     }
@@ -636,7 +656,19 @@ impl<const N: usize> ExchangePool<N> {
     /// Current approximate number of live (`Owned` + `InTransit`) slots.
     #[inline]
     pub fn live_count(&self) -> usize {
-        self.live_count.load(Ordering::Acquire) as usize
+        let fast_free = self.fast_free_bits.load(Ordering::Acquire).count_ones() as usize;
+        let fast_live = Self::FAST_SLOTS.saturating_sub(fast_free);
+        if N <= 64 {
+            fast_live
+        } else {
+            let free_len =
+                unpack_freelist_len(self.freelist_head.load(Ordering::Acquire)) as usize;
+            let bumped = self.bump_allocated.load(Ordering::Acquire) as usize;
+            let overflow_live = bumped
+                .saturating_sub(Self::FAST_SLOTS)
+                .saturating_sub(free_len);
+            (fast_live + overflow_live).min(N)
+        }
     }
 
     /// Current approximate number of free slots available for [`Self::alloc`].
@@ -655,21 +687,120 @@ impl<const N: usize> ExchangePool<N> {
     /// [`ExchangeHandle`] tagged with `(pool_id, domain, pkey, len)`.
     ///
     /// Returns `None` if all `N` slots are currently allocated or `len > max_slot_len`.
+    #[inline]
     pub fn alloc(&self, domain: u16, pkey: u8, len: u32) -> Option<ExchangeHandle> {
         if len > self.max_slot_len {
             return None;
         }
-        // Fast path 1: pop a recycled slot from the 48-bit-tagged lock-free freelist.
+        // Fast path 1: O(1) wait-free 64-bit bitset claim for slots 0..min(N, 64).
+        if let Some(slot) = self.claim_fast_bit() {
+            return Some(self.init_claimed_slot(slot, domain, pkey, len));
+        }
+        if N <= 64 {
+            return None;
+        }
+        // Overflow path (compile-time dead code when N <= 64): slots 64..N.
         if let Some(slot) = self.pop_freelist() {
             return Some(self.init_claimed_slot(slot, domain, pkey, len));
         }
-        // Fast path 2: claim a virgin slot via monotonic bump cursor.
-        if let Some(slot) = self.claim_virgin_slot() {
-            return Some(self.init_claimed_slot(slot, domain, pkey, len));
+        if (self.bump_allocated.load(Ordering::Relaxed) as usize) < N {
+            if let Some(slot) = self.claim_virgin_slot() {
+                return Some(self.init_claimed_slot(slot, domain, pkey, len));
+            }
+            return self
+                .pop_freelist()
+                .map(|slot| self.init_claimed_slot(slot, domain, pkey, len));
         }
-        // Final retry on freelist in case a concurrent release pushed while bump saturated.
-        self.pop_freelist()
-            .map(|slot| self.init_claimed_slot(slot, domain, pkey, len))
+        None
+    }
+
+    /// Allocates up to `out.len()` slots in a batch, claiming up to 64 fast slots in a single
+    /// wait-free `fetch_and` (and contiguous overflow virgin slots in a single bump CAS).
+    ///
+    /// Returns the number of handles written into `out[..count]` (`Some(handle)`).
+    pub fn alloc_batch(
+        &self,
+        domain: u16,
+        pkey: u8,
+        len: u32,
+        out: &mut [Option<ExchangeHandle>],
+    ) -> usize {
+        if out.is_empty() || len > self.max_slot_len {
+            return 0;
+        }
+        let want = out.len();
+        let mut count = 0usize;
+
+        // Fast path 1: claim up to `want` bits from the wait-free 64-bit bitset.
+        let mut bits = self.fast_free_bits.load(Ordering::Relaxed);
+        while count < want && bits != 0 {
+            let need = want - count;
+            let mut mask = 0u64;
+            let mut rem = bits;
+            let mut picked = 0usize;
+            while picked < need && rem != 0 {
+                let lsb = rem & rem.wrapping_neg();
+                mask |= lsb;
+                rem ^= lsb;
+                picked += 1;
+            }
+            let prev = self.fast_free_bits.fetch_and(!mask, Ordering::Acquire);
+            let mut won = prev & mask;
+            while won != 0 {
+                let slot = won.trailing_zeros() as u16;
+                won &= won - 1;
+                out[count] = Some(self.init_claimed_slot(slot, domain, pkey, len));
+                count += 1;
+            }
+            bits = prev & !mask;
+        }
+
+        if N <= 64 || count >= want {
+            return count;
+        }
+
+        // Overflow path for N > 64.
+        while count < want {
+            let Some(slot) = self.pop_freelist() else {
+                break;
+            };
+            out[count] = Some(self.init_claimed_slot(slot, domain, pkey, len));
+            count += 1;
+        }
+
+        if count < want && (self.bump_allocated.load(Ordering::Relaxed) as usize) < N {
+            if let Some((start, claimed)) = self.claim_virgin_slots(want - count) {
+                for offset in 0..claimed {
+                    let slot = start.wrapping_add(offset as u16);
+                    out[count] = Some(self.init_claimed_slot(slot, domain, pkey, len));
+                    count += 1;
+                }
+            }
+            while count < want {
+                let Some(slot) = self.pop_freelist() else {
+                    break;
+                };
+                out[count] = Some(self.init_claimed_slot(slot, domain, pkey, len));
+                count += 1;
+            }
+        }
+
+        count
+    }
+
+    #[inline(always)]
+    fn claim_fast_bit(&self) -> Option<u16> {
+        let mut bits = self.fast_free_bits.load(Ordering::Relaxed);
+        while bits != 0 {
+            let bit = bits.trailing_zeros();
+            let mask = 1u64 << bit;
+            let prev = self.fast_free_bits.fetch_and(!mask, Ordering::Acquire);
+            if (prev & mask) != 0 {
+                return Some(bit as u16);
+            }
+            bits = prev & !mask;
+        }
+        None
     }
 
     /// Consumes `handle` by move and transitions ownership into an in-transit 16-byte
@@ -710,6 +841,7 @@ impl<const N: usize> ExchangePool<N> {
     /// On any validation or CAS failure (such as [`ExchangeError::LengthMismatch`] or
     /// [`ExchangeError::WrongPool`]), no descriptor field is mutated and the live unconsumed
     /// `handle` is returned inside `Err((handle, err))` so the caller can retry or release it.
+    #[inline]
     pub fn try_transfer_with_len(
         &self,
         handle: ExchangeHandle,
@@ -748,35 +880,44 @@ impl<const N: usize> ExchangePool<N> {
             handle.pkey,
             STATE_OWNED,
         );
-        let transitioning = pack_ctrl(
-            handle.generation,
-            handle.owner_domain,
-            handle.pkey,
-            STATE_TRANSITIONING,
-        );
-
-        // Acquire exclusive STATE_TRANSITIONING ownership via CAS BEFORE mutating any
-        // descriptor field, guaranteeing zero pre-CAS mutation on failure and zero post-CAS
-        // mirror clobbering after STATE_IN_TRANSIT publication.
-        if let Err(obs) = desc.ctrl.compare_exchange(
-            expected,
-            transitioning,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            let err = classify_owned_mismatch(obs, &handle);
-            return Err((handle, err));
-        }
-
         let tx_gen = next_nonzero_gen(handle.generation);
-        desc.len.store(len, Ordering::Relaxed);
-        desc.owner_domain.store(to_domain, Ordering::Relaxed);
-        desc.pkey.store(to_pkey, Ordering::Relaxed);
-        desc.generation.store(tx_gen, Ordering::Relaxed);
-
-        // Single Release publication: no further reads or writes to `desc` occur after this line.
         let published = pack_ctrl(tx_gen, to_domain, to_pkey, STATE_IN_TRANSIT);
-        desc.ctrl.store(published, Ordering::Release);
+
+        if len == handle.len {
+            // Fast path: `desc.len` already holds `handle.len`, so transition directly
+            // from STATE_OWNED -> STATE_IN_TRANSIT in a SINGLE atomic CAS with zero
+            // pre-CAS mutation and zero intermediate STATE_TRANSITIONING store.
+            if let Err(obs) = desc.ctrl.compare_exchange(
+                expected,
+                published,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                let err = classify_owned_mismatch(obs, &handle);
+                return Err((handle, err));
+            }
+        } else {
+            let transitioning = pack_ctrl(
+                handle.generation,
+                handle.owner_domain,
+                handle.pkey,
+                STATE_TRANSITIONING,
+            );
+            // Acquire exclusive STATE_TRANSITIONING ownership via CAS BEFORE mutating
+            // `desc.len`, guaranteeing zero pre-CAS mutation on failure.
+            if let Err(obs) = desc.ctrl.compare_exchange(
+                expected,
+                transitioning,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                let err = classify_owned_mismatch(obs, &handle);
+                return Err((handle, err));
+            }
+            desc.len.store(len, Ordering::Relaxed);
+            // Single Release publication: no further reads or writes to `desc` occur after this.
+            desc.ctrl.store(published, Ordering::Release);
+        }
 
         Ok(ExchangePacket {
             slot: handle.slot,
@@ -794,6 +935,7 @@ impl<const N: usize> ExchangePool<N> {
     ///
     /// Rejects out-of-range slots, non-in-transit slots, stale/replayed generations, wrong
     /// recipient domains, tampered protection keys/lengths, and concurrent double-claims.
+    #[inline]
     pub fn claim(
         &self,
         packet: ExchangePacket,
@@ -838,14 +980,16 @@ impl<const N: usize> ExchangePool<N> {
             });
         }
 
-        let slot_len = desc.len.load(Ordering::Acquire);
+        // `desc.ctrl.load(Ordering::Acquire)` already synchronizes-with the sender's
+        // Release publication of `desc.len`, so a Relaxed load is strictly ordered.
+        let slot_len = desc.len.load(Ordering::Relaxed);
         if slot_len != packet.len {
             return Err(ExchangeError::LengthMismatch {
                 expected: slot_len,
                 actual: packet.len,
             });
         }
-        let phys_or_offset = desc.phys_or_offset.load(Ordering::Acquire);
+        let phys_or_offset = self.slot_offset(packet.slot);
 
         let expected_ctrl = pack_ctrl(cur_gen, expected_domain, cur_pkey, STATE_IN_TRANSIT);
         let desired_ctrl = pack_ctrl(cur_gen, expected_domain, cur_pkey, STATE_OWNED);
@@ -897,10 +1041,88 @@ impl<const N: usize> ExchangePool<N> {
     ///
     /// On any error (such as [`ExchangeError::WrongPool`]), no descriptor or freelist state is
     /// modified and the unconsumed `handle` is returned inside `Err((handle, err))`.
+    #[inline]
     pub fn try_release(
         &self,
         handle: ExchangeHandle,
     ) -> Result<(), (ExchangeHandle, ExchangeError)> {
+        let slot = self.release_slot_to_free(handle)?;
+        if (slot as usize) < 64 {
+            // Wait-free O(1) release into the 64-bit atomic bitset (single atomic OR).
+            self.fast_free_bits
+                .fetch_or(1u64 << slot, Ordering::Release);
+        } else {
+            self.push_freelist(slot);
+        }
+        Ok(())
+    }
+
+    /// Releases all `Some(handle)` entries in `handles`, returning fast slots (`< 64`) in a
+    /// single wait-free `fetch_or` and splicing any overflow slots (`>= 64`) onto the lock-free
+    /// freelist in a single CAS.
+    ///
+    /// Any handle failing validation is restored to its `handles[i]` entry untouched (zero leaks),
+    /// while all valid handles in the slice are recycled cleanly.
+    pub fn try_release_batch(
+        &self,
+        handles: &mut [Option<ExchangeHandle>],
+    ) -> Result<usize, (usize, ExchangeError)> {
+        let mut fast_mask = 0u64;
+        let mut head_slot = FREE_NONE;
+        let mut tail_slot = FREE_NONE;
+        let mut overflow_released = 0u16;
+        let mut released = 0usize;
+        let mut first_err: Option<ExchangeError> = None;
+
+        for entry in handles.iter_mut() {
+            let Some(handle) = entry.take() else {
+                continue;
+            };
+            match self.release_slot_to_free(handle) {
+                Ok(slot) => {
+                    if (slot as usize) < 64 {
+                        fast_mask |= 1u64 << slot;
+                    } else {
+                        if head_slot == FREE_NONE {
+                            head_slot = slot;
+                            tail_slot = slot;
+                        } else {
+                            self.slots[tail_slot as usize]
+                                .next_free
+                                .store(slot, Ordering::Relaxed);
+                            tail_slot = slot;
+                        }
+                        overflow_released += 1;
+                    }
+                    released += 1;
+                }
+                Err((returned, err)) => {
+                    *entry = Some(returned);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if fast_mask != 0 {
+            self.fast_free_bits.fetch_or(fast_mask, Ordering::Release);
+        }
+        if overflow_released > 0 {
+            self.push_freelist_chain(head_slot, tail_slot, overflow_released);
+        }
+
+        match first_err {
+            None => Ok(released),
+            Some(err) => Err((released, err)),
+        }
+    }
+
+    #[inline]
+    fn release_slot_to_free(
+        &self,
+        handle: ExchangeHandle,
+    ) -> Result<u16, (ExchangeHandle, ExchangeError)> {
         if handle.pool_id != self.pool_id {
             let err = ExchangeError::WrongPool {
                 expected: self.pool_id,
@@ -925,98 +1147,130 @@ impl<const N: usize> ExchangePool<N> {
             handle.pkey,
             STATE_OWNED,
         );
-        let transitioning = pack_ctrl(
-            handle.generation,
-            handle.owner_domain,
-            handle.pkey,
-            STATE_TRANSITIONING,
-        );
+        let next_gen = next_nonzero_gen(handle.generation);
+        let freed = pack_ctrl(next_gen, 0, 0, STATE_FREE);
 
-        // Acquire exclusive STATE_TRANSITIONING lock via CAS before clearing any metadata.
-        if let Err(obs) = desc.ctrl.compare_exchange(
-            expected,
-            transitioning,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        // Single atomic CAS directly from STATE_OWNED -> STATE_FREE. `ExchangeDescriptor::len`
+        // reports 0 for STATE_FREE and `init_claimed_slot` overwrites `desc.len` before next
+        // STATE_OWNED publication, eliminating the intermediate STATE_TRANSITIONING store.
+        if let Err(obs) =
+            desc.ctrl
+                .compare_exchange(expected, freed, Ordering::AcqRel, Ordering::Acquire)
+        {
             let err = classify_owned_mismatch(obs, &handle);
             return Err((handle, err));
         }
 
-        let next_gen = next_nonzero_gen(handle.generation);
-        desc.len.store(0, Ordering::Relaxed);
-        desc.owner_domain.store(0, Ordering::Relaxed);
-        desc.pkey.store(0, Ordering::Relaxed);
-        desc.generation.store(next_gen, Ordering::Relaxed);
-
-        // Publish STATE_FREE before making the slot visible in the lock-free freelist.
-        desc.ctrl
-            .store(pack_ctrl(next_gen, 0, 0, STATE_FREE), Ordering::Release);
-
-        self.live_count.fetch_sub(1, Ordering::Release);
-        self.push_freelist(handle.slot);
-        Ok(())
+        Ok(handle.slot)
     }
 
     #[inline]
     fn pop_freelist(&self) -> Option<u16> {
+        let mut head_packed = self.freelist_head.load(Ordering::Acquire);
         loop {
-            let head_packed = self.freelist_head.load(Ordering::Acquire);
             let head_slot = unpack_freelist_slot(head_packed);
             if head_slot == FREE_NONE {
                 return None;
             }
+            let free_len = unpack_freelist_len(head_packed);
             let tag = unpack_freelist_tag(head_packed);
             let next = self.slots[head_slot as usize]
                 .next_free
-                .load(Ordering::Acquire);
-            let new_packed = pack_freelist(tag.wrapping_add(1), next);
-            if self
-                .freelist_head
-                .compare_exchange_weak(head_packed, new_packed, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Some(head_slot);
+                .load(Ordering::Relaxed);
+            let new_packed =
+                pack_freelist(tag.wrapping_add(1), free_len.saturating_sub(1), next);
+            match self.freelist_head.compare_exchange_weak(
+                head_packed,
+                new_packed,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(head_slot),
+                Err(actual) => {
+                    head_packed = actual;
+                    core::hint::spin_loop();
+                }
             }
-            core::hint::spin_loop();
         }
     }
 
     #[inline]
     fn push_freelist(&self, slot: u16) {
-        let desc = &self.slots[slot as usize];
+        self.push_freelist_chain(slot, slot, 1);
+    }
+
+    #[inline]
+    fn push_freelist_chain(&self, head_chain: u16, tail_chain: u16, count: u16) {
+        let tail_desc = &self.slots[tail_chain as usize];
+        let mut head_packed = self.freelist_head.load(Ordering::Relaxed);
         loop {
-            let head_packed = self.freelist_head.load(Ordering::Acquire);
             let head_slot = unpack_freelist_slot(head_packed);
+            let free_len = unpack_freelist_len(head_packed);
             let tag = unpack_freelist_tag(head_packed);
-            desc.next_free.store(head_slot, Ordering::Release);
-            let new_packed = pack_freelist(tag.wrapping_add(1), slot);
-            if self
-                .freelist_head
-                .compare_exchange_weak(head_packed, new_packed, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return;
+            tail_desc.next_free.store(head_slot, Ordering::Relaxed);
+            let new_packed = pack_freelist(
+                tag.wrapping_add(1),
+                free_len.saturating_add(count),
+                head_chain,
+            );
+            match self.freelist_head.compare_exchange_weak(
+                head_packed,
+                new_packed,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => {
+                    head_packed = actual;
+                    core::hint::spin_loop();
+                }
             }
-            core::hint::spin_loop();
         }
     }
 
     #[inline]
     fn claim_virgin_slot(&self) -> Option<u16> {
+        let mut cur = self.bump_allocated.load(Ordering::Relaxed);
         loop {
-            let cur = self.bump_allocated.load(Ordering::Acquire);
             if (cur as usize) >= N {
                 return None;
             }
-            if self
-                .bump_allocated
-                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Some(cur as u16);
+            match self.bump_allocated.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(cur as u16),
+                Err(actual) => {
+                    cur = actual;
+                    core::hint::spin_loop();
+                }
             }
-            core::hint::spin_loop();
+        }
+    }
+
+    #[inline]
+    fn claim_virgin_slots(&self, max_count: usize) -> Option<(u16, usize)> {
+        let mut cur = self.bump_allocated.load(Ordering::Relaxed);
+        loop {
+            let cur_usize = cur as usize;
+            if cur_usize >= N {
+                return None;
+            }
+            let take = max_count.min(N - cur_usize);
+            match self.bump_allocated.compare_exchange_weak(
+                cur,
+                cur + take as u32,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some((cur as u16, take)),
+                Err(actual) => {
+                    cur = actual;
+                    core::hint::spin_loop();
+                }
+            }
         }
     }
 
@@ -1029,26 +1283,25 @@ impl<const N: usize> ExchangePool<N> {
         len: u32,
     ) -> ExchangeHandle {
         let desc = &self.slots[slot as usize];
-        let cur_ctrl = desc.ctrl.load(Ordering::Acquire);
+        // Caller exclusively owns `slot`, and the Acquire on `fast_free_bits.fetch_and` (or
+        // `pop_freelist`) already synchronized-with the prior owner's Release of STATE_FREE.
+        let cur_ctrl = desc.ctrl.load(Ordering::Relaxed);
         let (prev_gen, _, _, prev_state) = unpack_ctrl(cur_ctrl);
         debug_assert_eq!(prev_state, STATE_FREE);
 
         let new_gen = next_nonzero_gen(prev_gen);
         let phys_or_offset = self.slot_offset(slot);
 
-        desc.phys_or_offset.store(phys_or_offset, Ordering::Relaxed);
+        // `prev_gen == 0` iff this slot is virgin (`next_nonzero_gen` never wraps to 0).
+        if prev_gen == 0 {
+            desc.phys_or_offset.store(phys_or_offset, Ordering::Relaxed);
+        }
         desc.len.store(len, Ordering::Relaxed);
-        desc.owner_domain.store(domain, Ordering::Relaxed);
-        desc.pkey.store(pkey, Ordering::Relaxed);
-        desc.generation.store(new_gen, Ordering::Relaxed);
 
+        // Exclusive ownership of a STATE_FREE slot requires only a single Release store
+        // (no concurrent thread can transition a popped STATE_FREE descriptor).
         let desired = pack_ctrl(new_gen, domain, pkey, STATE_OWNED);
-        let swapped = desc
-            .ctrl
-            .compare_exchange(cur_ctrl, desired, Ordering::Release, Ordering::Acquire);
-        debug_assert!(swapped.is_ok(), "claimed free slot must transition cleanly");
-
-        self.live_count.fetch_add(1, Ordering::Relaxed);
+        desc.ctrl.store(desired, Ordering::Release);
 
         ExchangeHandle {
             pool_id: self.pool_id,
