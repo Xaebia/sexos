@@ -135,6 +135,12 @@ pub fn for_ask(ask: &Ask, pages: usize) -> Option<(Form, fn(String) -> Ask)> {
             (Field::choice("Language", &[("English (US)", "en-US"), ("English (UK)", "en-GB"), ("English (Australia)", "en-AU"), ("English (Canada)", "en-CA"), ("Other…", "other"), ("Don't check", "none")]), None),
             (Field::text("Language tag", "", "for example de-DE (needs its dictionary)"), Some((0, &[4]))),
         ], |f| if f.at(0) == 4 { f.text(1).to_string() } else { f.word(0).to_string() }), Ask::Language),
+        Ask::Comment(_) => (Form::new("New Comment", "Add", vec![
+            (Field::text("Comment", "", "Review note for the selection or word"), None),
+        ], |f| f.text(0).to_string()), Ask::Comment),
+        Ask::CommentEdit(_) => (Form::new("Edit Comment", "Save", vec![
+            (Field::text("Comment", "", "Updated text for the comment at the caret"), None),
+        ], |f| f.text(0).to_string()), Ask::CommentEdit),
         Ask::SaveAs(name) => {
             let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s).to_string();
             (Form::new("Export a Copy", "Export", vec![

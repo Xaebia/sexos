@@ -13,6 +13,8 @@ path = "src/main.rs"
 # layout, DOCX/ODT/RTF reading and writing, page rendering with vello_cpu.
 wordcraft-engine = { git = "https://github.com/storytold/wordcraft", rev = "a4b898f820eb28626865292fd037a155e4a07aef" }
 serde_json = "1"
+zip = { version = "3", default-features = false, features = ["deflate"] }
+roxmltree = "0.21"
 # craft-font-store's SHA-256: the unrolled rounds compile `rol $0xf` + `add %ebp,%edi`,
 # which holds WRPKRU (0f 01 ef) and makes the loader refuse the program. The compact
 # rounds do not (scripts/key_bytes.py). Only this program's build takes the feature.

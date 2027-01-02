@@ -1,0 +1,29 @@
+# Assuit DOCX tracked changes and comments round trip (megawave 6 P10, slice 4).
+# `assuit --docx-revisions-selftest` opens no window: it builds a .docx with tracked
+# insertions/deletions (including nested w:ins/w:del), w:rPrChange/w:pPrChange, multi-author
+# comments spanning paragraphs with XML special characters, round-trips it through WordCraft,
+# exercises add/edit/delete comment, accept-all, reject-all, and DoS/DTD rejection, and logs
+# `[assuit.docx.revisions.selftest] ok=1 ...` to the hardware boot log read by Spindle's `hw`.
+name = "pr-1732"
+about = "Assuit .docx tracked changes and comments round trip on the x17"
+proof = "P10"
+
+[[step]]
+send = "run assuit --docx-revisions-selftest"
+wait = 8
+expect = ['Asked for the program\.']
+forbid = ['(?i)panic', 'fault']
+
+[[step]]
+sleep = 3
+
+[[step]]
+send = "hw assuit.docx.revisions"
+wait = 6
+expect = ['\[assuit\.docx\.revisions\.selftest\] ok=1 ', 'ins=[1-9][0-9]* del=[1-9][0-9]* ', 'prop=[2-9][0-9]* cmt=[3-9][0-9]* ', 'esc=1 acc=1 rej=1 dos=1 b=[1-9][0-9]*']
+
+[[step]]
+send = "crashes"
+wait = 6
+expect = ['Nothing has crashed\.']
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'GENERAL PROTECTION', 'assuit']
