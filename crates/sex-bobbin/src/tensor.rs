@@ -159,9 +159,13 @@ impl ModelSpec {
         }
     }
 
-    /// GQA ratio (query heads per KV head).
+    /// GQA ratio (query heads per KV head), or 0 when `n_kv_heads` is 0.
     pub const fn gqa_group_size(&self) -> u32 {
-        self.n_heads / self.n_kv_heads
+        if self.n_kv_heads == 0 {
+            0
+        } else {
+            self.n_heads / self.n_kv_heads
+        }
     }
 
     /// Total quantized matrix parameters in one transformer layer (Q, K, V, O, Gate, Up, Down).
@@ -238,6 +242,9 @@ impl PagedKvLayout {
 
     /// Byte offset of `(layer, is_v, block_idx)` inside the unified KV pool.
     pub const fn block_offset(&self, model: &ModelSpec, layer: u32, is_v: bool, block_idx: u32) -> u64 {
+        if model.n_layers == 0 {
+            return 0;
+        }
         let per_layer_block = self.bytes_per_block / (model.n_layers as u64);
         let half = per_layer_block / 2;
         (block_idx as u64) * self.bytes_per_block
@@ -928,7 +935,37 @@ pub fn plan_sm86_tile(m: u32, n: u32, k: u32, quant: QuantFormat, limits: &Sm86L
             break;
         }
     }
-    best.expect("at least one SM86 tile candidate fits in GA104 SMEM")
+    if let Some(sched) = best {
+        return sched;
+    }
+    // Degenerate limits where no standard CTA candidate fits: return the smallest legal
+    // single-warp schedule instead of panicking.
+    let (bm, bn, bk, wm, wn, stages, est_regs) = (16, 8, 16, 1, 1, 1, 32);
+    let smem_bytes = (bm * (bk + 8) * 2 + bn * (bk + 8) * 2) * stages;
+    let threads_per_cta = wm * wn * 32;
+    TileSchedule {
+        m,
+        n,
+        k,
+        quant,
+        bm,
+        bn,
+        bk,
+        warps_m: wm,
+        warps_n: wn,
+        smem_stages: stages,
+        smem_bytes,
+        threads_per_cta,
+        grid: [n.div_ceil(bn).max(1), m.div_ceil(bm).max(1), 1],
+        k_tiles: k.div_ceil(bk).max(1),
+        hmma_per_warp_per_ktile: 1,
+        est_regs,
+        resident_warps: if limits.max_smem_per_sm == 0 || limits.max_threads_per_sm == 0 {
+            0
+        } else {
+            limits.resident_warps(est_regs, threads_per_cta, smem_bytes)
+        },
+    }
 }
 
 /// Lowers a [`TileSchedule`] into an assembled, scheduled, and verified SM86 tensor-core [`Kernel`].
@@ -950,7 +987,7 @@ pub fn emit_hmma_tile_kernel(plan: &TileSchedule) -> Kernel {
     //   R12..R13: 64-bit B global address
     //   R14..R15: 64-bit D global address
     //   R16..R19: prologue tid.x / ctaid.x / offset / stride(16) -> 128-bit LDG/LDS staging (4-aligned)
-    let mut raw: Vec<Instr> = Vec::new();
+    let mut raw: Vec<Instr> = Vec::with_capacity(48);
     let mut push = |op: Op| raw.push(Instr::new(op));
 
     // 1. Thread and CTA coordinates.
@@ -1007,13 +1044,13 @@ pub fn emit_hmma_tile_kernel(plan: &TileSchedule) -> Kernel {
     let regs = sched::reg_count(&code);
     // CUDA's tail: a branch to itself, then NOPs to 128 bytes, stall 0 with yield clear.
     let pad = sm86::Ctl { yield_: false, ..sm86::Ctl::fixed(0) };
-    for op in core::iter::once(Op::Bra { rel: -16 }).chain(core::iter::repeat(Op::Nop)) {
-        if matches!(op, Op::Nop) && code.len() % 8 == 0 {
-            break;
-        }
-        let mut i = Instr::new(op);
-        i.ctl = pad;
-        code.push(i);
+    let mut bra = Instr::new(Op::Bra { rel: -16 });
+    bra.ctl = pad;
+    code.push(bra);
+    while code.len() % 8 != 0 {
+        let mut nop = Instr::new(Op::Nop);
+        nop.ctl = pad;
+        code.push(nop);
     }
     let bytes = sm86::assemble(&code);
     Kernel {

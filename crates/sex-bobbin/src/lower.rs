@@ -15,6 +15,286 @@
 use alloc::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use alloc::vec::Vec;
 use core::cmp::Reverse;
+use core::iter::FromIterator;
+use core::ops::Index;
+
+/// Upper bound on direct-indexed SPIR-V ID table slots to prevent OOM from spoofed headers.
+const MAX_DENSE_IDS: usize = 65_536;
+
+#[inline]
+fn dense_cap(bound: u32, words_len: usize) -> usize {
+    (bound as usize)
+        .min(words_len.saturating_mul(2).max(256))
+        .min(MAX_DENSE_IDS)
+}
+
+/// Drop-in O(1) dense ID-indexed map with lazy growth and sorted `BTreeMap` overflow
+/// for sparse/out-of-range IDs. Preserves ascending ID iteration order.
+#[derive(Clone)]
+struct DenseIdMap<V> {
+    cap: usize,
+    dense: Vec<Option<(u32, V)>>,
+    overflow: BTreeMap<u32, V>,
+}
+
+enum DenseEntry<'a, V> {
+    Dense(&'a mut Option<(u32, V)>, u32),
+    Overflow(alloc::collections::btree_map::Entry<'a, u32, V>),
+}
+
+impl<'a, V: Default> DenseEntry<'a, V> {
+    #[inline]
+    fn or_default(self) -> &'a mut V {
+        match self {
+            DenseEntry::Dense(slot, id) => {
+                let (_, v) = slot.get_or_insert_with(|| (id, V::default()));
+                v
+            }
+            DenseEntry::Overflow(e) => e.or_default(),
+        }
+    }
+}
+
+impl<V> DenseIdMap<V> {
+    #[inline]
+    fn with_cap(cap: usize) -> Self {
+        Self { cap, dense: Vec::new(), overflow: BTreeMap::new() }
+    }
+
+    #[inline]
+    fn ensure_slot(&mut self, id: u32) -> bool {
+        let idx = id as usize;
+        if idx >= self.cap {
+            return false;
+        }
+        if idx >= self.dense.len() {
+            let need = idx + 1;
+            let grow = need.next_power_of_two().min(self.cap).max(need);
+            self.dense.resize_with(grow, || None);
+        }
+        true
+    }
+
+    #[inline]
+    fn get(&self, id: &u32) -> Option<&V> {
+        let idx = *id as usize;
+        if idx < self.dense.len() {
+            return self.dense[idx].as_ref().map(|(_, v)| v);
+        }
+        if idx >= self.cap {
+            return self.overflow.get(id);
+        }
+        None
+    }
+
+    #[inline]
+    fn contains_key(&self, id: &u32) -> bool {
+        self.get(id).is_some()
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u32, value: V) -> Option<V> {
+        if self.ensure_slot(id) {
+            self.dense[id as usize].replace((id, value)).map(|(_, old)| old)
+        } else {
+            self.overflow.insert(id, value)
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, id: &u32) -> Option<V> {
+        let idx = *id as usize;
+        if idx < self.dense.len() {
+            self.dense[idx].take().map(|(_, old)| old)
+        } else if idx >= self.cap {
+            self.overflow.remove(id)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn entry(&mut self, id: u32) -> DenseEntry<'_, V> {
+        if self.ensure_slot(id) {
+            DenseEntry::Dense(&mut self.dense[id as usize], id)
+        } else {
+            DenseEntry::Overflow(self.overflow.entry(id))
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = (&u32, &V)> {
+        self.dense
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|(k, v)| (k, v)))
+            .chain(self.overflow.iter())
+    }
+
+    #[inline]
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.dense
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|(_, v)| v))
+            .chain(self.overflow.values())
+    }
+
+    #[inline]
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.dense
+            .iter_mut()
+            .filter_map(|slot| slot.as_mut().map(|(_, v)| v))
+            .chain(self.overflow.values_mut())
+    }
+}
+
+impl Index<&u32> for DenseIdMap<u32> {
+    type Output = u32;
+    #[inline]
+    fn index(&self, key: &u32) -> &u32 {
+        static ZERO: u32 = 0;
+        self.get(key).unwrap_or(&ZERO)
+    }
+}
+
+/// Drop-in dense bitset for SPIR-V IDs with lazy growth and `BTreeSet` overflow.
+#[derive(Clone)]
+struct DenseIdSet {
+    cap: usize,
+    words: Vec<u64>,
+    overflow: BTreeSet<u32>,
+}
+
+impl DenseIdSet {
+    #[inline]
+    fn with_cap(cap: usize) -> Self {
+        Self { cap, words: Vec::new(), overflow: BTreeSet::new() }
+    }
+
+    #[inline]
+    fn contains(&self, id: &u32) -> bool {
+        let idx = *id as usize;
+        if idx < self.cap {
+            let w = idx >> 6;
+            if w < self.words.len() {
+                (self.words[w] & (1u64 << (idx & 63))) != 0
+            } else {
+                false
+            }
+        } else {
+            self.overflow.contains(id)
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u32) -> bool {
+        let idx = id as usize;
+        if idx < self.cap {
+            let w = idx >> 6;
+            if w >= self.words.len() {
+                self.words.resize(w + 1, 0);
+            }
+            let bit = 1u64 << (idx & 63);
+            let was = (self.words[w] & bit) != 0;
+            self.words[w] |= bit;
+            !was
+        } else {
+            self.overflow.insert(id)
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, id: &u32) -> bool {
+        let idx = *id as usize;
+        if idx < self.cap {
+            let w = idx >> 6;
+            if w < self.words.len() {
+                let bit = 1u64 << (idx & 63);
+                let was = (self.words[w] & bit) != 0;
+                self.words[w] &= !bit;
+                was
+            } else {
+                false
+            }
+        } else {
+            self.overflow.remove(id)
+        }
+    }
+}
+
+impl FromIterator<u32> for DenseIdSet {
+    fn from_iter<I: IntoIterator<Item = u32>>(iter: I) -> Self {
+        let mut s = Self::with_cap(1024);
+        for id in iter {
+            s.insert(id);
+        }
+        s
+    }
+}
+
+/// Compact bitset over virtual predicates (`0..VP_USER_MAX` plus fixed `0xfff0..=0xffff`).
+struct PredReadSet {
+    user: Vec<u64>,
+    high: u16,
+}
+
+impl PredReadSet {
+    fn new() -> Self {
+        Self { user: Vec::new(), high: 0 }
+    }
+    #[inline]
+    fn clear(&mut self) {
+        self.user.fill(0);
+        self.high = 0;
+    }
+    #[inline]
+    fn set(&mut self, p: Pred) {
+        if p >= VP_USER_MAX {
+            self.high |= 1u16 << (p - VP_USER_MAX);
+        } else {
+            let idx = p as usize;
+            let w = idx >> 6;
+            if w >= self.user.len() {
+                self.user.resize(w + 1, 0);
+            }
+            self.user[w] |= 1u64 << (idx & 63);
+        }
+    }
+    #[inline]
+    fn get(&self, p: Pred) -> bool {
+        if p >= VP_USER_MAX {
+            (self.high & (1u16 << (p - VP_USER_MAX))) != 0
+        } else {
+            let idx = p as usize;
+            let w = idx >> 6;
+            w < self.user.len() && (self.user[w] & (1u64 << (idx & 63))) != 0
+        }
+    }
+}
+
+/// Flat O(1) label-boundary mask for instruction positions `0..len`.
+#[inline]
+fn label_mask(len: usize, label_at: &DenseIdMap<usize>) -> Vec<bool> {
+    let mut mask = alloc::vec![false; len];
+    for &at in label_at.values() {
+        if at < len {
+            mask[at] = true;
+        }
+    }
+    mask
+}
+
+/// Prefix sum over a `label_mask` so range queries `has_label(a, b)` are O(1).
+#[inline]
+fn label_prefix(labels: &[bool]) -> Vec<u32> {
+    let mut pref = Vec::with_capacity(labels.len() + 1);
+    pref.push(0);
+    let mut acc = 0u32;
+    for &b in labels {
+        acc += b as u32;
+        pref.push(acc);
+    }
+    pref
+}
 
 use crate::inline::{Funcs, Inliner, REGION_MERGE};
 use crate::abi;
@@ -239,7 +519,7 @@ struct Decos {
 
 struct Lower {
     /// Matrix types; in `tys` they are arrays of their columns.
-    matrices: BTreeSet<u32>,
+    matrices: DenseIdSet,
     /// Bytes between the columns of a struct's matrix member.
     matrix_strides: BTreeMap<(u32, u32), u32>,
     stage: Stage,
@@ -252,12 +532,12 @@ struct Lower {
     next_reads: Option<Vec<u16>>,
     /// Members of an output block that are built-ins: (type, member) -> built-in.
     member_builtin: BTreeMap<(u32, u32), u32>,
-    tys: BTreeMap<u32, Ty>,
-    consts: BTreeMap<u32, u32>,
-    decos: BTreeMap<u32, Decos>,
+    tys: DenseIdMap<Ty>,
+    consts: DenseIdMap<u32>,
+    decos: DenseIdMap<Decos>,
     member_offsets: BTreeMap<(u32, u32), u32>,
-    vars: BTreeMap<u32, (u32, u32)>, // id -> (pointee type, storage class)
-    vals: BTreeMap<u32, Val>,
+    vars: DenseIdMap<(u32, u32)>, // id -> (pointee type, storage class)
+    vals: DenseIdMap<Val>,
     glsl: Option<u32>,
     local: [u32; 3],
     code: Vec<VInstr>,
@@ -265,26 +545,26 @@ struct Lower {
     widths: Vec<u8>,
     next_pred: Pred,
     pred: Option<(Pred, bool)>,
-    label_pred: BTreeMap<u32, Option<(Pred, bool)>>,
+    label_pred: DenseIdMap<Option<(Pred, bool)>>,
     pending_merge: Option<u32>,
     /// Where an `if`'s arms meet with phis that no arm has written yet.
-    fresh_phis: BTreeSet<u32>,
+    fresh_phis: DenseIdSet,
     /// Root-table offset of each storage buffer's 64-bit base address.
     bases: BTreeMap<u32, u16>,
     builtin_cache: BTreeMap<(u32, u32), VReg>,
     push_bytes: u32,
     /// Registers of function-local variables, one per component.
-    fvars: BTreeMap<u32, Vec<VReg>>,
+    fvars: DenseIdMap<Vec<VReg>>,
     depth: u32,
     /// Workgroup (shared) arrays: id -> byte offset; and the bytes used.
-    shared: BTreeMap<u32, u32>,
+    shared: DenseIdMap<u32>,
     shared_bytes: u32,
     /// Local memory per thread taken by function-local arrays (spills go above).
     local_arr_bytes: u32,
     barriers: u32,
-    array_len: BTreeMap<u32, u32>,
+    array_len: DenseIdMap<u32>,
     /// Code position of each label, and the loops as (first, last) code positions.
-    label_at: BTreeMap<u32, usize>,
+    label_at: DenseIdMap<usize>,
     loops: Vec<(usize, usize)>,
     loop_depth: u32,
     /// Open loops and regions entered under an `if`: inside them some lanes are missing.
@@ -300,8 +580,8 @@ struct Lower {
     unroll: u32,
     long_if: usize,
     /// Ids decorated NoContraction (`precise`), and the values they became: no FMA.
-    no_contract: BTreeSet<u32>,
-    precise: BTreeSet<u32>,
+    no_contract: DenseIdSet,
+    precise: DenseIdSet,
     /// Values made as `r + k` (k a constant), so `buf[i + k]` can share `buf[i]`'s
     /// address and put `k * stride` in the load's displacement.
     sums: BTreeMap<VReg, (VReg, u32)>,
@@ -309,18 +589,18 @@ struct Lower {
     /// stride, predicate).
     addr_cache: BTreeMap<(u32, VReg, u32, Option<(Pred, bool)>), u32>,
     /// Boolean constants, and each OpPhi's value (made by the first edge into its block).
-    bconsts: BTreeMap<u32, bool>,
-    phi_vals: BTreeMap<u32, Val>,
+    bconsts: DenseIdMap<bool>,
+    phi_vals: DenseIdMap<Val>,
     /// Vector constants: their component ids.
-    cconsts: BTreeMap<u32, Vec<u32>>,
+    cconsts: DenseIdMap<Vec<u32>>,
     /// 64-bit integer constants: (low word, high word).
-    consts64: BTreeMap<u32, (u32, u32)>,
+    consts64: DenseIdMap<(u32, u32)>,
     /// Buffer addresses as (adjacent register pair, displacement); see `addr_of`.
-    addrs: BTreeMap<u32, (VReg, i32)>,
+    addrs: DenseIdMap<(VReg, i32)>,
     /// Each vector type's component type.
-    elem_ty: BTreeMap<u32, u32>,
+    elem_ty: DenseIdMap<u32>,
     /// Result type of each id (from instructions whose first operand is a type).
-    id_ty: BTreeMap<u32, u32>,
+    id_ty: DenseIdMap<u32>,
     /// Texture and sampler pairs met so far, and the next free root-table slot.
     pairs: Vec<ImagePair>,
     next_slot: u32,
@@ -1329,9 +1609,15 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
     let named = crate::rays::cores(words)?;
     let words = named.as_deref().unwrap_or(words);
     let without_rays = crate::rays::link(words, opts.ray_cores)?;
-    let m = Module::parse(without_rays.as_deref().unwrap_or(words))?;
+    let src_words = without_rays.as_deref().unwrap_or(words);
+    let m = Module::parse(src_words)?;
+    // Guard against huge spoofed `bound` overflowing `Inliner::next_id` arithmetic.
+    if m.bound > 0xffff_0000 {
+        return Err(Error::BadId(m.bound));
+    }
+    let cap = dense_cap(m.bound, src_words.len());
     let mut l = Lower {
-        matrices: BTreeSet::new(),
+        matrices: DenseIdSet::with_cap(cap),
         matrix_strides: BTreeMap::new(),
         stage: Stage::Compute,
         io: Io::default(),
@@ -1339,51 +1625,51 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
         outs: Vec::new(),
         next_reads: linked.flatten().map(<[u16]>::to_vec),
         member_builtin: BTreeMap::new(),
-        tys: BTreeMap::new(),
-        consts: BTreeMap::new(),
-        decos: BTreeMap::new(),
+        tys: DenseIdMap::with_cap(cap),
+        consts: DenseIdMap::with_cap(cap),
+        decos: DenseIdMap::with_cap(cap),
         member_offsets: BTreeMap::new(),
-        vars: BTreeMap::new(),
-        vals: BTreeMap::new(),
+        vars: DenseIdMap::with_cap(cap),
+        vals: DenseIdMap::with_cap(cap),
         glsl: None,
         local: [1, 1, 1],
-        code: Vec::new(),
+        code: Vec::with_capacity(src_words.len()),
         next_val: 0,
-        widths: Vec::new(),
+        widths: Vec::with_capacity(src_words.len()),
         next_pred: 0,
         pred: None,
-        label_pred: BTreeMap::new(),
+        label_pred: DenseIdMap::with_cap(cap),
         pending_merge: None,
-        fresh_phis: BTreeSet::new(),
-        shared: BTreeMap::new(),
+        fresh_phis: DenseIdSet::with_cap(cap),
+        shared: DenseIdMap::with_cap(cap),
         shared_bytes: 0,
         local_arr_bytes: 0,
         barriers: 0,
-        array_len: BTreeMap::new(),
-        label_at: BTreeMap::new(),
+        array_len: DenseIdMap::with_cap(cap),
+        label_at: DenseIdMap::with_cap(cap),
         loops: Vec::new(),
         loop_depth: 0,
         entered_by_some: 0,
         bases: BTreeMap::new(),
         builtin_cache: BTreeMap::new(),
         push_bytes: 0,
-        fvars: BTreeMap::new(),
+        fvars: DenseIdMap::with_cap(cap),
         depth: 0,
         known: BTreeMap::new(),
         signed_zeros: false,
         unroll: opts.tuning.map_or(UNROLL_TRIPS, |t| t.unroll as u32),
         long_if: opts.tuning.map_or(LONG_IF, |t| t.long_if) as usize,
-        no_contract: BTreeSet::new(),
-        precise: BTreeSet::new(),
+        no_contract: DenseIdSet::with_cap(cap),
+        precise: DenseIdSet::with_cap(cap),
         sums: BTreeMap::new(),
         addr_cache: BTreeMap::new(),
-        bconsts: BTreeMap::new(),
-        phi_vals: BTreeMap::new(),
-        cconsts: BTreeMap::new(),
-        consts64: BTreeMap::new(),
-        addrs: BTreeMap::new(),
-        elem_ty: BTreeMap::new(),
-        id_ty: BTreeMap::new(),
+        bconsts: DenseIdMap::with_cap(cap),
+        phi_vals: DenseIdMap::with_cap(cap),
+        cconsts: DenseIdMap::with_cap(cap),
+        consts64: DenseIdMap::with_cap(cap),
+        addrs: DenseIdMap::with_cap(cap),
+        elem_ty: DenseIdMap::with_cap(cap),
+        id_ty: DenseIdMap::with_cap(cap),
         pairs: Vec::new(),
         next_slot: 0,
         trace_in: [VRZ; 8],
@@ -1434,8 +1720,9 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
                 }
             }
             op::EXT_INST_IMPORT => {
+                let id = arg(0)?;
                 if crate::spirv::string_words("GLSL.std.450").as_slice() == &a[1..] {
-                    l.glsl = Some(arg(0)?);
+                    l.glsl = Some(id);
                 }
             }
             op::DECORATE => {
@@ -1499,8 +1786,9 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
                 l.matrices.insert(arg(0)?);
             }
             op::TYPE_STRUCT => {
+                let sid = arg(0)?;
                 for (k, &m) in a[1..].iter().enumerate() {
-                    let Some(&stride) = l.matrix_strides.get(&(a[0], k as u32)) else { continue };
+                    let Some(&stride) = l.matrix_strides.get(&(sid, k as u32)) else { continue };
                     let mut t = m;
                     while let (false, Some(Ty::Array { elem })) = (l.matrices.contains(&t), l.tys.get(&t)) {
                         t = *elem;
@@ -1510,7 +1798,7 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
                         return Err(Error::Shape("one matrix type with two strides"));
                     }
                 }
-                l.tys.insert(arg(0)?, Ty::Struct { members: a[1..].to_vec() });
+                l.tys.insert(sid, Ty::Struct { members: a[1..].to_vec() });
             }
             op::TYPE_POINTER => {
                 l.tys.insert(arg(0)?, Ty::Ptr { pointee: arg(2)?, class: arg(1)? });
@@ -1550,7 +1838,8 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
                 _ => return Err(Error::Shape("OpConstantNull of this type")),
             },
             op::CONSTANT_COMPOSITE => {
-                l.cconsts.insert(arg(1)?, a[2..].to_vec());
+                let id = arg(1)?;
+                l.cconsts.insert(id, a[2..].to_vec());
             }
             op::VARIABLE => {
                 let ty = arg(0)?;
@@ -1664,7 +1953,9 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
                 };
                 l.scalar32(elem)?;
                 l.shared.insert(id, l.shared_bytes);
-                l.shared_bytes = (l.shared_bytes + 4 * n + 15) & !15;
+                let size = n.checked_mul(4).and_then(|b| b.checked_add(15)).map(|b| b & !15)
+                    .ok_or(Error::Shape("shared memory overflow"))?;
+                l.shared_bytes = l.shared_bytes.checked_add(size).ok_or(Error::Shape("shared memory overflow"))?;
                 l.vals.insert(id, Val::SharedArr { var: id });
             }
             _ => return Err(Error::Shape("unsupported variable storage class")),
@@ -1743,10 +2034,12 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
     // latency cost Zebra and ray queries 2 to 3% (x17 v640), so the orders that save
     // registers first are tried only when that choice spills, parks conditions in
     // registers, or stays under half the warps, and kept only when they help with it.
-    let threads: u32 = l.local.iter().product();
+    let threads: u32 = l
+        .local
+        .iter()
+        .try_fold(1u32, |acc, &x| acc.checked_mul(x))
+        .ok_or(Error::Shape("local size overflow"))?;
     let has_loops = !l.loops.is_empty();
-    // The first `LATENCY_FIRST` schedule for latency alone.
-    const LATENCY_FIRST: usize = 4;
     let mut configs: Vec<(bool, bool, bool, Reorder)> = alloc::vec![
         (true, true, true, Reorder::Latency),
         (true, false, true, Reorder::Latency),
@@ -1760,7 +2053,7 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
     if has_loops {
         configs.push((false, false, false, Reorder::None));
     }
-    let mut tried = Vec::new();
+    let mut tried = Vec::with_capacity(configs.len());
     let vars: BTreeSet<u32> = l.fvars.values().flatten().map(|r| r.0).chain(l.phi_vals.values().flat_map(|v| match v {
         Val::R(r) => alloc::vec![r.0],
         Val::Vec { n, r } => r[..*n as usize].iter().map(|r| r.0).collect(),
@@ -1770,23 +2063,99 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
         configs = alloc::vec![(true, t.hoist_ifs, t.join_arms, Reorder::Latency)];
     }
     let light = opts.tuning.is_some_and(|t| t.light);
+    // Cache post-hoist/CSE/DCE lowering keyed by (hoist, predicated) so `arms=true/false`
+    // and no-op `hoist_invariants` do not repeat expensive IR passes.
+    type Prep = (Vec<VInstr>, DenseIdMap<usize>, Vec<(usize, usize)>, bool);
+    let mut prep_hoist_pred: Option<Prep> = None;
+    let mut prep_hoist_nopred: Option<Prep> = None;
+    let mut prep_nohoist: Option<Prep> = None;
+    // Track (prep_key, reorder_arms_is_distinct) to skip identical Latency reorders.
+    let mut ran_latency_masks: Vec<(u8, bool)> = Vec::new();
+    let mut quick_decided = false;
+    let mut ran_fallback = false;
     let mut quick = 0;
-    for (n, (hoist, predicated, arms, mode)) in configs.into_iter().enumerate() {
-        if n == LATENCY_FIRST {
+    let run_prep = |base_code: &[VInstr], base_labels: &DenseIdMap<usize>, base_loops: &[(usize, usize)], base_precise: &DenseIdSet, hoist: bool, predicated: bool| -> Prep {
+        let mut code = base_code.to_vec();
+        let mut label_at = base_labels.clone();
+        let mut loops = base_loops.to_vec();
+        let moved = if hoist {
+            hoist_invariants(&mut code, l.widths.len(), &mut label_at, &mut loops, predicated, light)
+        } else {
+            false
+        };
+        // Work hoisted from different blocks now shares one: the same constants and
+        // offsets made in each `if` arm become one.
+        common_subexpressions(&mut code, l.widths.len(), &label_at, &mut base_precise.clone());
+        dead_code(&mut code, l.widths.len(), &label_at);
+        (code, label_at, loops, moved)
+    };
+    let all_labels_are_targets = |code: &[VInstr], label_at: &DenseIdMap<usize>| -> bool {
+        let all = label_mask(code.len(), label_at);
+        let mut tgts = alloc::vec![false; code.len()];
+        for vi in code {
+            if let Some(t) = vi.target {
+                if let Some(&at) = label_at.get(&t) {
+                    if at < code.len() {
+                        tgts[at] = true;
+                    }
+                }
+            }
+        }
+        all == tgts
+    };
+    for (hoist, predicated, arms, mode) in configs {
+        if !quick_decided && !matches!(mode, Reorder::Latency) {
+            quick_decided = true;
             quick = latency_pick(&tried);
             let (spilled, warps, demoted, ..) = tried[quick];
             if spilled == 0 && demoted == 0 && warps >= MIN_RESIDENT_WARPS {
                 break;
             }
+            ran_fallback = true;
         }
-        let (mut code, mut label_at, mut loops) = (l.code.clone(), l.label_at.clone(), l.loops.clone());
-        if hoist {
-            hoist_invariants(&mut code, l.widths.len(), &mut label_at, &mut loops, predicated, light);
+        let prep_key: u8 = if !hoist {
+            2
+        } else if predicated && has_loops {
+            0
+        } else {
+            1
+        };
+        let (canonical_key, base_code, base_labels, base_loops) = match prep_key {
+            0 => {
+                let p = prep_hoist_pred.get_or_insert_with(|| {
+                    run_prep(&l.code, &l.label_at, &l.loops, &l.precise, true, true)
+                });
+                (0u8, &p.0, &p.1, &p.2)
+            }
+            1 => {
+                let can_reuse = has_loops && prep_hoist_pred.as_ref().is_some_and(|p| !p.3);
+                if can_reuse {
+                    let p = prep_hoist_pred.get_or_insert_with(|| {
+                        run_prep(&l.code, &l.label_at, &l.loops, &l.precise, true, true)
+                    });
+                    (0u8, &p.0, &p.1, &p.2)
+                } else {
+                    let p = prep_hoist_nopred.get_or_insert_with(|| {
+                        run_prep(&l.code, &l.label_at, &l.loops, &l.precise, true, false)
+                    });
+                    (1u8, &p.0, &p.1, &p.2)
+                }
+            }
+            _ => {
+                let p = prep_nohoist.get_or_insert_with(|| {
+                    run_prep(&l.code, &l.label_at, &l.loops, &l.precise, false, false)
+                });
+                (2u8, &p.0, &p.1, &p.2)
+            }
+        };
+        if matches!(mode, Reorder::Latency) {
+            let eff_arms = if all_labels_are_targets(base_code, base_labels) { true } else { arms };
+            if ran_latency_masks.contains(&(canonical_key, eff_arms)) {
+                continue;
+            }
+            ran_latency_masks.push((canonical_key, eff_arms));
         }
-        // Work hoisted from different blocks now shares one: the same constants and
-        // offsets made in each `if` arm become one.
-        common_subexpressions(&mut code, l.widths.len(), &label_at, &mut l.precise.clone());
-        dead_code(&mut code, l.widths.len(), &label_at);
+        let (mut code, mut label_at, mut loops) = (base_code.clone(), base_labels.clone(), base_loops.clone());
         match mode {
             Reorder::Latency => reorder_virtual(&mut code, &label_at, &loops, arms, load_latency, None),
             Reorder::Pressure(reg_limit) => reorder_virtual(&mut code, &label_at, &loops, arms, load_latency, Some(reg_limit)),
@@ -1816,13 +2185,16 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
         let ops = code.iter().filter(|vi| !matches!(vi.op, OpR::Nop)).count();
         tried.push((slots * 4, resident_warps(regs, threads, l.shared_bytes), demoted, regs, ops, code, label_at, out));
     }
+    if !quick_decided {
+        quick = latency_pick(&tried);
+    }
     let tight = (0..tried.len())
         .min_by_key(|&i| (tried[i].0, core::cmp::Reverse(tried[i].1), tried[i].2, tried[i].3, tried[i].4, i))
         .unwrap_or(0);
     // Less spilling, a quarter more warps, or 5% fewer instructions.
     let (t, q) = (&tried[tight], &tried[quick]);
     let helps = t.0 < q.0 || t.0 == q.0 && (t.1 * 4 >= q.1 * 5 || t.2 < q.2 && t.4 * 20 <= q.4 * 19 && t.1 >= q.1);
-    let pick = if helps && tried.len() > LATENCY_FIRST { tight } else { quick };
+    let pick = if helps && ran_fallback { tight } else { quick };
     let (local_bytes, _, _, regs, _, vcode, label_at, mut code) = tried.swap_remove(pick);
     l.code = vcode;
     l.label_at = label_at;
@@ -2034,7 +2406,9 @@ fn stage_output(l: &mut Lower, id: u32, ty: u32) -> Result<(), Error> {
 /// Hands the outputs over and ends the shader, for the lanes of `pred`.
 fn end_shader(l: &mut Lower, pred: Option<(Pred, bool)>) -> Result<(), Error> {
     let written = |l: &Lower, var: u32| {
-        let regs = &l.fvars[&var];
+        let Some(regs) = l.fvars.get(&var) else {
+            return false;
+        };
         l.code.iter().any(|vi| {
             let mut hit = false;
             vi.op.regs(&mut |r: VReg, def, _| hit |= def && regs.contains(&r));
@@ -2062,7 +2436,7 @@ fn end_shader(l: &mut Lower, pred: Option<(Pred, bool)>) -> Result<(), Error> {
         if words == 0 {
             continue;
         }
-        let regs = l.fvars[&var].clone();
+        let regs = l.fvars.get(&var).cloned().ok_or(Error::BadId(var))?;
         let quad = l.val(4);
         for k in 0..4 {
             let s = regs.get(k as usize).copied().filter(|_| set).unwrap_or(VRZ);
@@ -2097,19 +2471,19 @@ fn end_shader(l: &mut Lower, pred: Option<(Pred, bool)>) -> Result<(), Error> {
 /// one predicate in one block with no store between: one LDG.E.128 into four
 /// consecutive registers, whose readers then read those.
 fn vector_loads(l: &mut Lower) {
-    let labels: BTreeSet<usize> = l.label_at.values().copied().collect();
+    let labels = label_mask(l.code.len(), &l.label_at);
     let (defs, _, wide) = def_counts(&l.code, l.widths.len());
     let zeros = known_zeros(&l.code, l.widths.len());
     let aligned = |a: VReg| a.1 == 0 && zeros[a.0 as usize] >= 4;
+    let mut rename: Vec<Option<VReg>> = Vec::new();
     let mut start = 0;
     while start < l.code.len() {
         let mut end = start + 1;
-        while end < l.code.len() && !labels.contains(&end) && !sched::pinned_op(&l.code[end].op) {
+        while end < l.code.len() && !labels[end] && !sched::pinned_op(&l.code[end].op) {
             end += 1;
         }
         // (address, predicate) -> [(position, offset, destination)]
         let mut groups: BTreeMap<(u32, Option<(Pred, bool)>), Vec<(usize, i32, VReg)>> = BTreeMap::new();
-        let mut renames: Vec<(u32, u32)> = Vec::new();
         for i in start..end {
             match l.code[i].op {
                 OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync | OpR::Membar { .. } | OpR::CctlIvall | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } | OpR::Atoms { .. } | OpR::AtomsCas { .. } | OpR::Sust { .. } | OpR::Suatom { .. } => groups.clear(),
@@ -2125,18 +2499,14 @@ fn vector_loads(l: &mut Lower) {
                         let v = l.val(4);
                         let pred = l.code[first].pred;
                         l.code[first] = VInstr { pred, op: OpR::Ldg { d: (v, 0), addr, off: base, mem: Mem::B128 }, target: None };
+                        if rename.len() < l.widths.len() {
+                            rename.resize(l.widths.len(), None);
+                        }
                         for (k, e) in quad.iter().enumerate() {
                             if e.0 != first {
                                 l.code[e.0] = VInstr { pred: None, op: OpR::Nop, target: None };
                             }
-                            renames.push((e.2 .0, k as u32));
-                            let _ = v;
-                        }
-                        let nv = v;
-                        for (src, k) in renames.drain(..) {
-                            for vi in l.code.iter_mut() {
-                                vi.op = vi.op.map(|r: VReg| if r.0 == src && r != VRZ { (nv, k as u8) } else { r });
-                            }
+                            rename[e.2 .0 as usize] = Some((v, k as u8));
                         }
                         g.retain(|e| !quad.iter().any(|q| q.0 == e.0));
                     }
@@ -2145,6 +2515,18 @@ fn vector_loads(l: &mut Lower) {
             }
         }
         start = end;
+    }
+    if !rename.is_empty() {
+        for vi in l.code.iter_mut() {
+            vi.op = vi.op.map(|r: VReg| {
+                if r != VRZ {
+                    if let Some(Some(dst)) = rename.get(r.0 as usize) {
+                        return *dst;
+                    }
+                }
+                r
+            });
+        }
     }
 }
 
@@ -3864,7 +4246,7 @@ fn scan_with_fn<F: Fn(usize) -> usize>(
             let align = if w >= 2 { w.min(4) } else { 1 };
             let r = free.find_aligned(w, align).ok_or(Error::Shape(OUT_OF_REGS))?;
             free.mark_used(r, w);
-            let (a, b) = ranges[v].unwrap();
+            let Some((a, b)) = ranges[v] else { continue };
             let expire_pc = b.max(a.saturating_add(1));
             let packed = ((expire_pc as u64) << 24) | ((r as u64) << 12) | (w as u64);
             expire.push(Reverse(packed));
@@ -3894,7 +4276,7 @@ const MIN_RESIDENT_WARPS: u32 = 24;
 
 /// One lowering of a kernel: bytes spilled, resident warps, conditions kept in registers,
 /// registers, instructions, and the code itself.
-type Tried = (u32, u32, u32, u32, usize, Vec<VInstr>, BTreeMap<u32, usize>, Vec<Instr>);
+type Tried = (u32, u32, u32, u32, usize, Vec<VInstr>, DenseIdMap<usize>, Vec<Instr>);
 
 /// The first of `tried` that spills least and leaves enough warps resident.
 fn latency_pick(tried: &[Tried]) -> usize {
@@ -3908,7 +4290,7 @@ fn latency_pick(tried: &[Tried]) -> usize {
 /// between branch targets and control flow, so positions of labels and loops stay.
 fn reorder_virtual(
     code: &mut [VInstr],
-    label_at: &BTreeMap<u32, usize>,
+    label_at: &DenseIdMap<usize>,
     loops: &[(usize, usize)],
     arms: bool,
     load_latency: u32,
@@ -3917,10 +4299,20 @@ fn reorder_virtual(
     // With `arms`, only branch targets split blocks: an `if`'s arms are predicated
     // straight-line code, so their loads can issue together (the dependences already
     // treat a predicated write as keeping the old value).
-    let labels: BTreeSet<usize> = if arms {
-        code.iter().filter_map(|vi| vi.target).filter_map(|t| label_at.get(&t).copied()).collect()
+    let labels: Vec<bool> = if arms {
+        let mut m = alloc::vec![false; code.len()];
+        for vi in code.iter() {
+            if let Some(t) = vi.target {
+                if let Some(&at) = label_at.get(&t) {
+                    if at < code.len() {
+                        m[at] = true;
+                    }
+                }
+            }
+        }
+        m
     } else {
-        label_at.values().copied().collect()
+        label_mask(code.len(), label_at)
     };
     let key = |r: VReg, k: u8| (r.0 as u64) << 8 | (r.1 + k) as u64;
 
@@ -3980,7 +4372,7 @@ fn reorder_virtual(
             while idx < r_ev.len() && r_ev[idx].0 == k {
                 let pc = r_ev[idx].1;
                 if r_ev[idx].2 {
-                    if r_read_pcs.len() as u32 == read_off || *r_read_pcs.last().unwrap() != pc {
+                    if r_read_pcs.len() as u32 == read_off || r_read_pcs.last().copied() != Some(pc) {
                         r_read_pcs.push(pc);
                     }
                     last_read = pc as usize;
@@ -4015,7 +4407,7 @@ fn reorder_virtual(
             continue;
         }
         let mut end = start + 1;
-        while end < code.len() && !sched::pinned_op(&code[end].op) && !labels.contains(&end) {
+        while end < code.len() && !sched::pinned_op(&code[end].op) && !labels[end] {
             end += 1;
         }
         if end - start < 2 {
@@ -4126,8 +4518,8 @@ fn reorder_virtual(
 /// Work whose results nobody reads becomes `Nop`, until nothing more goes: pure ALU
 /// work, loads and conditions (stores, barriers, shuffles' partners and control flow
 /// stay). A register is dead when no instruction reads any word of it.
-fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>) {
-    let labels: BTreeSet<usize> = label_at.values().copied().collect();
+fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &DenseIdMap<usize>) {
+    let labels = label_mask(code.len(), label_at);
     let removable = |op: &OpR<VReg>| {
         matches!(
             op,
@@ -4171,16 +4563,25 @@ fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>)
                 | OpR::Suld { .. }
         )
     };
+    let mut defs = alloc::vec![0u32; nvals];
+    let mut reads = alloc::vec![0u32; nvals];
+    let mut wide = alloc::vec![false; nvals];
+    let mut pred_read = PredReadSet::new();
+    // Per-block backward dead-overwrite state: 0=none, 1=uncond, 2=single pred, 3=ambiguous.
+    let mut ow_stamp = alloc::vec![0u32; nvals];
+    let mut ow_kind = alloc::vec![0u8; nvals];
+    let mut ow_pred = alloc::vec![(0u16, false); nvals];
+    let mut stamp = 0u32;
     loop {
-        let (_, reads, _) = def_counts(code, nvals);
-        let mut pred_read = alloc::vec![false; 1 << 16];
+        def_counts_into(code, &mut defs, &mut reads, &mut wide);
+        pred_read.clear();
         for vi in code.iter() {
             if let Some((p, _)) = vi.pred {
-                pred_read[p as usize] = true;
+                pred_read.set(p);
             }
             vi.op.preds(&mut |p, def| {
                 if !def {
-                    pred_read[p as usize] = true;
+                    pred_read.set(p);
                 }
             });
         }
@@ -4200,7 +4601,7 @@ fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>)
             vi.op.regs(&mut |r: VReg, def, _| live |= def && r != VRZ && reads[r.0 as usize] > 0);
             vi.op.preds(&mut |p, def| {
                 if def {
-                    live |= p == VPT || pred_read[p as usize];
+                    live |= p == VPT || pred_read.get(p);
                 }
             });
             if !live {
@@ -4210,38 +4611,109 @@ fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>)
         }
         // A write overwritten in the same block before anything reads it (a variable
         // assigned on every trip of an unrolled loop, its first value never read).
-        for i in 0..code.len() {
-            if !removable(&code[i].op) || matches!(code[i].op, OpR::Isetp { .. } | OpR::Fsetp { .. } | OpR::Plop3 { .. } | OpR::Iadd3Co { .. } | OpR::IsetpEx { .. }) {
+        let mut start = 0;
+        while start < code.len() {
+            if sched::pinned_op(&code[start].op) {
+                start += 1;
                 continue;
             }
-            let mut dst = None;
-            let mut n = 0;
-            code[i].op.regs(&mut |r: VReg, def, w| {
-                if def {
-                    n += 1;
-                    dst = (w == 1 && r.1 == 0 && r != VRZ).then_some(r.0);
-                }
-            });
-            let (Some(v), 1) = (dst, n) else { continue };
-            let mut k = i + 1;
-            let mut dead = false;
-            while k < code.len() && !labels.contains(&k) && !sched::pinned_op(&code[k].op) {
-                if touches(&code[k], v, false) {
-                    break;
-                }
-                let covers = code[k].pred.is_none() || code[k].pred == code[i].pred;
-                if touches(&code[k], v, true) && covers {
-                    let mut whole = false;
-                    code[k].op.regs(&mut |r: VReg, def, w| whole |= def && r.0 == v && w == 1 && r.1 == 0);
-                    dead = whole;
-                    break;
-                }
-                k += 1;
+            let mut end = start + 1;
+            while end < code.len() && !labels[end] && !sched::pinned_op(&code[end].op) {
+                end += 1;
             }
-            if dead {
-                code[i] = VInstr { pred: None, op: OpR::Nop, target: None };
-                changed = true;
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                ow_stamp.fill(0);
+                stamp = 1;
             }
+            for i in (start..end).rev() {
+                let eligible = removable(&code[i].op)
+                    && !matches!(
+                        code[i].op,
+                        OpR::Isetp { .. } | OpR::Fsetp { .. } | OpR::Plop3 { .. } | OpR::Iadd3Co { .. } | OpR::IsetpEx { .. }
+                    );
+                if eligible {
+                    let mut dst = None;
+                    let mut n = 0;
+                    code[i].op.regs(&mut |r: VReg, def, w| {
+                        if def {
+                            n += 1;
+                            dst = (w == 1 && r.1 == 0 && r != VRZ).then_some(r.0);
+                        }
+                    });
+                    if let (Some(v), 1) = (dst, n) {
+                        let vi_pred = code[i].pred;
+                        let st = if ow_stamp[v as usize] == stamp { ow_kind[v as usize] } else { 0 };
+                        let dead = match st {
+                            1 => true,
+                            2 => vi_pred == Some(ow_pred[v as usize]),
+                            3 => {
+                                let mut k = i + 1;
+                                let mut d = false;
+                                while k < end {
+                                    if touches(&code[k], v, false) {
+                                        break;
+                                    }
+                                    let covers = code[k].pred.is_none() || code[k].pred == vi_pred;
+                                    if touches(&code[k], v, true) && covers {
+                                        let mut whole = false;
+                                        code[k].op.regs(&mut |r: VReg, def, w| whole |= def && r.0 == v && w == 1 && r.1 == 0);
+                                        d = whole;
+                                        break;
+                                    }
+                                    k += 1;
+                                }
+                                d
+                            }
+                            _ => false,
+                        };
+                        if dead {
+                            code[i] = VInstr { pred: None, op: OpR::Nop, target: None };
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                let p_opt = code[i].pred;
+                code[i].op.regs(&mut |r: VReg, def, w| {
+                    if !def || r == VRZ {
+                        return;
+                    }
+                    let vi = r.0 as usize;
+                    if w == 1 && r.1 == 0 {
+                        match p_opt {
+                            None => {
+                                ow_stamp[vi] = stamp;
+                                ow_kind[vi] = 1;
+                            }
+                            Some(p) => {
+                                let cur = if ow_stamp[vi] == stamp { ow_kind[vi] } else { 0 };
+                                match cur {
+                                    0 => {
+                                        ow_stamp[vi] = stamp;
+                                        ow_kind[vi] = 2;
+                                        ow_pred[vi] = p;
+                                    }
+                                    2 if ow_pred[vi] != p => {
+                                        ow_kind[vi] = 3;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    } else {
+                        ow_stamp[vi] = stamp;
+                        ow_kind[vi] = 0;
+                    }
+                });
+                code[i].op.regs(&mut |r: VReg, def, _| {
+                    if !def && r != VRZ {
+                        ow_stamp[r.0 as usize] = stamp;
+                        ow_kind[r.0 as usize] = 0;
+                    }
+                });
+            }
+            start = end;
         }
         if !changed {
             break;
@@ -4252,7 +4724,7 @@ fn dead_code(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>)
 /// code[i], in the loop s..e, has its result read once, and each register it reads is
 /// made before the loop and read again elsewhere in it: then keeping it in the loop costs
 /// no register at all.
-fn stays_cheap(code: &[VInstr], def_at: &[Vec<usize>], i: usize, s: usize, e: usize) -> bool {
+fn stays_cheap(code: &[VInstr], def_at: &[Vec<usize>], read_pcs: &[Vec<usize>], i: usize, s: usize, e: usize) -> bool {
     let mut d = None;
     let mut ins = Vec::new();
     code[i].op.regs(&mut |r: VReg, def, _| {
@@ -4261,25 +4733,16 @@ fn stays_cheap(code: &[VInstr], def_at: &[Vec<usize>], i: usize, s: usize, e: us
         }
     });
     let Some(d) = d else { return false };
-    let reads = |v: u32, skip: usize| {
-        let mut n = 0;
-        for (k, vi) in code.iter().enumerate() {
-            if k != skip {
-                vi.op.regs(&mut |r: VReg, def, _| n += (!def && r.0 == v && r != VRZ) as usize);
-            }
-        }
-        n
-    };
-    if reads(d, usize::MAX) != 1 {
+    let mut d_reads = 0usize;
+    for &pc in &read_pcs[d as usize] {
+        code[pc].op.regs(&mut |r: VReg, def, _| d_reads += (!def && r.0 == d && r != VRZ) as usize);
+    }
+    if d_reads != 1 {
         return false;
     }
     ins.iter().all(|&v| {
         def_at[v as usize].iter().all(|&k| k < s)
-            && code[s..=e].iter().enumerate().any(|(k, vi)| {
-                let mut hit = false;
-                vi.op.regs(&mut |r: VReg, def, _| hit |= !def && r.0 == v && r != VRZ);
-                hit && s + k != i
-            })
+            && read_pcs[v as usize].iter().any(|&pc| pc >= s && pc <= e && pc != i)
     })
 }
 
@@ -4288,7 +4751,7 @@ fn stays_cheap(code: &[VInstr], def_at: &[Vec<usize>], i: usize, s: usize, e: us
 /// BSSY. Repeated so work leaves nested loops one level at a time.
 /// Whether every read of what `code[i]` writes is in `i + 1..e`, under `code[i]`'s
 /// predicate, with that predicate not written in between.
-fn read_under_own_pred(code: &[VInstr], i: usize, e: usize) -> bool {
+fn read_under_own_pred(code: &[VInstr], read_pcs: &[Vec<usize>], i: usize, e: usize) -> bool {
     let Some((p, _)) = code[i].pred else { return true };
     let mut d = Vec::new();
     code[i].op.regs(&mut |r: VReg, def, _| {
@@ -4296,21 +4759,30 @@ fn read_under_own_pred(code: &[VInstr], i: usize, e: usize) -> bool {
             d.push(r.0);
         }
     });
-    let mut p_written = false;
-    for (k, vi) in code.iter().enumerate() {
-        let mut reads = false;
-        vi.op.regs(&mut |r: VReg, def, _| reads |= !def && d.contains(&r.0));
-        if reads && (k <= i || k >= e || p_written || vi.pred != code[i].pred) {
-            return false;
+    // Track prefix count of predicate writes to avoid re-scanning `i+1..k` per read.
+    let mut max_read = i;
+    for &v in &d {
+        for &k in &read_pcs[v as usize] {
+            if k <= i || k >= e || code[k].pred != code[i].pred {
+                return false;
+            }
+            if k > max_read {
+                max_read = k;
+            }
         }
-        if k > i {
-            pred_refs(vi, &mut |q, read| p_written |= read != Some(true) && q == p as usize);
+    }
+    let pu = p as usize;
+    for vi in &code[i + 1..=max_read] {
+        let mut p_written = false;
+        pred_refs(vi, &mut |q, read| p_written |= read != Some(true) && q == pu);
+        if p_written {
+            return false;
         }
     }
     true
 }
 
-fn hoist_invariants(code: &mut Vec<VInstr>, nvals: usize, label_at: &mut BTreeMap<u32, usize>, loops: &mut Vec<(usize, usize)>, predicated: bool, light: bool) {
+fn hoist_invariants(code: &mut Vec<VInstr>, nvals: usize, label_at: &mut DenseIdMap<usize>, loops: &mut Vec<(usize, usize)>, predicated: bool, light: bool) -> bool {
     // `light`: leave in the loop cheap work read once whose inputs stay live across the
     // loop anyway. Hoisted, it would hold one more register through the whole loop for
     // one instruction saved per trip.
@@ -4337,12 +4809,36 @@ fn hoist_invariants(code: &mut Vec<VInstr>, nvals: usize, label_at: &mut BTreeMa
                 | OpR::Imnmx { .. }
         )
     };
+    if loops.is_empty() {
+        return false;
+    }
+    let mut moved_any = false;
+    let mut def_at: Vec<Vec<usize>> = alloc::vec![Vec::new(); nvals];
+    let mut read_pcs: Vec<Vec<usize>> = alloc::vec![Vec::new(); nvals];
+    let mut last_read = alloc::vec![0usize; nvals];
     for _ in 0..4 {
-        let mut def_at: Vec<Vec<usize>> = alloc::vec![Vec::new(); nvals];
+        for v in def_at.iter_mut() {
+            v.clear();
+        }
+        for v in read_pcs.iter_mut() {
+            v.clear();
+        }
+        last_read.fill(0);
         for (i, vi) in code.iter().enumerate() {
             vi.op.regs(&mut |r: VReg, def, _| {
-                if def && r != VRZ && !def_at[r.0 as usize].contains(&i) {
-                    def_at[r.0 as usize].push(i);
+                if r == VRZ {
+                    return;
+                }
+                let idx = r.0 as usize;
+                if def {
+                    if def_at[idx].last().copied() != Some(i) {
+                        def_at[idx].push(i);
+                    }
+                } else {
+                    if read_pcs[idx].last().copied() != Some(i) {
+                        read_pcs[idx].push(i);
+                    }
+                    last_read[idx] = i;
                 }
             });
         }
@@ -4356,32 +4852,19 @@ fn hoist_invariants(code: &mut Vec<VInstr>, nvals: usize, label_at: &mut BTreeMa
             }
         }
         let skip = skips(code, label_at);
-        let mut last_read = alloc::vec![0usize; nvals];
-        for (i, vi) in code.iter().enumerate() {
-            vi.op.regs(&mut |r: VReg, def, _| {
-                if !def && r != VRZ {
-                    last_read[r.0 as usize] = i;
-                }
-            });
-        }
         let mut to: Vec<Option<usize>> = alloc::vec![None; code.len()];
         let mut any = false;
         for i in 0..code.len() {
             let Some((s, e)) = inner[i] else { continue };
-            // Predicated work too, when its result is read only later in the same
-            // iteration under the same predicate, unchanged since: then every lane that
-            // reads it ran it, and computing it for every lane before the loop is harmless.
             let vi = code[i];
-            if !pure(&vi.op) || (vi.pred.is_some() && !(predicated && read_under_own_pred(code, i, e))) {
+            if !pure(&vi.op) || (vi.pred.is_some() && !(predicated && read_under_own_pred(code, &read_pcs, i, e))) {
                 continue;
             }
-            if light && cheap(&vi.op) && stays_cheap(code, &def_at, i, s, e) {
+            if light && cheap(&vi.op) && stays_cheap(code, &def_at, &read_pcs, i, s, e) {
                 continue;
             }
             let mut ok = true;
             let mut ndefs = 0;
-            // In an outer loop too, lanes that jump over it and read the register
-            // where they land want what an earlier outer trip left there.
             let nested = loops.iter().any(|&(a, b)| a < s && e < b);
             vi.op.regs(&mut |r: VReg, def, _| {
                 if r == VRZ {
@@ -4392,7 +4875,6 @@ fn hoist_invariants(code: &mut Vec<VInstr>, nvals: usize, label_at: &mut BTreeMa
                     ndefs += 1;
                     ok &= at.len() == 1 && !(nested && skip[i] <= last_read[r.0 as usize]);
                 } else {
-                    // Made outside this loop, or by work leaving it to the same place.
                     ok &= at.iter().all(|&d| d < s || d > e || (d < i && to[d] == Some(s)));
                 }
             });
@@ -4402,14 +4884,29 @@ fn hoist_invariants(code: &mut Vec<VInstr>, nvals: usize, label_at: &mut BTreeMa
             }
         }
         if !any {
-            return;
+            return moved_any;
+        }
+        moved_any = true;
+        // Intrusive bucket lists preserve ascending k order in O(N) instead of O(N^2).
+        const NONE: u32 = u32::MAX;
+        let mut head = alloc::vec![NONE; code.len()];
+        let mut next = alloc::vec![NONE; code.len()];
+        for k in (0..code.len()).rev() {
+            if let Some(s) = to[k] {
+                next[k] = head[s];
+                head[s] = k as u32;
+            }
         }
         let mut out = Vec::with_capacity(code.len());
         let mut start_new = alloc::vec![0usize; code.len() + 1];
         let mut self_new = alloc::vec![0usize; code.len() + 1];
         for i in 0..code.len() {
             start_new[i] = out.len();
-            out.extend((0..code.len()).filter(|&k| to[k] == Some(i)).map(|k| VInstr { pred: None, ..code[k] }));
+            let mut cur = head[i];
+            while cur != NONE {
+                out.push(VInstr { pred: None, ..code[cur as usize] });
+                cur = next[cur as usize];
+            }
             self_new[i] = out.len();
             if to[i].is_none() {
                 out.push(code[i]);
@@ -4425,36 +4922,49 @@ fn hoist_invariants(code: &mut Vec<VInstr>, nvals: usize, label_at: &mut BTreeMa
         }
         *code = out;
     }
+    moved_any
 }
 
 /// Two instructions become one when the first's result feeds only the second, in the
 /// same block: FMUL into FADD is FFMA (unless `precise`), and IADD3 into IADD3 uses
 /// the third operand.
-fn fuse(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>, precise: &BTreeSet<u32>) {
-    let labels: BTreeSet<usize> = label_at.values().copied().collect();
+fn fuse(code: &mut [VInstr], nvals: usize, label_at: &DenseIdMap<usize>, precise: &DenseIdSet) {
+    let labels = label_mask(code.len(), label_at);
+    let (mut defs, mut reads, wide) = def_counts(code, nvals);
+    let mut def_stamp = alloc::vec![0u32; nvals];
+    let mut last_def = alloc::vec![0usize; nvals];
+    let mut stamp = 1u32;
     for j in 0..code.len() {
-        let (defs, reads, wide) = def_counts(code, nvals);
-        let single = |r: VReg| r != VRZ && r.1 == 0 && !wide[r.0 as usize] && defs[r.0 as usize] == 1 && reads[r.0 as usize] == 1;
-        // The def of `t`, fusable into code[j].
-        let source = |t: VReg| -> Option<usize> {
-            if !single(t) {
+        if labels[j] {
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                def_stamp.fill(0);
+                stamp = 1;
+            }
+        }
+        let source = |t: VReg, defs: &[u32], reads: &[u32], def_stamp: &[u32], last_def: &[usize], stamp: u32, code: &[VInstr]| -> Option<usize> {
+            if t == VRZ || t.1 != 0 || wide[t.0 as usize] || defs[t.0 as usize] != 1 || reads[t.0 as usize] != 1 {
                 return None;
             }
-            let mut i = j;
-            while i > 0 && !labels.contains(&i) {
-                i -= 1;
-                if touches(&code[i], t.0, true) {
-                    let ok = code[i].pred.is_none() || code[i].pred == code[j].pred;
-                    let mut inputs = Vec::new();
-                    code[i].op.regs(&mut |r, def, _| if !def && r != VRZ { inputs.push(r.0) });
-                    let stable = !(i + 1..j).any(|k| inputs.iter().any(|&v| touches(&code[k], v, true)));
-                    return (ok && stable).then_some(i);
-                }
-                if sched::pinned_op(&code[i].op) {
-                    return None;
-                }
+            let ti = t.0 as usize;
+            if def_stamp[ti] != stamp {
+                return None;
             }
-            None
+            let i = last_def[ti];
+            let ok = code[i].pred.is_none() || code[i].pred == code[j].pred;
+            if !ok {
+                return None;
+            }
+            let mut stable = true;
+            code[i].op.regs(&mut |r, def, _| {
+                if !def && r != VRZ {
+                    let ri = r.0 as usize;
+                    if def_stamp[ri] == stamp && last_def[ri] > i {
+                        stable = false;
+                    }
+                }
+            });
+            stable.then_some(i)
         };
         let fused = match code[j].op {
             OpR::Fadd { d, a, b, neg_b } if !precise.contains(&d.0) => {
@@ -4462,18 +4972,17 @@ fn fuse(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>, prec
                     OpR::Fmul { d: t, a, b } if !precise.contains(&t.0) => Some((a, b)),
                     _ => None,
                 };
-                let from_a = source(a).and_then(|i| Some((i, mul(i)?)));
+                let from_a = source(a, &defs, &reads, &def_stamp, &last_def, stamp, code)
+                    .and_then(|i| Some((i, a.0, mul(i)?)));
                 let from_b = match b {
-                    SrcR::Reg(t) => source(t).and_then(|i| Some((i, mul(i)?))),
+                    SrcR::Reg(t) => source(t, &defs, &reads, &def_stamp, &last_def, stamp, code)
+                        .and_then(|i| Some((i, t.0, mul(i)?))),
                     _ => None,
                 };
                 match (from_a, from_b, b) {
-                    // t + y
-                    (Some((i, (a1, b1))), _, SrcR::Reg(y)) if !neg_b => Some((i, OpR::Ffma { d, a: a1, b: b1, c: y })),
-                    // y + t
-                    (_, Some((i, (a1, b1))), _) if !neg_b => Some((i, OpR::Ffma { d, a: a1, b: b1, c: a })),
-                    // y - t, the product's constant negated
-                    (_, Some((i, (a1, SrcR::Imm(k)))), _) => Some((i, OpR::Ffma { d, a: a1, b: SrcR::Imm(k ^ 0x8000_0000), c: a })),
+                    (Some((i, tv, (a1, b1))), _, SrcR::Reg(y)) if !neg_b => Some((i, tv, OpR::Ffma { d, a: a1, b: b1, c: y })),
+                    (_, Some((i, tv, (a1, b1))), _) if !neg_b => Some((i, tv, OpR::Ffma { d, a: a1, b: b1, c: a })),
+                    (_, Some((i, tv, (a1, SrcR::Imm(k)))), _) => Some((i, tv, OpR::Ffma { d, a: a1, b: SrcR::Imm(k ^ 0x8000_0000), c: a })),
                     _ => None,
                 }
             }
@@ -4482,32 +4991,53 @@ fn fuse(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>, prec
                     OpR::Iadd3 { a, b, c: VRZ, neg_b: false, .. } => Some((a, b)),
                     _ => None,
                 };
-                let from_a = source(a).and_then(|i| Some((i, add(i)?, b)));
+                let from_a = source(a, &defs, &reads, &def_stamp, &last_def, stamp, code)
+                    .and_then(|i| Some((i, a.0, add(i)?, b)));
                 let from_b = match b {
-                    SrcR::Reg(t) => source(t).and_then(|i| Some((i, add(i)?, SrcR::Reg(a)))),
+                    SrcR::Reg(t) => source(t, &defs, &reads, &def_stamp, &last_def, stamp, code)
+                        .and_then(|i| Some((i, t.0, add(i)?, SrcR::Reg(a)))),
                     _ => None,
                 };
-                from_a.or(from_b).and_then(|(i, (a1, b1), other)| {
+                from_a.or(from_b).and_then(|(i, tv, (a1, b1), other)| {
                     let op = match (b1, other) {
                         (SrcR::Imm(x), SrcR::Imm(y)) => OpR::Iadd3 { d, a: a1, b: SrcR::Imm(x.wrapping_add(y)), c: VRZ, neg_b: false },
                         (b1, SrcR::Reg(o)) => OpR::Iadd3 { d, a: a1, b: b1, c: o, neg_b: false },
                         (SrcR::Reg(r1), o) => OpR::Iadd3 { d, a: a1, b: o, c: r1, neg_b: false },
                         _ => return None,
                     };
-                    Some((i, op))
+                    Some((i, tv, op))
                 })
             }
             _ => None,
         };
-        if let Some((i, op)) = fused {
+        if let Some((i, tv, op)) = fused {
             code[j].op = op;
             code[i] = VInstr { pred: None, op: OpR::Nop, target: None };
+            defs[tv as usize] = 0;
+            reads[tv as usize] = 0;
+        }
+        if sched::pinned_op(&code[j].op) {
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                def_stamp.fill(0);
+                stamp = 1;
+            }
+        } else {
+            code[j].op.regs(&mut |r: VReg, def, _| {
+                if def && r != VRZ {
+                    let ri = r.0 as usize;
+                    def_stamp[ri] = stamp;
+                    last_def[ri] = j;
+                }
+            });
         }
     }
 }
 
-fn def_counts(code: &[VInstr], nvals: usize) -> (Vec<u32>, Vec<u32>, Vec<bool>) {
-    let (mut defs, mut reads, mut wide) = (alloc::vec![0u32; nvals], alloc::vec![0u32; nvals], alloc::vec![false; nvals]);
+fn def_counts_into(code: &[VInstr], defs: &mut [u32], reads: &mut [u32], wide: &mut [bool]) {
+    defs.fill(0);
+    reads.fill(0);
+    wide.fill(false);
     for vi in code {
         vi.op.regs(&mut |r: VReg, def, w| {
             if r != VRZ {
@@ -4517,6 +5047,11 @@ fn def_counts(code: &[VInstr], nvals: usize) -> (Vec<u32>, Vec<u32>, Vec<bool>) 
             }
         });
     }
+}
+
+fn def_counts(code: &[VInstr], nvals: usize) -> (Vec<u32>, Vec<u32>, Vec<bool>) {
+    let (mut defs, mut reads, mut wide) = (alloc::vec![0u32; nvals], alloc::vec![0u32; nvals], alloc::vec![false; nvals]);
+    def_counts_into(code, &mut defs, &mut reads, &mut wide);
     (defs, reads, wide)
 }
 
@@ -4526,10 +5061,83 @@ fn touches(vi: &VInstr, v: u32, want_def: bool) -> bool {
     hit
 }
 
+/// Fast 64-bit hash of `(pred, opcode, normalized operands)` for block-local CSE.
+#[inline]
+fn cse_hash(pred: Option<(Pred, bool)>, op: &OpR<VReg>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    match pred {
+        None => mix(&mut h, 0),
+        Some((p, n)) => mix(&mut h, 1 | ((p as u64) << 2) | ((n as u64) << 1)),
+    }
+    let tag: u64 = match op {
+        OpR::Mov { .. } => 1,
+        OpR::Imad { signed, .. } => 2 | ((*signed as u64) << 8),
+        OpR::Iadd3 { neg_b, .. } => 3 | ((*neg_b as u64) << 8),
+        OpR::Lop3 { lut, .. } => 4 | ((*lut as u64) << 8),
+        OpR::Shf { right, signed, .. } => 5 | ((*right as u64) << 8) | ((*signed as u64) << 9),
+        OpR::Fadd { neg_b, .. } => 6 | ((*neg_b as u64) << 8),
+        OpR::Fmul { .. } => 7,
+        OpR::Ffma { .. } => 8,
+        OpR::Fmnmx { max, .. } => 9 | ((*max as u64) << 8),
+        OpR::I2fp { signed, .. } => 10 | ((*signed as u64) << 8),
+        OpR::Hadd2F32 { high, .. } => 11 | ((*high as u64) << 8),
+        OpR::ImadHi { .. } => 12,
+        OpR::ImadWide { signed, .. } => 13 | ((*signed as u64) << 8),
+        OpR::ImadWideCb { off, signed, .. } => 14 | ((*signed as u64) << 8) | ((*off as u64) << 16),
+        OpR::Imnmx { max, signed, .. } => 15 | ((*max as u64) << 8) | ((*signed as u64) << 9),
+        OpR::Ldg { off, mem, .. } => 16 | ((*mem as u64) << 8) | ((*off as u32 as u64) << 16),
+        OpR::Lds { off, .. } => 17 | ((*off as u32 as u64) << 16),
+        _ => 0,
+    };
+    mix(&mut h, tag);
+    let mix_src = |h: &mut u64, s: &SrcR<VReg>| match *s {
+        SrcR::Reg(r) => mix(h, 1 | ((r.0 as u64) << 10) | ((r.1 as u64) << 2)),
+        SrcR::Imm(k) => mix(h, 2 | ((k as u64) << 2)),
+        SrcR::Cbuf { idx, off } => mix(h, 3 | ((idx as u64) << 2) | ((off as u64) << 18)),
+    };
+    match op {
+        OpR::Mov { s, .. } => mix_src(&mut h, s),
+        OpR::Imad { a, b, c, .. } | OpR::Iadd3 { a, b, c, .. } | OpR::Lop3 { a, b, c, .. } | OpR::ImadWide { a, b, c, .. } | OpR::ImadHi { a, b, c, .. } => {
+            mix(&mut h, ((a.0 as u64) << 8) | (a.1 as u64));
+            mix_src(&mut h, b);
+            mix(&mut h, ((c.0 as u64) << 8) | (c.1 as u64));
+        }
+        OpR::ImadWideCb { a, b, .. } => {
+            mix(&mut h, ((a.0 as u64) << 8) | (a.1 as u64));
+            mix(&mut h, ((b.0 as u64) << 8) | (b.1 as u64));
+        }
+        OpR::Shf { a, s, .. } => {
+            mix(&mut h, ((a.0 as u64) << 8) | (a.1 as u64));
+            mix_src(&mut h, s);
+        }
+        OpR::Fadd { a, b, .. } | OpR::Fmul { a, b, .. } | OpR::Fmnmx { a, b, .. } | OpR::Imnmx { a, b, .. } => {
+            mix(&mut h, ((a.0 as u64) << 8) | (a.1 as u64));
+            mix_src(&mut h, b);
+        }
+        OpR::Ffma { a, b, c, .. } => {
+            mix(&mut h, ((a.0 as u64) << 8) | (a.1 as u64));
+            mix_src(&mut h, b);
+            mix(&mut h, ((c.0 as u64) << 8) | (c.1 as u64));
+        }
+        OpR::I2fp { s, .. } | OpR::Hadd2F32 { s, .. } => {
+            mix(&mut h, ((s.0 as u64) << 8) | (s.1 as u64));
+        }
+        OpR::Ldg { addr, .. } | OpR::Lds { addr, .. } => {
+            mix(&mut h, ((addr.0 as u64) << 8) | (addr.1 as u64));
+        }
+        _ => {}
+    }
+    h
+}
+
 /// Pure fixed-latency ALU work, the same op on the same inputs, computed twice in one
 /// block: the second becomes a copy of the first (copy propagation then removes it).
-fn common_subexpressions(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>, precise: &mut BTreeSet<u32>) {
-    let labels: BTreeSet<usize> = label_at.values().copied().collect();
+fn common_subexpressions(code: &mut [VInstr], nvals: usize, label_at: &DenseIdMap<usize>, precise: &mut DenseIdSet) {
+    let labels = label_mask(code.len(), label_at);
     let (defs, _, wide) = def_counts(code, nvals);
     let dst = |op: &OpR<VReg>| -> Option<VReg> {
         let mut d = None;
@@ -4563,95 +5171,192 @@ fn common_subexpressions(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<
         )
     };
     let load = |op: &OpR<VReg>| matches!(op, OpR::Ldg { .. } | OpR::Lds { .. });
+    let pair = |op: &OpR<VReg>| matches!(op, OpR::ImadWide { .. } | OpR::ImadWideCb { .. });
     let clobbers = |op: &OpR<VReg>| {
         matches!(
             op,
             OpR::Stg { .. } | OpR::Sts { .. } | OpR::BarSync | OpR::Membar { .. } | OpR::CctlIvall | OpR::Atomg { .. } | OpR::AtomgCas { .. } | OpR::Red { .. } | OpR::Atoms { .. } | OpR::AtomsCas { .. } | OpR::Sust { .. } | OpR::Suatom { .. }
         )
     };
+
+    const NONE: u32 = u32::MAX;
+    let nbuckets = (code.len().next_power_of_two()).max(64).min(4096);
+    let bmask = nbuckets - 1;
+    let mut b_stamp = alloc::vec![0u32; nbuckets];
+    let mut b_head = alloc::vec![NONE; nbuckets];
+    let mut next_cand = alloc::vec![NONE; code.len()];
+    let mut cand_dst = alloc::vec![VRZ; code.len()];
+    let mut def_stamp = alloc::vec![0u32; nvals];
+    let mut last_def = alloc::vec![0usize; nvals];
+    let mut rename = alloc::vec![NONE; nvals];
+    let mut has_rename = false;
+    let mut stamp = 1u32;
+    let mut last_clobber: Option<usize> = None;
+
     for j in 0..code.len() {
-        if !pure(&code[j].op) && !load(&code[j].op) {
-            continue;
+        if has_rename {
+            code[j].op = code[j].op.map(|r: VReg| {
+                if r != VRZ {
+                    let t = rename[r.0 as usize];
+                    if t != NONE {
+                        return (t, r.1);
+                    }
+                }
+                r
+            });
         }
-        let Some(dj) = dst(&code[j].op) else { continue };
-        let pair = |op: &OpR<VReg>| matches!(op, OpR::ImadWide { .. } | OpR::ImadWideCb { .. });
-        if dj.1 != 0 || (wide[dj.0 as usize] && !pair(&code[j].op)) || defs[dj.0 as usize] != 1 {
-            continue;
+        if labels[j] {
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                b_stamp.fill(0);
+                def_stamp.fill(0);
+                stamp = 1;
+            }
+            last_clobber = None;
         }
-        let mut i = j;
-        while i > 0 && !labels.contains(&i) && !sched::pinned_op(&code[i - 1].op) {
-            i -= 1;
-            let ci = code[i];
-            if clobbers(&ci.op) && load(&code[j].op) {
-                break;
+        let cj = code[j];
+        let is_load = load(&cj.op);
+        let is_pure = pure(&cj.op);
+        let mut eliminated = false;
+        if is_pure || is_load {
+            if let Some(dj) = dst(&cj.op) {
+                if dj.1 == 0 && (!wide[dj.0 as usize] || pair(&cj.op)) && defs[dj.0 as usize] == 1 {
+                    let b = (cse_hash(cj.pred, &cj.op) as usize) & bmask;
+                    let mut cur = if b_stamp[b] == stamp { b_head[b] } else { NONE };
+                    while cur != NONE {
+                        let i = cur as usize;
+                        cur = next_cand[i];
+                        if is_load && last_clobber.is_some_and(|c| i <= c) {
+                            continue;
+                        }
+                        let ci = code[i];
+                        if ci.pred != cj.pred {
+                            continue;
+                        }
+                        let di = cand_dst[i];
+                        if ci.op.map(|r: VReg| if r == di { dj } else { r }) != cj.op {
+                            continue;
+                        }
+                        let mut stable = true;
+                        cj.op.regs(&mut |r, def, _| {
+                            if !def && r != VRZ {
+                                let ri = r.0 as usize;
+                                if def_stamp[ri] == stamp && last_def[ri] > i {
+                                    stable = false;
+                                }
+                            }
+                        });
+                        if !stable {
+                            continue;
+                        }
+                        if precise.contains(&dj.0) {
+                            precise.insert(di.0);
+                        }
+                        code[j] = VInstr { pred: None, op: OpR::Nop, target: None };
+                        rename[dj.0 as usize] = di.0;
+                        has_rename = true;
+                        eliminated = true;
+                        break;
+                    }
+                    if !eliminated {
+                        cand_dst[j] = dj;
+                        if b_stamp[b] != stamp {
+                            b_stamp[b] = stamp;
+                            b_head[b] = NONE;
+                        }
+                        next_cand[j] = b_head[b];
+                        b_head[b] = j as u32;
+                    }
+                }
             }
-            // Under the same predicate (a block has one), or computed for every lane when
-            // the later one is too (a predicated value may be read where it did not run,
-            // as an earlier iteration's).
-            if ci.pred != code[j].pred || (!pure(&ci.op) && !load(&ci.op)) {
-                continue;
+        }
+        if !eliminated {
+            if clobbers(&cj.op) {
+                last_clobber = Some(j);
             }
-            let Some(di) = dst(&ci.op) else { continue };
-            if di.1 != 0 || (wide[di.0 as usize] && !pair(&ci.op)) || defs[di.0 as usize] != 1 {
-                continue;
+            if sched::pinned_op(&cj.op) {
+                stamp = stamp.wrapping_add(1);
+                if stamp == 0 {
+                    b_stamp.fill(0);
+                    def_stamp.fill(0);
+                    stamp = 1;
+                }
+                last_clobber = None;
+            } else {
+                cj.op.regs(&mut |r: VReg, def, _| {
+                    if def && r != VRZ {
+                        let ri = r.0 as usize;
+                        def_stamp[ri] = stamp;
+                        last_def[ri] = j;
+                    }
+                });
             }
-            // Same op once the destination is renamed, and no input written in between.
-            let same = ci.op.map(|r: VReg| if r == di { dj } else { r }) == code[j].op;
-            if !same {
-                continue;
-            }
-            let mut inputs = Vec::new();
-            code[j].op.regs(&mut |r, def, _| if !def && r != VRZ { inputs.push(r.0) });
-            if (i + 1..j).any(|k| inputs.iter().any(|&v| touches(&code[k], v, true))) {
-                continue;
-            }
-            // Both are made once, di first in the same block: every read of dj (only
-            // where dj was made) reads di, so chains of repeated work go in one pass.
-            // A `precise` (NoContraction) result keeps that on the survivor.
-            if precise.contains(&dj.0) {
-                precise.insert(di.0);
-            }
-            code[j] = VInstr { pred: None, op: OpR::Nop, target: None };
-            for vi in code[j + 1..].iter_mut() {
-                vi.op = vi.op.map(|r: VReg| if r.0 == dj.0 && r != VRZ { (di.0, r.1) } else { r });
-            }
-            break;
         }
     }
 }
 
 /// `t = f(...); MOV d, t` with `t` used only by the copy: `f` writes `d` directly
 /// (an accumulator updated in a loop, a variable assigned a fresh value).
-fn coalesce_moves(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>) {
-    let labels: BTreeSet<usize> = label_at.values().copied().collect();
+fn coalesce_moves(code: &mut [VInstr], nvals: usize, label_at: &DenseIdMap<usize>) {
+    let labels = label_mask(code.len(), label_at);
     let (defs, reads, wide) = def_counts(code, nvals);
+    let mut def_stamp = alloc::vec![0u32; nvals];
+    let mut last_def = alloc::vec![0usize; nvals];
+    let mut touch_stamp = alloc::vec![0u32; nvals];
+    let mut last_touch = alloc::vec![0usize; nvals];
+    let mut stamp = 1u32;
     for m in 0..code.len() {
-        let OpR::Mov { d, s: SrcR::Reg(t) } = code[m].op else { continue };
-        if d == VRZ || t == VRZ || d.1 != 0 || t.1 != 0 || wide[d.0 as usize] || wide[t.0 as usize] {
-            continue;
+        if labels[m] {
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                def_stamp.fill(0);
+                touch_stamp.fill(0);
+                stamp = 1;
+            }
         }
-        if defs[t.0 as usize] != 1 || reads[t.0 as usize] != 1 || d.0 == t.0 {
-            continue;
+        let mut coalesced_k: Option<usize> = None;
+        if let OpR::Mov { d, s: SrcR::Reg(t) } = code[m].op {
+            if d != VRZ
+                && t != VRZ
+                && d.1 == 0
+                && t.1 == 0
+                && !wide[d.0 as usize]
+                && !wide[t.0 as usize]
+                && defs[t.0 as usize] == 1
+                && reads[t.0 as usize] == 1
+                && d.0 != t.0
+                && def_stamp[t.0 as usize] == stamp
+            {
+                let k = last_def[t.0 as usize];
+                let d_touched_after = touch_stamp[d.0 as usize] == stamp && last_touch[d.0 as usize] > k;
+                if !d_touched_after && code[k].pred == code[m].pred && !code[k].op.variable_latency() {
+                    let mut ndefs = 0;
+                    code[k].op.regs(&mut |_, def, _| ndefs += def as u32);
+                    if ndefs == 1 {
+                        code[k].op = code[k].op.map(|r: VReg| if r == t { d } else { r });
+                        code[m] = VInstr { pred: None, op: OpR::Nop, target: None };
+                        def_stamp[d.0 as usize] = stamp;
+                        last_def[d.0 as usize] = k;
+                        touch_stamp[d.0 as usize] = stamp;
+                        last_touch[d.0 as usize] = k;
+                        coalesced_k = Some(k);
+                    }
+                }
+            }
         }
-        // The def of t: in the same block, same predicate, its only result.
-        let Some(k) = (0..m).rev().take_while(|&k| !labels.contains(&(k + 1)) || k + 1 > m).find(|&k| touches(&code[k], t.0, true))
-        else {
-            continue;
-        };
-        if (k + 1..=m).any(|x| labels.contains(&x)) || code[k].pred != code[m].pred || code[k].op.variable_latency() {
-            continue;
+        if coalesced_k.is_none() {
+            code[m].op.regs(&mut |r: VReg, def, _| {
+                if r != VRZ {
+                    let ri = r.0 as usize;
+                    touch_stamp[ri] = stamp;
+                    last_touch[ri] = m;
+                    if def {
+                        def_stamp[ri] = stamp;
+                        last_def[ri] = m;
+                    }
+                }
+            });
         }
-        let mut ndefs = 0;
-        code[k].op.regs(&mut |_, def, _| ndefs += def as u32);
-        if ndefs != 1 {
-            continue;
-        }
-        // d must not be read or written between the def and the copy.
-        if (k + 1..m).any(|x| touches(&code[x], d.0, true) || touches(&code[x], d.0, false)) {
-            continue;
-        }
-        code[k].op = code[k].op.map(|r: VReg| if r == t { d } else { r });
-        code[m] = VInstr { pred: None, op: OpR::Nop, target: None };
     }
 }
 
@@ -4659,47 +5364,52 @@ fn coalesce_moves(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, us
 /// read of `d` reads `s` instead. Safe when `s` cannot change in between: `s` is written
 /// once, before the copy, or (written more than once) not again before the read, with
 /// no branch target in between. Dead copies become `Nop`.
-fn copy_propagate(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, usize>, loops: &[(usize, usize)]) {
+fn copy_propagate(code: &mut [VInstr], nvals: usize, label_at: &DenseIdMap<usize>, loops: &[(usize, usize)]) {
     let mut defs = alloc::vec![0u32; nvals];
     let mut first_def = alloc::vec![usize::MAX; nvals];
     let mut wide = alloc::vec![false; nvals];
+    let mut def_pcs: Vec<Vec<usize>> = alloc::vec![Vec::new(); nvals];
+    let mut reads_of: Vec<Vec<usize>> = alloc::vec![Vec::new(); nvals];
     for (i, vi) in code.iter().enumerate() {
         vi.op.regs(&mut |r: VReg, def, w| {
-            if r != VRZ {
-                if w > 1 || r.1 > 0 {
-                    wide[r.0 as usize] = true;
+            if r == VRZ {
+                return;
+            }
+            let ri = r.0 as usize;
+            if w > 1 || r.1 > 0 {
+                wide[ri] = true;
+            }
+            if def {
+                defs[ri] += 1;
+                first_def[ri] = first_def[ri].min(i);
+                if def_pcs[ri].last().copied() != Some(i) {
+                    def_pcs[ri].push(i);
                 }
-                if def {
-                    defs[r.0 as usize] += 1;
-                    first_def[r.0 as usize] = first_def[r.0 as usize].min(i);
-                }
+            } else if reads_of[ri].last().copied() != Some(i) {
+                reads_of[ri].push(i);
             }
         });
     }
-    let labels: BTreeSet<usize> = label_at.values().copied().collect();
+    let labels = label_mask(code.len(), label_at);
+    let pref = label_prefix(&labels);
     let skip = skips(code, label_at);
+    let mut ok_reads: Vec<usize> = Vec::new();
     for m in 0..code.len() {
         let OpR::Mov { d, s: SrcR::Reg(s) } = code[m].op else { continue };
         if d == VRZ || s == VRZ || d.1 != 0 || wide[d.0 as usize] || defs[d.0 as usize] != 1 || s.0 == d.0 {
             continue;
         }
-        // A predicated copy keeps d's old value where it does not run: in a loop that is
-        // an earlier iteration's s, which s itself no longer holds. (Outside loops the
-        // lanes it skips never had a value of d to keep.)
         let in_loop = loops.iter().any(|&(a, b)| a <= m && m <= b);
         if code[m].pred.is_some() && in_loop {
             continue;
         }
-        // Made once, before the copy, and not again by a loop around both: there the
-        // copy's s is an earlier iteration's, which later reads must not see.
         let fs = first_def[s.0 as usize];
         let s_once = defs[s.0 as usize] == 1 && fs < m && !loops.iter().any(|&(a, b)| a <= fs && m <= b);
-        // Every read of d, and whether s survives until it.
         let mut ok = true;
-        let mut reads = Vec::new();
-        for (i, vi) in code.iter().enumerate() {
+        ok_reads.clear();
+        for &i in &reads_of[d.0 as usize] {
             let mut reads_d = false;
-            vi.op.regs(&mut |r: VReg, def, _| {
+            code[i].op.regs(&mut |r: VReg, def, _| {
                 if r.0 == d.0 && !def {
                     reads_d = true;
                 }
@@ -4707,29 +5417,34 @@ fn copy_propagate(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, us
             if !reads_d {
                 continue;
             }
-            // (So does a copy that lanes jump over, read where they land.)
             if i <= m || (in_loop && skip[m] <= i) {
                 ok = false;
                 break;
             }
             if !s_once {
-                let clobbered = (m + 1..i).any(|k| {
-                    let mut w = false;
-                    code[k].op.regs(&mut |r: VReg, def, _| w |= def && r.0 == s.0);
-                    w || labels.contains(&k)
-                }) || labels.contains(&i);
-                if clobbered {
+                let has_label = pref[i + 1] > pref[m + 1];
+                let s_written = if has_label {
+                    true
+                } else {
+                    let sdefs = &def_pcs[s.0 as usize];
+                    let start_idx = sdefs.partition_point(|&pc| pc <= m);
+                    sdefs[start_idx..].iter().take_while(|&&pc| pc < i).any(|&k| touches(&code[k], s.0, true))
+                };
+                if s_written {
                     ok = false;
                     break;
                 }
             }
-            reads.push(i);
+            ok_reads.push(i);
         }
         if !ok {
             continue;
         }
-        for i in reads {
+        for &i in &ok_reads {
             code[i].op = code[i].op.map(|r: VReg| if r == d { s } else { r });
+        }
+        if !ok_reads.is_empty() {
+            reads_of[s.0 as usize].extend_from_slice(&ok_reads);
         }
         code[m] = VInstr { pred: None, op: OpR::Nop, target: None };
         defs[d.0 as usize] = 0;
@@ -4737,7 +5452,7 @@ fn copy_propagate(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, us
 }
 
 /// Register and predicate allocation by linear scan over live ranges. Multi-word values get an aligned run.
-fn allocate(code: &[VInstr], widths: &[u8], label_at: &BTreeMap<u32, usize>, vars: &BTreeSet<u32>, limit: usize) -> Result<(Vec<Instr>, u32), Error> {
+fn allocate(code: &[VInstr], widths: &[u8], label_at: &DenseIdMap<usize>, vars: &BTreeSet<u32>, limit: usize) -> Result<(Vec<Instr>, u32), Error> {
     let vr = live_ranges(code, widths, label_at, vars);
     let (phys, high) = scan_with_fn(&vr, |v| widths[v] as usize, limit, code.len())?;
     let pr = live_preds(code, label_at);
@@ -4762,15 +5477,25 @@ fn allocate(code: &[VInstr], widths: &[u8], label_at: &BTreeMap<u32, usize>, var
 /// For each position, the nearest place after it that a branch from before it jumps to:
 /// from there on, a lane may be reading what an earlier trip of a loop left in a
 /// register this position writes. `usize::MAX`: nothing jumps over it.
-fn skips(code: &[VInstr], label_at: &BTreeMap<u32, usize>) -> Vec<usize> {
+fn skips(code: &[VInstr], label_at: &DenseIdMap<usize>) -> Vec<usize> {
     let mut skip = alloc::vec![usize::MAX; code.len()];
-    let mut over: BTreeSet<usize> = BTreeSet::new();
+    let mut over: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+    let mut in_heap = alloc::vec![false; code.len() + 1];
     for (i, vi) in code.iter().enumerate() {
-        over.remove(&i);
-        skip[i] = over.first().copied().unwrap_or(usize::MAX);
+        while let Some(&Reverse(top)) = over.peek() {
+            if top > i {
+                break;
+            }
+            over.pop();
+            if top < in_heap.len() {
+                in_heap[top] = false;
+            }
+        }
+        skip[i] = over.peek().map_or(usize::MAX, |r| r.0);
         if let (OpR::Bra { .. }, Some(&t)) = (&vi.op, vi.target.and_then(|t| label_at.get(&t))) {
-            if t > i {
-                over.insert(t);
+            if t > i && t < in_heap.len() && !in_heap[t] {
+                in_heap[t] = true;
+                over.push(Reverse(t));
             }
         }
     }
@@ -4781,24 +5506,52 @@ fn skips(code: &[VInstr], label_at: &BTreeMap<u32, usize>) -> Vec<usize> {
 /// live where some path leads to a read of it before a write of all of it. `refs` lists,
 /// for each instruction, (value, reads it); a write that may leave the old value in place
 /// is given as `None`. Every lane has registers of its own, so only its own path counts.
-fn hulls(code: &[VInstr], label_at: &BTreeMap<u32, usize>, n: usize, refs: &dyn Fn(usize, &mut dyn FnMut(usize, Option<bool>))) -> Vec<Option<(usize, usize)>> {
+fn hulls(code: &[VInstr], label_at: &DenseIdMap<usize>, n: usize, refs: &dyn Fn(usize, &mut dyn FnMut(usize, Option<bool>))) -> Vec<Option<(usize, usize)>> {
+    if code.is_empty() {
+        return alloc::vec![None; n];
+    }
     let target = |vi: &VInstr| match vi.op {
         OpR::Bra { .. } => vi.target.and_then(|t| label_at.get(&t).copied()),
         _ => None,
     };
-    let mut starts: BTreeSet<usize> = BTreeSet::from([0]);
+    let mut is_start = alloc::vec![false; code.len()];
+    is_start[0] = true;
     for (i, vi) in code.iter().enumerate() {
         if matches!(vi.op, OpR::Bra { .. } | OpR::Exit | OpR::ExitWith { .. }) {
-            starts.insert(i + 1);
-            starts.extend(target(vi));
+            if i + 1 < code.len() {
+                is_start[i + 1] = true;
+            }
+            if let Some(t) = target(vi) {
+                if t < code.len() {
+                    is_start[t] = true;
+                }
+            }
         }
     }
-    starts.retain(|&s| s < code.len());
-    let starts: Vec<usize> = starts.into_iter().collect();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut block_of = alloc::vec![u32::MAX; code.len()];
+    for (i, &s) in is_start.iter().enumerate() {
+        if s {
+            block_of[i] = starts.len() as u32;
+            starts.push(i);
+        }
+    }
+    let nb = starts.len();
     let end = |b: usize| starts.get(b + 1).copied().unwrap_or(code.len());
+    // Precompute up to two successor blocks per basic block for O(1) dataflow edges.
+    let mut succs: Vec<(u32, u32)> = Vec::with_capacity(nb);
+    for b in 0..nb {
+        let e = end(b);
+        let last = &code[e - 1];
+        let s0 = target(last)
+            .filter(|&at| at < code.len())
+            .map_or(u32::MAX, |at| block_of[at]);
+        let fall = last.pred.is_some() || !matches!(last.op, OpR::Bra { .. } | OpR::Exit | OpR::ExitWith { .. });
+        let s1 = if fall && e < code.len() { block_of[e] } else { u32::MAX };
+        succs.push((s0, s1));
+    }
     let words = n.div_ceil(64);
-    let mut live_in = alloc::vec![0u64; words * starts.len()];
-    // What `b`'s code leaves live at its start; `see` hears of every position.
+    let mut live_in = alloc::vec![0u64; words * nb];
     let through = |b: usize, live: &mut [u64], see: &mut dyn FnMut(usize, usize)| {
         for i in (starts[b]..end(b)).rev() {
             refs(i, &mut |v, r| {
@@ -4816,24 +5569,21 @@ fn hulls(code: &[VInstr], label_at: &BTreeMap<u32, usize>, n: usize, refs: &dyn 
     };
     let out_of = |b: usize, live_in: &[u64], live: &mut [u64]| {
         live.fill(0);
-        let mut add = |at: usize| {
-            if let Ok(k) = starts.binary_search(&at) {
-                live.iter_mut().zip(&live_in[k * words..]).for_each(|(l, x)| *l |= x);
-            }
-        };
-        let last = &code[end(b) - 1];
-        if let Some(t) = target(last) {
-            add(t);
+        let (s0, s1) = succs[b];
+        if s0 != u32::MAX {
+            let k = s0 as usize * words;
+            live.iter_mut().zip(&live_in[k..]).for_each(|(l, x)| *l |= x);
         }
-        if last.pred.is_some() || !matches!(last.op, OpR::Bra { .. } | OpR::Exit | OpR::ExitWith { .. }) {
-            add(end(b));
+        if s1 != u32::MAX && s1 != s0 {
+            let k = s1 as usize * words;
+            live.iter_mut().zip(&live_in[k..]).for_each(|(l, x)| *l |= x);
         }
     };
     let mut live = alloc::vec![0u64; words];
     let mut changed = true;
     while changed {
         changed = false;
-        for b in (0..starts.len()).rev() {
+        for b in (0..nb).rev() {
             out_of(b, &live_in, &mut live);
             through(b, &mut live, &mut |_, _| {});
             if live_in[b * words..][..words] != live[..] {
@@ -4856,12 +5606,10 @@ fn hulls(code: &[VInstr], label_at: &BTreeMap<u32, usize>, n: usize, refs: &dyn 
             }
         }
     };
-    for b in 0..starts.len() {
+    for b in 0..nb {
         out_of(b, &live_in, &mut live);
         each(&live, end(b) - 1, &mut widen);
         through(b, &mut live, &mut widen);
-        // Live from before the block's first instruction: what that one reads last may
-        // not share its register.
         each(&live, starts[b].saturating_sub(1), &mut widen);
     }
     hull
@@ -4870,7 +5618,7 @@ fn hulls(code: &[VInstr], label_at: &BTreeMap<u32, usize>, n: usize, refs: &dyn 
 /// Each virtual register's live range, as positions in `code`. `vars` are the registers
 /// of local variables and phis. Any other one written once is a value of the program: a
 /// lane that did not make it has no use for what is in the register.
-fn live_ranges(code: &[VInstr], widths: &[u8], label_at: &BTreeMap<u32, usize>, vars: &BTreeSet<u32>) -> Vec<Option<(usize, usize)>> {
+fn live_ranges(code: &[VInstr], widths: &[u8], label_at: &DenseIdMap<usize>, vars: &BTreeSet<u32>) -> Vec<Option<(usize, usize)>> {
     let mut first = Vec::with_capacity(widths.len());
     let mut n = 0;
     for &w in widths {
@@ -4934,7 +5682,7 @@ fn user_preds(code: &[VInstr]) -> usize {
 }
 
 /// Each virtual predicate's live range.
-fn live_preds(code: &[VInstr], label_at: &BTreeMap<u32, usize>) -> Vec<Option<(usize, usize)>> {
+fn live_preds(code: &[VInstr], label_at: &DenseIdMap<usize>) -> Vec<Option<(usize, usize)>> {
     let mut defs: Vec<u32> = Vec::new();
     for vi in code {
         pred_refs(vi, &mut |p, read| {
@@ -5338,7 +6086,7 @@ const MAX_SPILLS: u32 = 1024;
 /// Keeps the condition with the longest live range in a register (0 or 1) instead of
 /// a predicate: a SEL after each write, and an ISETP into a fresh, short-lived predicate
 /// before each read. Positions move as `hoist_invariants`' do.
-fn demote_pred(code: &mut Vec<VInstr>, widths: &mut Vec<u8>, label_at: &mut BTreeMap<u32, usize>, loops: &mut Vec<(usize, usize)>, next_pred: &mut Pred) -> Result<(), Error> {
+fn demote_pred(code: &mut Vec<VInstr>, widths: &mut Vec<u8>, label_at: &mut DenseIdMap<usize>, loops: &mut Vec<(usize, usize)>, next_pred: &mut Pred) -> Result<(), Error> {
     let pr = live_preds(code, label_at);
     // Where too many are live first; of those, the longest-lived for its uses.
     let mut delta = alloc::vec![0i32; code.len() + 2];
@@ -5436,7 +6184,7 @@ fn demote_pred(code: &mut Vec<VInstr>, widths: &mut Vec<u8>, label_at: &mut BTre
 fn spill_reg(
     code: &mut Vec<VInstr>,
     widths: &mut Vec<u8>,
-    label_at: &mut BTreeMap<u32, usize>,
+    label_at: &mut DenseIdMap<usize>,
     loops: &mut Vec<(usize, usize)>,
     temps: &mut BTreeSet<u32>,
     vars: &BTreeSet<u32>,
