@@ -15,6 +15,8 @@ static struct sexos_nvk_wsi_ops g_ops = {
    .user = NULL,
    .show_only = sexos_nvk_window_show_only,
    .window_ready = sexos_nvk_window_shown,
+   .display_send = sexos_nvk_display_send,
+   .display_answers = sexos_nvk_display_answers,
 };
 #else
 static struct sexos_nvk_wsi_ops g_ops = { 0 };
@@ -77,6 +79,17 @@ wsi_target_for(uint32_t surface_id)
    return NULL;
 }
 
+/* SEXOS_PRESENT_WAIT set: every present waits for Display's answer, as before
+ * presents went out without waiting (for before/after measurements). */
+static bool
+present_wait(void)
+{
+   static int wait = -1;
+   if (wait < 0)
+      wait = getenv("SEXOS_PRESENT_WAIT") != NULL;
+   return wait == 1;
+}
+
 static bool
 wsi_transport_send(void *user, uint64_t opcode, const uint64_t words[3])
 {
@@ -89,11 +102,27 @@ wsi_transport_send(void *user, uint64_t opcode, const uint64_t words[3])
       if (opcode == SEXOS_SWAPCHAIN_OP_PRESENT && !wsi_sc->ask_display)
          return true;
    }
+   /* Display composes this swapchain: don't wait for its answer (about 3 ms);
+    * it is read at the next present. */
+   if (wsi_sc && opcode == SEXOS_SWAPCHAIN_OP_PRESENT && wsi_sc->composed &&
+       g_ops.display_send && g_ops.display_answers && !present_wait()) {
+      if (g_ops.display_send(opcode, words)) {
+         wsi_sc->last_reply = SEXOS_NVK_WSI_PRESENT_COMPOSED;
+         wsi_sc->awaiting = true;
+         return true;
+      }
+      wsi_sc->composed = false;
+   }
    if (g_ops.display_call) {
       uint64_t reply = 0;
       /* No Display link (or an old Display): the copy path still shows the frame. */
-      if (g_ops.display_call(g_ops.user, opcode, words, &reply) && wsi_sc)
+      if (g_ops.display_call(g_ops.user, opcode, words, &reply) && wsi_sc) {
          wsi_sc->last_reply = reply;
+         if (opcode == SEXOS_SWAPCHAIN_OP_PRESENT) {
+            wsi_sc->composed = reply == SEXOS_NVK_WSI_PRESENT_COMPOSED;
+            wsi_sc->unanswered = 0u;
+         }
+      }
    }
    return true;
 }
@@ -439,6 +468,20 @@ sexos_nvk_wsi_present(struct sexos_nvk_wsi_swapchain *wsi_sc,
     * hears only of frames it can show: not while it still has the last one
     * (that frame is dropped, as on the copy path), and rarely while it
     * leaves the drawing to the copy. */
+   /* The answers to presents sent without waiting: any that is not COMPOSED
+    * (Display turned images off), or none for a while, goes back to asking. */
+   if (wsi_sc->composed && g_ops.display_answers) {
+      uint64_t last = 0u;
+      if (g_ops.display_answers(&last) > 0u) {
+         wsi_sc->unanswered = 0u;
+         wsi_sc->awaiting = false;
+         if (last != SEXOS_NVK_WSI_PRESENT_COMPOSED)
+            wsi_sc->composed = false;
+      } else if (wsi_sc->awaiting && ++wsi_sc->unanswered > SEXOS_NVK_WSI_UNANSWERED_MAX) {
+         wsi_sc->composed = false;
+      }
+   }
+
    const bool ready = !g_ops.window_ready || g_ops.window_ready();
    wsi_sc->ask_display = wsi_sc->gpu_object[image_index] && ready && wsi_sc->ask_in == 0u;
    if (ready && wsi_sc->ask_in > 0u)

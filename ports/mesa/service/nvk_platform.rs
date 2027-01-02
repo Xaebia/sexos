@@ -260,6 +260,8 @@ pub unsafe extern "C" fn sexos_nvk_window_show_only(w: u32, h: u32) -> bool {
     // Display already repaints on the present itself; this only tells it the
     // window has content. Never wait for it (no fixed pace either).
     if win.ready() { win.show_pixels(w as usize, h as usize); }
+    // Display's answers to presents sent without waiting stay ours, not the window's.
+    take_display_answers();
     while let Some(ev) = win.poll() {
         match ev {
             sex_app::Event::Close => return false,
@@ -274,6 +276,46 @@ pub unsafe extern "C" fn sexos_nvk_window_show_only(w: u32, h: u32) -> bool {
 const SWAPCHAIN_COMPOSED: u64 = 0x5357_4343_0000_0001;
 /// How long a present waits for Display's answer before taking the copy path.
 const DISPLAY_ANSWER_MS: u64 = 20;
+
+fn is_display_answer(m: &sex_pdx::PdxMessage) -> bool {
+    let v = m.arg0;
+    m.type_id == 1 && m.caller_pd == sex_pdx::display_ready::DISPLAY_PD_ID
+        && (v == 0 || v == SWAPCHAIN_COMPOSED || v >> 63 == 1)
+}
+
+/// Display's answers to presents sent without waiting: how many came, the newest.
+static mut ANSWERS: (u32, u64) = (0, 0);
+
+/// Moves waiting messages out of the inbox: Display's answers are counted,
+/// everything else stays for the window's own loop.
+fn take_display_answers() {
+    while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
+        if is_display_answer(&m) {
+            unsafe { let a = &mut *core::ptr::addr_of_mut!(ANSWERS); a.0 = a.0.saturating_add(1); a.1 = m.arg0; }
+        } else {
+            sex_app::mailbox::put(m);
+        }
+    }
+}
+
+/// # Safety
+/// `words` points to 3 readable `u64`s.
+#[no_mangle]
+pub unsafe extern "C" fn sexos_nvk_display_send(opcode: u64, words: *const u64) -> bool {
+    if words.is_null() { return false; }
+    let w = core::slice::from_raw_parts(words, 3);
+    sex_pdx::pdx_call_checked(sex_pdx::SLOT_DISPLAY, opcode, w[0], w[1], w[2]).is_ok()
+}
+
+/// # Safety
+/// `last` is null or points to a writable `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn sexos_nvk_display_answers(last: *mut u64) -> u32 {
+    take_display_answers();
+    let a = core::mem::replace(&mut *core::ptr::addr_of_mut!(ANSWERS), (0, 0));
+    if a.0 != 0 && !last.is_null() { last.write(a.1); }
+    a.0
+}
 
 /// # Safety
 /// `words` points to 3 readable `u64`s and `out_reply` to a writable `u64` (or null).
@@ -295,9 +337,7 @@ pub unsafe extern "C" fn sexos_nvk_display_call(
     loop {
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
             let v = m.arg0;
-            if m.type_id == 1 && m.caller_pd == sex_pdx::display_ready::DISPLAY_PD_ID
-                && (v == 0 || v == SWAPCHAIN_COMPOSED || v >> 63 == 1)
-            {
+            if is_display_answer(&m) {
                 if !out_reply.is_null() {
                     out_reply.write(v);
                 }
