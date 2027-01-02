@@ -29,7 +29,8 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -203,6 +204,12 @@ impl SsaInst {
 
     /// Appends every [`ValueId`] read by this instruction into `out`.
     pub fn collect_uses(&self, out: &mut Vec<ValueId>) {
+        self.for_each_use(|v| out.push(v));
+    }
+
+    /// Visits every [`ValueId`] read by this instruction without allocating.
+    #[inline]
+    fn for_each_use<F: FnMut(ValueId)>(&self, mut f: F) {
         match self {
             Self::ConstI32(_) | Self::ConstF64(_) | Self::Jump { .. } | Self::Deopt { .. } => {}
             Self::AddI32 { lhs, rhs, .. }
@@ -211,32 +218,55 @@ impl SsaInst {
             | Self::AddF64 { lhs, rhs }
             | Self::MulF64 { lhs, rhs }
             | Self::CmpLtI32 { lhs, rhs } => {
-                out.push(*lhs);
-                out.push(*rhs);
+                f(*lhs);
+                f(*rhs);
             }
             Self::LoadPropIc { obj, .. } | Self::GuardShape { obj, .. } => {
-                out.push(*obj);
+                f(*obj);
             }
             Self::StorePropIc { obj, val, .. } => {
-                out.push(*obj);
-                out.push(*val);
+                f(*obj);
+                f(*val);
             }
             Self::GuardInt32 { val, .. } => {
-                out.push(*val);
+                f(*val);
             }
             Self::Phi { incoming } => {
                 for &(_, v) in incoming {
-                    out.push(v);
+                    f(v);
                 }
             }
             Self::Branch { cond, .. } => {
-                out.push(*cond);
+                f(*cond);
             }
             Self::Return { val } => {
                 if let Some(v) = val {
-                    out.push(*v);
+                    f(*v);
                 }
             }
+        }
+    }
+
+    /// Returns `true` if `pred` holds for every [`ValueId`] read by this instruction.
+    #[inline]
+    fn all_uses<F: FnMut(ValueId) -> bool>(&self, mut pred: F) -> bool {
+        match self {
+            Self::ConstI32(_) | Self::ConstF64(_) | Self::Jump { .. } | Self::Deopt { .. } => true,
+            Self::AddI32 { lhs, rhs, .. }
+            | Self::SubI32 { lhs, rhs, .. }
+            | Self::MulI32 { lhs, rhs, .. }
+            | Self::AddF64 { lhs, rhs }
+            | Self::MulF64 { lhs, rhs }
+            | Self::CmpLtI32 { lhs, rhs } => pred(*lhs) && pred(*rhs),
+            Self::LoadPropIc { obj, .. } | Self::GuardShape { obj, .. } => pred(*obj),
+            Self::StorePropIc { obj, val, .. } => pred(*obj) && pred(*val),
+            Self::GuardInt32 { val, .. } => pred(*val),
+            Self::Phi { incoming } => incoming.iter().all(|&(_, v)| pred(v)),
+            Self::Branch { cond, .. } => pred(*cond),
+            Self::Return { val } => match val {
+                Some(v) => pred(*v),
+                None => true,
+            },
         }
     }
 
@@ -307,16 +337,23 @@ impl BasicBlock {
 
     /// Returns the successor [`BlockId`]s of this block's terminator.
     pub fn successors(&self) -> Vec<BlockId> {
+        let (succs, len) = self.successors_inline();
+        succs[..len].to_vec()
+    }
+
+    /// Zero-allocation stack array of successor [`BlockId`]s (`0..=2`).
+    #[inline]
+    fn successors_inline(&self) -> ([BlockId; 2], usize) {
         match self.defs.last().map(|d| &d.inst) {
-            Some(SsaInst::Jump { target }) => vec![*target],
+            Some(SsaInst::Jump { target }) => ([*target, 0], 1),
             Some(SsaInst::Branch { then_bb, else_bb, .. }) => {
                 if then_bb == else_bb {
-                    vec![*then_bb]
+                    ([*then_bb, 0], 1)
                 } else {
-                    vec![*then_bb, *else_bb]
+                    ([*then_bb, *else_bb], 2)
                 }
             }
-            _ => Vec::new(),
+            _ => ([0, 0], 0),
         }
     }
 }
@@ -433,6 +470,73 @@ impl OptStats {
     }
 }
 
+const NO_VAL: ValueId = u32::MAX;
+
+/// Reusable scratch allocations across fixed-point iterations of [`optimize_ssa`].
+struct OptScratch {
+    types: Vec<Option<SsaType>>,
+    consts: Vec<ConstVal>,
+    subst: Vec<ValueId>,
+    int_table: Vec<Option<(ValueId, ValueId)>>,
+    int_undo: Vec<u32>,
+    gvn_table: Vec<Option<(GvnKey, ValueId)>>,
+    gvn_undo: Vec<u32>,
+    shape_table: Vec<Option<((ValueId, ShapeId), ValueId)>>,
+    shape_active: Vec<u32>,
+    shape_undo: Vec<ShapeUndo>,
+    in_body: Vec<bool>,
+    defined_in_loop: Vec<bool>,
+    def_map: Vec<(BlockId, u32)>,
+    live_bits: Vec<u64>,
+    worklist: Vec<ValueId>,
+}
+
+impl OptScratch {
+    fn new(num_vals: usize, num_blocks: usize) -> Self {
+        Self {
+            types: vec![None; num_vals],
+            consts: vec![ConstVal::None; num_vals],
+            subst: vec![NO_VAL; num_vals],
+            int_table: Vec::new(),
+            int_undo: Vec::new(),
+            gvn_table: Vec::new(),
+            gvn_undo: Vec::new(),
+            shape_table: Vec::new(),
+            shape_active: Vec::new(),
+            shape_undo: Vec::new(),
+            in_body: vec![false; num_blocks],
+            defined_in_loop: vec![false; num_vals],
+            def_map: vec![(NO_VAL, 0); num_vals],
+            live_bits: vec![0u64; (num_vals + 63) / 64],
+            worklist: Vec::new(),
+        }
+    }
+}
+
+enum ShapeUndo {
+    Insert(u32),
+    Cleared(Vec<(u32, ((ValueId, ShapeId), ValueId))>),
+}
+
+fn max_value_id_plus_one(func: &SsaFunction) -> usize {
+    let mut max_id = func.next_value as usize;
+    for &(id, _) in &func.params {
+        let next = (id as usize).saturating_add(1);
+        if next > max_id {
+            max_id = next;
+        }
+    }
+    for bb in &func.blocks {
+        for def in &bb.defs {
+            let next = (def.id as usize).saturating_add(1);
+            if next > max_id {
+                max_id = next;
+            }
+        }
+    }
+    max_id
+}
+
 /// Runs the Tier-2 SSA optimization pipeline to a fixed point (bounded at 6 passes):
 /// 1. Constant Folding & Algebraic Simplification
 /// 2. Global Value Numbering (GVN) & Redundant Guard Elimination (RGE)
@@ -444,14 +548,24 @@ pub fn optimize_ssa(func: &mut SsaFunction) -> OptStats {
         return stats;
     }
 
+    let num_vals = max_value_id_plus_one(func);
+    let mut scratch = OptScratch::new(num_vals, func.blocks.len());
+    let mut dom: Option<DomInfo> = None;
+    let mut prev_branches_folded = 0usize;
+
     for _ in 0..6 {
         let before = stats.total_changes();
         stats.iterations += 1;
 
-        pass_const_fold_and_simplify(func, &mut stats);
-        pass_gvn_and_rge(func, &mut stats);
-        pass_licm(func, &mut stats);
-        pass_dce(func, &mut stats);
+        pass_const_fold_and_simplify(func, &mut scratch, &mut stats);
+        if dom.is_none() || stats.branches_folded != prev_branches_folded {
+            dom = Some(DomInfo::compute(func));
+            prev_branches_folded = stats.branches_folded;
+        }
+        let dom_ref = dom.as_ref().unwrap();
+        pass_gvn_and_rge(func, dom_ref, &mut scratch, &mut stats);
+        pass_licm(func, dom_ref, &mut scratch, &mut stats);
+        pass_dce(func, dom_ref, &mut scratch, &mut stats);
 
         if stats.total_changes() == before {
             break;
@@ -463,15 +577,17 @@ pub fn optimize_ssa(func: &mut SsaFunction) -> OptStats {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ConstVal {
+    None,
     I32(i32),
     F64(f64),
     Bool(bool),
 }
 
-fn resolve_subst(subst: &BTreeMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
-    let mut hops = 0;
-    while let Some(&next) = subst.get(&v) {
-        if next == v || hops > 64 {
+#[inline]
+fn resolve_subst_flat(subst: &[ValueId], mut v: ValueId) -> ValueId {
+    let mut hops = 0u32;
+    while let Some(&next) = subst.get(v as usize) {
+        if next == NO_VAL || next == v || hops > 64 {
             break;
         }
         v = next;
@@ -481,43 +597,74 @@ fn resolve_subst(subst: &BTreeMap<ValueId, ValueId>, mut v: ValueId) -> ValueId 
 }
 
 /// Pass 1: Constant folding, algebraic identities, trivial phi folding, and constant branch folding.
-fn pass_const_fold_and_simplify(func: &mut SsaFunction, stats: &mut OptStats) {
-    let types = func.value_types();
-    let mut consts: BTreeMap<ValueId, ConstVal> = BTreeMap::new();
-    let mut subst: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+fn pass_const_fold_and_simplify(
+    func: &mut SsaFunction,
+    scratch: &mut OptScratch,
+    stats: &mut OptStats,
+) {
+    let types = &mut scratch.types;
+    let consts = &mut scratch.consts;
+    let subst = &mut scratch.subst;
+    types.fill(None);
+    consts.fill(ConstVal::None);
+    subst.fill(NO_VAL);
+
+    for &(id, ty) in &func.params {
+        if let Some(slot) = types.get_mut(id as usize) {
+            *slot = Some(ty);
+        }
+    }
+    for bb in &func.blocks {
+        for d in &bb.defs {
+            if let Some(slot) = types.get_mut(d.id as usize) {
+                *slot = Some(d.ty);
+            }
+        }
+    }
+
+    let mut has_subst = false;
 
     for bb in &mut func.blocks {
         for def in &mut bb.defs {
-            def.inst.rewrite_uses(|v| resolve_subst(&subst, v));
+            if has_subst {
+                def.inst.rewrite_uses(|v| resolve_subst_flat(subst, v));
+            }
 
+            let id_idx = def.id as usize;
             match &def.inst {
                 SsaInst::ConstI32(n) => {
-                    consts.insert(def.id, ConstVal::I32(*n));
+                    consts[id_idx] = ConstVal::I32(*n);
                 }
                 SsaInst::ConstF64(f) => {
-                    consts.insert(def.id, ConstVal::F64(*f));
+                    consts[id_idx] = ConstVal::F64(*f);
                 }
                 SsaInst::AddI32 { lhs, rhs, .. } => {
                     let (lhs, rhs) = (*lhs, *rhs);
-                    match (consts.get(&lhs).copied(), consts.get(&rhs).copied()) {
-                        (Some(ConstVal::I32(a)), Some(ConstVal::I32(b))) => {
+                    let lc = consts.get(lhs as usize).copied().unwrap_or(ConstVal::None);
+                    let rc = consts.get(rhs as usize).copied().unwrap_or(ConstVal::None);
+                    match (lc, rc) {
+                        (ConstVal::I32(a), ConstVal::I32(b)) => {
                             if let Some(sum) = a.checked_add(b) {
                                 def.inst = SsaInst::ConstI32(sum);
                                 def.ty = SsaType::Int32;
-                                consts.insert(def.id, ConstVal::I32(sum));
+                                consts[id_idx] = ConstVal::I32(sum);
                                 stats.constants_folded += 1;
                             }
                         }
-                        (_, Some(ConstVal::I32(0)))
-                            if types.get(&lhs) == Some(&SsaType::Int32) =>
+                        (_, ConstVal::I32(0))
+                            if types.get(lhs as usize).copied().flatten()
+                                == Some(SsaType::Int32) =>
                         {
-                            subst.insert(def.id, lhs);
+                            subst[id_idx] = lhs;
+                            has_subst = true;
                             stats.algebraic_simplified += 1;
                         }
-                        (Some(ConstVal::I32(0)), _)
-                            if types.get(&rhs) == Some(&SsaType::Int32) =>
+                        (ConstVal::I32(0), _)
+                            if types.get(rhs as usize).copied().flatten()
+                                == Some(SsaType::Int32) =>
                         {
-                            subst.insert(def.id, rhs);
+                            subst[id_idx] = rhs;
+                            has_subst = true;
                             stats.algebraic_simplified += 1;
                         }
                         _ => {}
@@ -525,25 +672,32 @@ fn pass_const_fold_and_simplify(func: &mut SsaFunction, stats: &mut OptStats) {
                 }
                 SsaInst::SubI32 { lhs, rhs, .. } => {
                     let (lhs, rhs) = (*lhs, *rhs);
-                    match (consts.get(&lhs).copied(), consts.get(&rhs).copied()) {
-                        (Some(ConstVal::I32(a)), Some(ConstVal::I32(b))) => {
+                    let lc = consts.get(lhs as usize).copied().unwrap_or(ConstVal::None);
+                    let rc = consts.get(rhs as usize).copied().unwrap_or(ConstVal::None);
+                    match (lc, rc) {
+                        (ConstVal::I32(a), ConstVal::I32(b)) => {
                             if let Some(diff) = a.checked_sub(b) {
                                 def.inst = SsaInst::ConstI32(diff);
                                 def.ty = SsaType::Int32;
-                                consts.insert(def.id, ConstVal::I32(diff));
+                                consts[id_idx] = ConstVal::I32(diff);
                                 stats.constants_folded += 1;
                             }
                         }
-                        (_, Some(ConstVal::I32(0)))
-                            if types.get(&lhs) == Some(&SsaType::Int32) =>
+                        (_, ConstVal::I32(0))
+                            if types.get(lhs as usize).copied().flatten()
+                                == Some(SsaType::Int32) =>
                         {
-                            subst.insert(def.id, lhs);
+                            subst[id_idx] = lhs;
+                            has_subst = true;
                             stats.algebraic_simplified += 1;
                         }
-                        _ if lhs == rhs && types.get(&lhs) == Some(&SsaType::Int32) => {
+                        _ if lhs == rhs
+                            && types.get(lhs as usize).copied().flatten()
+                                == Some(SsaType::Int32) =>
+                        {
                             def.inst = SsaInst::ConstI32(0);
                             def.ty = SsaType::Int32;
-                            consts.insert(def.id, ConstVal::I32(0));
+                            consts[id_idx] = ConstVal::I32(0);
                             stats.algebraic_simplified += 1;
                         }
                         _ => {}
@@ -551,41 +705,49 @@ fn pass_const_fold_and_simplify(func: &mut SsaFunction, stats: &mut OptStats) {
                 }
                 SsaInst::MulI32 { lhs, rhs, .. } => {
                     let (lhs, rhs) = (*lhs, *rhs);
-                    match (consts.get(&lhs).copied(), consts.get(&rhs).copied()) {
-                        (Some(ConstVal::I32(a)), Some(ConstVal::I32(b))) => {
+                    let lc = consts.get(lhs as usize).copied().unwrap_or(ConstVal::None);
+                    let rc = consts.get(rhs as usize).copied().unwrap_or(ConstVal::None);
+                    match (lc, rc) {
+                        (ConstVal::I32(a), ConstVal::I32(b)) => {
                             if let Some(prod) = a.checked_mul(b) {
                                 def.inst = SsaInst::ConstI32(prod);
                                 def.ty = SsaType::Int32;
-                                consts.insert(def.id, ConstVal::I32(prod));
+                                consts[id_idx] = ConstVal::I32(prod);
                                 stats.constants_folded += 1;
                             }
                         }
-                        (_, Some(ConstVal::I32(1)))
-                            if types.get(&lhs) == Some(&SsaType::Int32) =>
+                        (_, ConstVal::I32(1))
+                            if types.get(lhs as usize).copied().flatten()
+                                == Some(SsaType::Int32) =>
                         {
-                            subst.insert(def.id, lhs);
+                            subst[id_idx] = lhs;
+                            has_subst = true;
                             stats.algebraic_simplified += 1;
                         }
-                        (Some(ConstVal::I32(1)), _)
-                            if types.get(&rhs) == Some(&SsaType::Int32) =>
+                        (ConstVal::I32(1), _)
+                            if types.get(rhs as usize).copied().flatten()
+                                == Some(SsaType::Int32) =>
                         {
-                            subst.insert(def.id, rhs);
+                            subst[id_idx] = rhs;
+                            has_subst = true;
                             stats.algebraic_simplified += 1;
                         }
-                        (_, Some(ConstVal::I32(0)))
-                            if types.get(&lhs) == Some(&SsaType::Int32) =>
+                        (_, ConstVal::I32(0))
+                            if types.get(lhs as usize).copied().flatten()
+                                == Some(SsaType::Int32) =>
                         {
                             def.inst = SsaInst::ConstI32(0);
                             def.ty = SsaType::Int32;
-                            consts.insert(def.id, ConstVal::I32(0));
+                            consts[id_idx] = ConstVal::I32(0);
                             stats.algebraic_simplified += 1;
                         }
-                        (Some(ConstVal::I32(0)), _)
-                            if types.get(&rhs) == Some(&SsaType::Int32) =>
+                        (ConstVal::I32(0), _)
+                            if types.get(rhs as usize).copied().flatten()
+                                == Some(SsaType::Int32) =>
                         {
                             def.inst = SsaInst::ConstI32(0);
                             def.ty = SsaType::Int32;
-                            consts.insert(def.id, ConstVal::I32(0));
+                            consts[id_idx] = ConstVal::I32(0);
                             stats.algebraic_simplified += 1;
                         }
                         _ => {}
@@ -593,34 +755,37 @@ fn pass_const_fold_and_simplify(func: &mut SsaFunction, stats: &mut OptStats) {
                 }
                 SsaInst::AddF64 { lhs, rhs } => {
                     let (lhs, rhs) = (*lhs, *rhs);
-                    if let (Some(ConstVal::F64(a)), Some(ConstVal::F64(b))) =
-                        (consts.get(&lhs).copied(), consts.get(&rhs).copied())
-                    {
+                    if let (ConstVal::F64(a), ConstVal::F64(b)) = (
+                        consts.get(lhs as usize).copied().unwrap_or(ConstVal::None),
+                        consts.get(rhs as usize).copied().unwrap_or(ConstVal::None),
+                    ) {
                         let sum = a + b;
                         def.inst = SsaInst::ConstF64(sum);
                         def.ty = SsaType::Float64;
-                        consts.insert(def.id, ConstVal::F64(sum));
+                        consts[id_idx] = ConstVal::F64(sum);
                         stats.constants_folded += 1;
                     }
                 }
                 SsaInst::MulF64 { lhs, rhs } => {
                     let (lhs, rhs) = (*lhs, *rhs);
-                    if let (Some(ConstVal::F64(a)), Some(ConstVal::F64(b))) =
-                        (consts.get(&lhs).copied(), consts.get(&rhs).copied())
-                    {
+                    if let (ConstVal::F64(a), ConstVal::F64(b)) = (
+                        consts.get(lhs as usize).copied().unwrap_or(ConstVal::None),
+                        consts.get(rhs as usize).copied().unwrap_or(ConstVal::None),
+                    ) {
                         let prod = a * b;
                         def.inst = SsaInst::ConstF64(prod);
                         def.ty = SsaType::Float64;
-                        consts.insert(def.id, ConstVal::F64(prod));
+                        consts[id_idx] = ConstVal::F64(prod);
                         stats.constants_folded += 1;
                     }
                 }
                 SsaInst::CmpLtI32 { lhs, rhs } => {
                     let (lhs, rhs) = (*lhs, *rhs);
-                    if let (Some(ConstVal::I32(a)), Some(ConstVal::I32(b))) =
-                        (consts.get(&lhs).copied(), consts.get(&rhs).copied())
-                    {
-                        consts.insert(def.id, ConstVal::Bool(a < b));
+                    if let (ConstVal::I32(a), ConstVal::I32(b)) = (
+                        consts.get(lhs as usize).copied().unwrap_or(ConstVal::None),
+                        consts.get(rhs as usize).copied().unwrap_or(ConstVal::None),
+                    ) {
+                        consts[id_idx] = ConstVal::Bool(a < b);
                     }
                 }
                 SsaInst::Phi { incoming } => {
@@ -642,16 +807,20 @@ fn pass_const_fold_and_simplify(func: &mut SsaFunction, stats: &mut OptStats) {
                     }
                     if all_same {
                         if let Some(u) = unique {
-                            subst.insert(def.id, u);
-                            if let Some(c) = consts.get(&u).copied() {
-                                consts.insert(def.id, c);
+                            subst[id_idx] = u;
+                            has_subst = true;
+                            let cu = consts.get(u as usize).copied().unwrap_or(ConstVal::None);
+                            if cu != ConstVal::None {
+                                consts[id_idx] = cu;
                             }
                             stats.algebraic_simplified += 1;
                         }
                     }
                 }
                 SsaInst::Branch { cond, then_bb, else_bb } => {
-                    if let Some(ConstVal::Bool(b)) = consts.get(cond).copied() {
+                    if let ConstVal::Bool(b) =
+                        consts.get(*cond as usize).copied().unwrap_or(ConstVal::None)
+                    {
                         let target = if b { *then_bb } else { *else_bb };
                         def.inst = SsaInst::Jump { target };
                         stats.branches_folded += 1;
@@ -662,22 +831,25 @@ fn pass_const_fold_and_simplify(func: &mut SsaFunction, stats: &mut OptStats) {
         }
     }
 
-    if !subst.is_empty() {
+    if has_subst {
         for bb in &mut func.blocks {
             for def in &mut bb.defs {
-                def.inst.rewrite_uses(|v| resolve_subst(&subst, v));
+                def.inst.rewrite_uses(|v| resolve_subst_flat(subst, v));
             }
         }
     }
 }
 
-/// Control-flow graph and dominator tree computed via Cooper–Harvey–Kennedy.
+/// Control-flow graph and dominator tree computed via Cooper–Harvey–Kennedy,
+/// augmented with Euler-tour timestamps for O(1) dominance queries.
 struct DomInfo {
     reachable: Vec<bool>,
     preds: Vec<Vec<BlockId>>,
     rpo: Vec<BlockId>,
-    idom: Vec<Option<BlockId>>,
+    rpo_num: Vec<u32>,
     dom_children: Vec<Vec<BlockId>>,
+    tin: Vec<u32>,
+    tout: Vec<u32>,
 }
 
 impl DomInfo {
@@ -686,14 +858,16 @@ impl DomInfo {
         let mut reachable = vec![false; n];
         let mut postorder = Vec::with_capacity(n);
 
-        // Iterative DFS to compute postorder from entry block 0.
+        // Iterative DFS to compute postorder from entry block 0 (zero-alloc successors).
         if n > 0 {
-            let mut stack: Vec<(BlockId, usize)> = vec![(0, 0)];
+            let mut stack: Vec<(BlockId, u8)> = Vec::with_capacity(n.min(64));
+            stack.push((0, 0));
             reachable[0] = true;
             while let Some((bb, idx)) = stack.last_mut() {
-                let succs = func.blocks[*bb as usize].successors();
-                if *idx < succs.len() {
-                    let next = succs[*idx];
+                let (succs, succ_len) = func.blocks[*bb as usize].successors_inline();
+                let cur_idx = *idx as usize;
+                if cur_idx < succ_len {
+                    let next = succs[cur_idx];
                     *idx += 1;
                     if (next as usize) < n && !reachable[next as usize] {
                         reachable[next as usize] = true;
@@ -708,9 +882,9 @@ impl DomInfo {
 
         let mut rpo = postorder;
         rpo.reverse();
-        let mut rpo_num = vec![usize::MAX; n];
+        let mut rpo_num = vec![u32::MAX; n];
         for (i, &b) in rpo.iter().enumerate() {
-            rpo_num[b as usize] = i;
+            rpo_num[b as usize] = i as u32;
         }
 
         let mut preds = vec![Vec::new(); n];
@@ -718,25 +892,28 @@ impl DomInfo {
             if !reachable[bb.id as usize] {
                 continue;
             }
-            for s in bb.successors() {
+            let (succs, succ_len) = bb.successors_inline();
+            for &s in &succs[..succ_len] {
                 if (s as usize) < n && reachable[s as usize] {
                     preds[s as usize].push(bb.id);
                 }
             }
         }
 
-        let mut idom: Vec<Option<BlockId>> = vec![None; n];
+        let mut idom: Vec<BlockId> = vec![NO_VAL; n];
         if n > 0 {
-            idom[0] = Some(0);
+            idom[0] = 0;
         }
 
-        let intersect = |mut b1: BlockId, mut b2: BlockId, idom: &[Option<BlockId>]| -> BlockId {
+        let intersect = |mut b1: BlockId, mut b2: BlockId, idom: &[BlockId]| -> BlockId {
             while b1 != b2 {
                 while rpo_num[b1 as usize] > rpo_num[b2 as usize] {
-                    b1 = idom[b1 as usize].unwrap_or(0);
+                    let next = idom[b1 as usize];
+                    b1 = if next == NO_VAL { 0 } else { next };
                 }
                 while rpo_num[b2 as usize] > rpo_num[b1 as usize] {
-                    b2 = idom[b2 as usize].unwrap_or(0);
+                    let next = idom[b2 as usize];
+                    b2 = if next == NO_VAL { 0 } else { next };
                 }
             }
             b1
@@ -746,12 +923,13 @@ impl DomInfo {
         while changed {
             changed = false;
             for &b in rpo.iter().skip(1) {
-                let mut new_idom: Option<BlockId> = None;
+                let mut new_idom = NO_VAL;
                 for &p in &preds[b as usize] {
-                    if idom[p as usize].is_some() {
-                        new_idom = match new_idom {
-                            None => Some(p),
-                            Some(cur) => Some(intersect(p, cur, &idom)),
+                    if idom[p as usize] != NO_VAL {
+                        new_idom = if new_idom == NO_VAL {
+                            p
+                        } else {
+                            intersect(p, new_idom, &idom)
                         };
                     }
                 }
@@ -764,9 +942,32 @@ impl DomInfo {
 
         let mut dom_children = vec![Vec::new(); n];
         for &b in rpo.iter().skip(1) {
-            if let Some(parent) = idom[b as usize] {
-                if parent != b {
-                    dom_children[parent as usize].push(b);
+            let parent = idom[b as usize];
+            if parent != NO_VAL && parent != b {
+                dom_children[parent as usize].push(b);
+            }
+        }
+
+        // Iterative Euler tour on the dominator tree for O(1) `dominates(a, b)`.
+        let mut tin = vec![0u32; n];
+        let mut tout = vec![0u32; n];
+        if n > 0 && reachable[0] {
+            let mut timer = 0u32;
+            let mut stack: Vec<(BlockId, usize)> = Vec::with_capacity(n.min(64));
+            tin[0] = timer;
+            timer += 1;
+            stack.push((0, 0));
+            while let Some((node, idx)) = stack.last_mut() {
+                let children = &dom_children[*node as usize];
+                if *idx < children.len() {
+                    let child = children[*idx];
+                    *idx += 1;
+                    tin[child as usize] = timer;
+                    timer += 1;
+                    stack.push((child, 0));
+                } else {
+                    tout[*node as usize] = timer;
+                    stack.pop();
                 }
             }
         }
@@ -775,25 +976,22 @@ impl DomInfo {
             reachable,
             preds,
             rpo,
-            idom,
+            rpo_num,
             dom_children,
+            tin,
+            tout,
         }
     }
 
-    /// Returns `true` if block `a` dominates block `b`.
-    fn dominates(&self, a: BlockId, mut b: BlockId) -> bool {
-        if !self.reachable[a as usize] || !self.reachable[b as usize] {
-            return false;
-        }
-        loop {
-            if a == b {
-                return true;
-            }
-            match self.idom[b as usize] {
-                Some(parent) if parent != b => b = parent,
-                _ => return false,
-            }
-        }
+    /// Returns `true` if block `a` dominates block `b` in O(1) time.
+    #[inline]
+    fn dominates(&self, a: BlockId, b: BlockId) -> bool {
+        let ai = a as usize;
+        let bi = b as usize;
+        self.reachable[ai]
+            && self.reachable[bi]
+            && self.tin[ai] <= self.tin[bi]
+            && self.tout[bi] <= self.tout[ai]
     }
 }
 
@@ -809,6 +1007,34 @@ enum GvnKey {
     CmpLtI32(ValueId, ValueId),
 }
 
+#[inline]
+fn hash_gvn_key(key: GvnKey) -> usize {
+    let (tag, a, b): (u64, u64, u64) = match key {
+        GvnKey::ConstI32(n) => (1, n as u32 as u64, 0),
+        GvnKey::ConstF64(bits) => (2, bits, bits >> 32),
+        GvnKey::AddI32(x, y) => (3, x as u64, y as u64),
+        GvnKey::SubI32(x, y) => (4, x as u64, y as u64),
+        GvnKey::MulI32(x, y) => (5, x as u64, y as u64),
+        GvnKey::AddF64(x, y) => (6, x as u64, y as u64),
+        GvnKey::MulF64(x, y) => (7, x as u64, y as u64),
+        GvnKey::CmpLtI32(x, y) => (8, x as u64, y as u64),
+    };
+    let mut h = tag.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= a.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= b.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    (h ^ (h >> 31)) as usize
+}
+
+#[inline]
+fn hash_shape_key(obj: ValueId, shape: ShapeId) -> usize {
+    let mut h = (obj as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (shape as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (h ^ (h >> 31)) as usize
+}
+
+#[inline]
 fn gvn_key(inst: &SsaInst) -> Option<GvnKey> {
     let norm = |a: ValueId, b: ValueId| if a <= b { (a, b) } else { (b, a) };
     match *inst {
@@ -836,262 +1062,510 @@ fn gvn_key(inst: &SsaInst) -> Option<GvnKey> {
     }
 }
 
+#[inline]
+fn hash_val_id(v: ValueId) -> usize {
+    let mut h = (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    (h ^ (h >> 31)) as usize
+}
+
 /// Pass 2: Dominator-tree Global Value Numbering (GVN) & Redundant Guard Elimination (RGE).
-fn pass_gvn_and_rge(func: &mut SsaFunction, stats: &mut OptStats) {
-    let dom = DomInfo::compute(func);
+///
+/// Uses scoped open-addressed tables with LIFO undo logs instead of cloning maps per block.
+fn pass_gvn_and_rge(
+    func: &mut SsaFunction,
+    dom: &DomInfo,
+    scratch: &mut OptScratch,
+    stats: &mut OptStats,
+) {
     if func.blocks.is_empty() || !dom.reachable[0] {
         return;
     }
 
-    let mut subst: BTreeMap<ValueId, ValueId> = BTreeMap::new();
-    let mut to_remove: BTreeSet<(BlockId, ValueId)> = BTreeSet::new();
+    let mut total_insts = 0usize;
+    let mut shape_guard_count = 0usize;
+    let mut int_guard_count = 0usize;
+    for &bb_id in &dom.rpo {
+        let defs = &func.blocks[bb_id as usize].defs;
+        total_insts += defs.len();
+        for def in defs {
+            match def.inst {
+                SsaInst::GuardShape { .. } => shape_guard_count += 1,
+                SsaInst::GuardInt32 { .. } => int_guard_count += 1,
+                _ => {}
+            }
+        }
+    }
 
-    #[allow(clippy::too_many_arguments)]
-    fn visit(
-        bb_id: BlockId,
-        func: &mut SsaFunction,
-        dom: &DomInfo,
-        gvn_table: &BTreeMap<GvnKey, ValueId>,
-        shape_guards: &BTreeMap<(ValueId, ShapeId), ValueId>,
-        int_guards: &BTreeMap<ValueId, ValueId>,
-        subst: &mut BTreeMap<ValueId, ValueId>,
-        to_remove: &mut BTreeSet<(BlockId, ValueId)>,
-        stats: &mut OptStats,
-    ) {
-        let mut local_gvn = gvn_table.clone();
-        let mut local_shapes = shape_guards.clone();
-        let mut local_ints = int_guards.clone();
+    let gvn_cap = total_insts.saturating_mul(2).next_power_of_two().max(16);
+    if scratch.gvn_table.len() < gvn_cap {
+        scratch.gvn_table.resize(gvn_cap, None);
+    }
+    scratch.gvn_undo.clear();
 
-        for def in &mut func.blocks[bb_id as usize].defs {
-            def.inst.rewrite_uses(|v| resolve_subst(subst, v));
+    let shape_cap = if shape_guard_count > 0 {
+        shape_guard_count.saturating_mul(2).next_power_of_two().max(16)
+    } else {
+        0
+    };
+    if scratch.shape_table.len() < shape_cap {
+        scratch.shape_table.resize(shape_cap, None);
+    }
+    scratch.shape_active.clear();
+    scratch.shape_undo.clear();
 
+    let int_cap = if int_guard_count > 0 {
+        int_guard_count.saturating_mul(2).next_power_of_two().max(16)
+    } else {
+        0
+    };
+    if scratch.int_table.len() < int_cap {
+        scratch.int_table.resize(int_cap, None);
+    }
+    scratch.int_undo.clear();
+    scratch.subst.fill(NO_VAL);
+
+    struct GvnCtx<'a> {
+        func: &'a mut SsaFunction,
+        dom: &'a DomInfo,
+        gvn_table: &'a mut [Option<(GvnKey, ValueId)>],
+        gvn_mask: usize,
+        gvn_undo: &'a mut Vec<u32>,
+        shape_table: &'a mut [Option<((ValueId, ShapeId), ValueId)>],
+        shape_mask: usize,
+        shape_active: &'a mut Vec<u32>,
+        shape_undo: &'a mut Vec<ShapeUndo>,
+        int_table: &'a mut [Option<(ValueId, ValueId)>],
+        int_mask: usize,
+        int_undo: &'a mut Vec<u32>,
+        subst: &'a mut [ValueId],
+        has_subst: bool,
+        stats: &'a mut OptStats,
+    }
+
+    fn visit(bb_id: BlockId, ctx: &mut GvnCtx<'_>) {
+        let gvn_mark = ctx.gvn_undo.len();
+        let shape_mark = ctx.shape_undo.len();
+        let int_mark = ctx.int_undo.len();
+
+        let defs = &mut ctx.func.blocks[bb_id as usize].defs;
+        let mut write = 0usize;
+        for read in 0..defs.len() {
+            let def = &mut defs[read];
+            if ctx.has_subst {
+                let subst_ref: &[ValueId] = ctx.subst;
+                def.inst.rewrite_uses(|v| resolve_subst_flat(subst_ref, v));
+            }
+
+            let mut remove = false;
             match &def.inst {
-                SsaInst::GuardShape { obj, expected_shape, .. } => {
+                SsaInst::GuardShape {
+                    obj,
+                    expected_shape,
+                    ..
+                } => {
                     let key = (*obj, *expected_shape);
-                    if let Some(&prev) = local_shapes.get(&key) {
-                        subst.insert(def.id, prev);
-                        to_remove.insert((bb_id, def.id));
-                        stats.guards_eliminated += 1;
-                    } else {
-                        local_shapes.insert(key, def.id);
+                    let mut idx = hash_shape_key(key.0, key.1) & ctx.shape_mask;
+                    loop {
+                        match ctx.shape_table[idx] {
+                            Some((k, prev)) if k == key => {
+                                ctx.subst[def.id as usize] = prev;
+                                ctx.has_subst = true;
+                                remove = true;
+                                ctx.stats.guards_eliminated += 1;
+                                break;
+                            }
+                            Some(_) => {
+                                idx = (idx + 1) & ctx.shape_mask;
+                            }
+                            None => {
+                                ctx.shape_table[idx] = Some((key, def.id));
+                                ctx.shape_active.push(idx as u32);
+                                ctx.shape_undo.push(ShapeUndo::Insert(idx as u32));
+                                break;
+                            }
+                        }
                     }
                 }
                 SsaInst::GuardInt32 { val, .. } => {
-                    if let Some(&prev) = local_ints.get(val) {
-                        subst.insert(def.id, prev);
-                        to_remove.insert((bb_id, def.id));
-                        stats.guards_eliminated += 1;
-                    } else {
-                        local_ints.insert(*val, def.id);
+                    let v = *val;
+                    let mut idx = hash_val_id(v) & ctx.int_mask;
+                    loop {
+                        match ctx.int_table[idx] {
+                            Some((k, prev)) if k == v => {
+                                ctx.subst[def.id as usize] = prev;
+                                ctx.has_subst = true;
+                                remove = true;
+                                ctx.stats.guards_eliminated += 1;
+                                break;
+                            }
+                            Some(_) => {
+                                idx = (idx + 1) & ctx.int_mask;
+                            }
+                            None => {
+                                ctx.int_table[idx] = Some((v, def.id));
+                                ctx.int_undo.push(idx as u32);
+                                break;
+                            }
+                        }
                     }
                 }
                 SsaInst::StorePropIc { .. } => {
                     // Conservatively invalidate shape facts after property stores in case
                     // an object transitions shape or aliases another reference.
-                    local_shapes.clear();
+                    if !ctx.shape_active.is_empty() {
+                        let mut saved = Vec::with_capacity(ctx.shape_active.len());
+                        for slot in ctx.shape_active.drain(..) {
+                            if let Some(entry) = ctx.shape_table[slot as usize].take() {
+                                saved.push((slot, entry));
+                            }
+                        }
+                        ctx.shape_undo.push(ShapeUndo::Cleared(saved));
+                    }
                 }
                 _ => {
                     if let Some(key) = gvn_key(&def.inst) {
-                        if let Some(&prev) = local_gvn.get(&key) {
-                            subst.insert(def.id, prev);
-                            to_remove.insert((bb_id, def.id));
-                            stats.gvn_eliminated += 1;
-                        } else {
-                            local_gvn.insert(key, def.id);
+                        let mut idx = hash_gvn_key(key) & ctx.gvn_mask;
+                        loop {
+                            match ctx.gvn_table[idx] {
+                                Some((k, prev)) if k == key => {
+                                    ctx.subst[def.id as usize] = prev;
+                                    ctx.has_subst = true;
+                                    remove = true;
+                                    ctx.stats.gvn_eliminated += 1;
+                                    break;
+                                }
+                                Some(_) => {
+                                    idx = (idx + 1) & ctx.gvn_mask;
+                                }
+                                None => {
+                                    ctx.gvn_table[idx] = Some((key, def.id));
+                                    ctx.gvn_undo.push(idx as u32);
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
             }
+
+            if !remove {
+                if write != read {
+                    defs.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        defs.truncate(write);
+
+        let child_count = ctx.dom.dom_children[bb_id as usize].len();
+        for ci in 0..child_count {
+            let child = ctx.dom.dom_children[bb_id as usize][ci];
+            visit(child, ctx);
         }
 
-        let children = dom.dom_children[bb_id as usize].clone();
-        for child in children {
-            visit(
-                child,
-                func,
-                dom,
-                &local_gvn,
-                &local_shapes,
-                &local_ints,
-                subst,
-                to_remove,
-                stats,
-            );
+        // Unwind scoped tables in strict LIFO order so parent/sibling blocks see exact facts.
+        while ctx.gvn_undo.len() > gvn_mark {
+            let slot = ctx.gvn_undo.pop().unwrap() as usize;
+            ctx.gvn_table[slot] = None;
+        }
+        while ctx.int_undo.len() > int_mark {
+            let slot = ctx.int_undo.pop().unwrap() as usize;
+            ctx.int_table[slot] = None;
+        }
+        while ctx.shape_undo.len() > shape_mark {
+            match ctx.shape_undo.pop().unwrap() {
+                ShapeUndo::Insert(slot) => {
+                    ctx.shape_table[slot as usize] = None;
+                    ctx.shape_active.pop();
+                }
+                ShapeUndo::Cleared(saved) => {
+                    for (slot, entry) in saved {
+                        ctx.shape_table[slot as usize] = Some(entry);
+                        ctx.shape_active.push(slot);
+                    }
+                }
+            }
         }
     }
 
-    let empty_gvn = BTreeMap::new();
-    let empty_shapes = BTreeMap::new();
-    let empty_ints = BTreeMap::new();
-    visit(
-        0,
+    let mut ctx = GvnCtx {
         func,
-        &dom,
-        &empty_gvn,
-        &empty_shapes,
-        &empty_ints,
-        &mut subst,
-        &mut to_remove,
+        dom,
+        gvn_table: &mut scratch.gvn_table[..gvn_cap],
+        gvn_mask: gvn_cap - 1,
+        gvn_undo: &mut scratch.gvn_undo,
+        shape_table: &mut scratch.shape_table[..shape_cap],
+        shape_mask: shape_cap.saturating_sub(1),
+        shape_active: &mut scratch.shape_active,
+        shape_undo: &mut scratch.shape_undo,
+        int_table: &mut scratch.int_table[..int_cap],
+        int_mask: int_cap.saturating_sub(1),
+        int_undo: &mut scratch.int_undo,
+        subst: &mut scratch.subst,
+        has_subst: false,
         stats,
-    );
+    };
 
-    if !to_remove.is_empty() || !subst.is_empty() {
+    visit(0, &mut ctx);
+    let has_subst = ctx.has_subst;
+
+    if has_subst {
+        let subst_ref: &[ValueId] = &scratch.subst;
         for bb in &mut func.blocks {
-            let bb_id = bb.id;
-            bb.defs.retain(|d| !to_remove.contains(&(bb_id, d.id)));
             for def in &mut bb.defs {
-                def.inst.rewrite_uses(|v| resolve_subst(&subst, v));
+                def.inst.rewrite_uses(|v| resolve_subst_flat(subst_ref, v));
             }
         }
     }
 }
 
 /// Pass 3: Loop-Invariant Code Motion (LICM) for single-entry natural loops.
-fn pass_licm(func: &mut SsaFunction, stats: &mut OptStats) {
-    let dom = DomInfo::compute(func);
+fn pass_licm(
+    func: &mut SsaFunction,
+    dom: &DomInfo,
+    scratch: &mut OptScratch,
+    stats: &mut OptStats,
+) {
     if func.blocks.is_empty() {
         return;
     }
 
-    // Discover natural loops via back-edges `latch -> header` where `header` dominates `latch`.
-    let mut loops: BTreeMap<BlockId, BTreeSet<BlockId>> = BTreeMap::new();
+    // Discover natural loop back-edges `latch -> header` where `header` dominates `latch`.
+    let mut back_edges: Vec<(BlockId, BlockId)> = Vec::new();
     for &u in &dom.rpo {
-        for s in func.blocks[u as usize].successors() {
-            if dom.dominates(s, u) {
-                let body = loops.entry(s).or_default();
-                body.insert(s);
-                body.insert(u);
-                let mut worklist = vec![u];
-                while let Some(curr) = worklist.pop() {
-                    if curr == s {
-                        continue;
-                    }
-                    for &p in &dom.preds[curr as usize] {
-                        if body.insert(p) {
-                            worklist.push(p);
-                        }
-                    }
-                }
+        let (succs, succ_len) = func.blocks[u as usize].successors_inline();
+        for &s in &succs[..succ_len] {
+            if (s as usize) < func.blocks.len() && dom.dominates(s, u) {
+                back_edges.push((s, u));
             }
         }
     }
+    if back_edges.is_empty() {
+        return;
+    }
+    // Sort by ascending header BlockId to preserve deterministic processing order.
+    back_edges.sort_unstable_by_key(|&(h, _)| h);
 
-    for (header, body) in loops {
+    let in_body = &mut scratch.in_body;
+    let defined_in_loop = &mut scratch.defined_in_loop;
+    let mut body_blocks: Vec<BlockId> = Vec::new();
+    let mut defined_ids: Vec<ValueId> = Vec::new();
+    let mut worklist: Vec<BlockId> = Vec::new();
+    let mut to_hoist: Vec<SsaDef> = Vec::new();
+    let mut block_hoist_idx: Vec<usize> = Vec::new();
+
+    let mut edge_i = 0usize;
+    while edge_i < back_edges.len() {
+        let header = back_edges[edge_i].0;
+        body_blocks.clear();
+        worklist.clear();
+
+        in_body[header as usize] = true;
+        body_blocks.push(header);
+
+        while edge_i < back_edges.len() && back_edges[edge_i].0 == header {
+            let latch = back_edges[edge_i].1;
+            if !in_body[latch as usize] {
+                in_body[latch as usize] = true;
+                body_blocks.push(latch);
+            }
+            worklist.push(latch);
+            edge_i += 1;
+        }
+
+        while let Some(curr) = worklist.pop() {
+            if curr == header {
+                continue;
+            }
+            for &p in &dom.preds[curr as usize] {
+                if !in_body[p as usize] {
+                    in_body[p as usize] = true;
+                    body_blocks.push(p);
+                    worklist.push(p);
+                }
+            }
+        }
+
         func.blocks[header as usize].is_loop_header = true;
 
         // Require a single outside preheader that jumps unconditionally to `header`.
-        let outside_preds: Vec<BlockId> = dom.preds[header as usize]
-            .iter()
-            .copied()
-            .filter(|p| !body.contains(p))
-            .collect();
-        if outside_preds.len() != 1 {
-            continue;
+        let mut outside_count = 0usize;
+        let mut preheader = 0 as BlockId;
+        for &p in &dom.preds[header as usize] {
+            if !in_body[p as usize] {
+                outside_count += 1;
+                preheader = p;
+                if outside_count > 1 {
+                    break;
+                }
+            }
         }
-        let preheader = outside_preds[0];
-        let preheader_is_uncond = matches!(
-            func.blocks[preheader as usize].defs.last().map(|d| &d.inst),
-            Some(SsaInst::Jump { target }) if *target == header
-        );
-        if !preheader_is_uncond {
+        let valid_preheader = outside_count == 1
+            && matches!(
+                func.blocks[preheader as usize].defs.last().map(|d| &d.inst),
+                Some(SsaInst::Jump { target }) if *target == header
+            );
+        if !valid_preheader {
+            for &b in &body_blocks {
+                in_body[b as usize] = false;
+            }
             continue;
         }
 
+        // Order loop body blocks by RPO so invariant chains hoist cleanly in one pass.
+        if body_blocks.len() > 1 {
+            body_blocks.sort_unstable_by_key(|&b| dom.rpo_num[b as usize]);
+        }
+
         // Collect all ValueIds defined inside the loop body and check for shape-mutating stores.
-        let mut defined_in_loop: BTreeSet<ValueId> = BTreeSet::new();
+        defined_ids.clear();
         let mut has_store_in_loop = false;
-        for &bb_id in &body {
+        for &bb_id in &body_blocks {
             for def in &func.blocks[bb_id as usize].defs {
-                defined_in_loop.insert(def.id);
+                defined_in_loop[def.id as usize] = true;
+                defined_ids.push(def.id);
                 if matches!(def.inst, SsaInst::StorePropIc { .. }) {
                     has_store_in_loop = true;
                 }
             }
         }
 
-        // Collect loop latches so we know which blocks always execute on loop entry.
-        // The loop header always executes upon entry from `preheader`.
-        let mut to_hoist: Vec<(BlockId, SsaDef)> = Vec::new();
-        let mut uses = Vec::new();
-
-        // Check blocks in RPO order so invariant chains hoist cleanly.
-        for &bb_id in &dom.rpo {
-            if !body.contains(&bb_id) {
-                continue;
-            }
+        to_hoist.clear();
+        for &bb_id in &body_blocks {
             let executes_unconditionally_on_entry = bb_id == header;
-            for def in &func.blocks[bb_id as usize].defs {
-                let can_hoist = match &def.inst {
-                    SsaInst::ConstI32(_) | SsaInst::ConstF64(_) => true,
-                    SsaInst::GuardShape { obj, .. } => {
-                        executes_unconditionally_on_entry
-                            && !has_store_in_loop
-                            && !defined_in_loop.contains(obj)
-                    }
-                    SsaInst::GuardInt32 { val, .. } => {
-                        executes_unconditionally_on_entry && !defined_in_loop.contains(val)
-                    }
-                    SsaInst::AddF64 { .. } | SsaInst::MulF64 { .. } | SsaInst::CmpLtI32 { .. } => {
-                        uses.clear();
-                        def.inst.collect_uses(&mut uses);
-                        uses.iter().all(|u| !defined_in_loop.contains(u))
-                    }
-                    _ => false,
-                };
+            block_hoist_idx.clear();
+            {
+                let defs = &func.blocks[bb_id as usize].defs;
+                for (idx, def) in defs.iter().enumerate() {
+                    let can_hoist = match &def.inst {
+                        SsaInst::ConstI32(_) | SsaInst::ConstF64(_) => true,
+                        SsaInst::GuardShape { obj, .. } => {
+                            executes_unconditionally_on_entry
+                                && !has_store_in_loop
+                                && !defined_in_loop.get(*obj as usize).copied().unwrap_or(false)
+                        }
+                        SsaInst::GuardInt32 { val, .. } => {
+                            executes_unconditionally_on_entry
+                                && !defined_in_loop.get(*val as usize).copied().unwrap_or(false)
+                        }
+                        SsaInst::AddF64 { .. }
+                        | SsaInst::MulF64 { .. }
+                        | SsaInst::CmpLtI32 { .. } => def
+                            .inst
+                            .all_uses(|u| !defined_in_loop.get(u as usize).copied().unwrap_or(false)),
+                        _ => false,
+                    };
 
-                if can_hoist {
-                    to_hoist.push((bb_id, def.clone()));
-                    // Once hoisted, it is no longer defined inside the loop.
-                    defined_in_loop.remove(&def.id);
+                    if can_hoist {
+                        block_hoist_idx.push(idx);
+                        // Once hoisted, it is no longer defined inside the loop.
+                        defined_in_loop[def.id as usize] = false;
+                    }
                 }
+            }
+
+            if !block_hoist_idx.is_empty() {
+                let old_defs = core::mem::take(&mut func.blocks[bb_id as usize].defs);
+                let mut kept = Vec::with_capacity(old_defs.len() - block_hoist_idx.len());
+                let mut hi = 0usize;
+                for (idx, def) in old_defs.into_iter().enumerate() {
+                    if hi < block_hoist_idx.len() && idx == block_hoist_idx[hi] {
+                        to_hoist.push(def);
+                        hi += 1;
+                    } else {
+                        kept.push(def);
+                    }
+                }
+                func.blocks[bb_id as usize].defs = kept;
             }
         }
 
         if !to_hoist.is_empty() {
-            let hoisted_ids: BTreeSet<ValueId> = to_hoist.iter().map(|(_, d)| d.id).collect();
-            for &bb_id in &body {
-                func.blocks[bb_id as usize]
-                    .defs
-                    .retain(|d| !hoisted_ids.contains(&d.id));
+            let hoisted_n = to_hoist.len();
+            let pre_defs = &mut func.blocks[preheader as usize].defs;
+            let term = if pre_defs.last().is_some_and(|d| d.inst.is_terminator()) {
+                pre_defs.pop()
+            } else {
+                None
+            };
+            pre_defs.append(&mut to_hoist);
+            if let Some(t) = term {
+                pre_defs.push(t);
             }
-            for (_, def) in to_hoist {
-                func.insert_before_terminator(preheader, def);
-                stats.licm_hoisted += 1;
-            }
+            stats.licm_hoisted += hoisted_n;
+        }
+
+        // Reset sparse flags in O(|loop|) instead of clearing entire function arrays.
+        for &id in &defined_ids {
+            defined_in_loop[id as usize] = false;
+        }
+        for &b in &body_blocks {
+            in_body[b as usize] = false;
         }
     }
 }
 
-/// Pass 4: Worklist-based Dead Code Elimination (DCE).
-fn pass_dce(func: &mut SsaFunction, stats: &mut OptStats) {
-    let dom = DomInfo::compute(func);
-    let mut def_map: BTreeMap<ValueId, (BlockId, usize)> = BTreeMap::new();
-    let mut live: BTreeSet<ValueId> = BTreeSet::new();
-    let mut worklist: Vec<ValueId> = Vec::new();
+/// Pass 4: Worklist-based Dead Code Elimination (DCE) using flat bitsets and zero-alloc use visits.
+fn pass_dce(
+    func: &mut SsaFunction,
+    dom: &DomInfo,
+    scratch: &mut OptScratch,
+    stats: &mut OptStats,
+) {
+    let def_map = &mut scratch.def_map;
+    let num_vals = def_map.len();
+    let live_bits = &mut scratch.live_bits;
+    let worklist = &mut scratch.worklist;
+    def_map.fill((NO_VAL, 0));
+    live_bits.fill(0);
+    worklist.clear();
+
+    #[inline]
+    fn mark_live(live_bits: &mut [u64], num_vals: usize, id: ValueId) -> bool {
+        let idx = id as usize;
+        if idx >= num_vals {
+            return false;
+        }
+        let word_idx = idx >> 6;
+        let mask = 1u64 << (idx & 63);
+        let w = &mut live_bits[word_idx];
+        if (*w & mask) == 0 {
+            *w |= mask;
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn is_live(live_bits: &[u64], id: ValueId) -> bool {
+        let word_idx = (id as usize) >> 6;
+        let mask = 1u64 << ((id as usize) & 63);
+        live_bits.get(word_idx).is_some_and(|w| (*w & mask) != 0)
+    }
 
     for bb in &func.blocks {
         if !dom.reachable[bb.id as usize] {
             continue;
         }
         for (idx, def) in bb.defs.iter().enumerate() {
-            def_map.insert(def.id, (bb.id, idx));
-            if !def.inst.is_pure_for_dce() && live.insert(def.id) {
+            def_map[def.id as usize] = (bb.id, idx as u32);
+            if !def.inst.is_pure_for_dce() && mark_live(live_bits, num_vals, def.id) {
                 worklist.push(def.id);
             }
         }
     }
 
-    let mut uses = Vec::new();
     while let Some(v) = worklist.pop() {
-        if let Some(&(bb_id, idx)) = def_map.get(&v) {
-            uses.clear();
-            func.blocks[bb_id as usize].defs[idx]
-                .inst
-                .collect_uses(&mut uses);
-            for &u in &uses {
-                if live.insert(u) {
-                    worklist.push(u);
-                }
+        if let Some(&(bb_id, idx)) = def_map.get(v as usize) {
+            if bb_id != NO_VAL {
+                func.blocks[bb_id as usize].defs[idx as usize]
+                    .inst
+                    .for_each_use(|u| {
+                        if mark_live(live_bits, num_vals, u) {
+                            worklist.push(u);
+                        }
+                    });
             }
         }
     }
@@ -1106,7 +1580,7 @@ fn pass_dce(func: &mut SsaFunction, stats: &mut OptStats) {
             continue;
         }
         let before = bb.defs.len();
-        bb.defs.retain(|d| live.contains(&d.id));
+        bb.defs.retain(|d| is_live(live_bits, d.id));
         stats.dead_eliminated += before - bb.defs.len();
     }
 }
@@ -1142,6 +1616,26 @@ pub enum PolyIcState {
     Megamorphic,
 }
 
+const MEGA_INDEX_SIZE: usize = 128;
+const MEGA_INDEX_MASK: usize = MEGA_INDEX_SIZE - 1;
+const MEGA_INDEX_EMPTY: u8 = u8::MAX;
+
+#[inline]
+const fn mega_hash(shape_id: ShapeId) -> usize {
+    ((shape_id.wrapping_mul(0x9E37_79B9)) >> 25) as usize & MEGA_INDEX_MASK
+}
+
+fn rebuild_mega_index(table: &[IcEntry], index: &mut [u8; MEGA_INDEX_SIZE]) {
+    index.fill(MEGA_INDEX_EMPTY);
+    for (pos, entry) in table.iter().enumerate() {
+        let mut h = mega_hash(entry.shape_id);
+        while index[h] != MEGA_INDEX_EMPTY {
+            h = (h + 1) & MEGA_INDEX_MASK;
+        }
+        index[h] = pos as u8;
+    }
+}
+
 /// Polymorphic Inline Cache with bounded megamorphic fallback and hit/miss telemetry.
 #[derive(Clone, Debug)]
 pub struct PolyIc {
@@ -1149,6 +1643,7 @@ pub struct PolyIc {
     pub hits: u64,
     pub misses: u64,
     mega_table: Vec<IcEntry>,
+    mega_index: Option<Box<[u8; MEGA_INDEX_SIZE]>>,
     mega_cursor: usize,
 }
 
@@ -1166,6 +1661,7 @@ impl PolyIc {
             hits: 0,
             misses: 0,
             mega_table: Vec::new(),
+            mega_index: None,
             mega_cursor: 0,
         }
     }
@@ -1174,17 +1670,39 @@ impl PolyIc {
     #[inline]
     pub fn lookup(&mut self, shape_id: ShapeId) -> Option<SlotIdx> {
         let found = match &self.state {
-            PolyIcState::Uninitialized => None,
             PolyIcState::Monomorphic(e) => (e.shape_id == shape_id).then_some(e.slot),
-            PolyIcState::Polymorphic { entries, len } => entries[..(*len as usize)]
-                .iter()
-                .find(|e| e.shape_id == shape_id)
-                .map(|e| e.slot),
-            PolyIcState::Megamorphic => self
-                .mega_table
-                .iter()
-                .find(|e| e.shape_id == shape_id)
-                .map(|e| e.slot),
+            PolyIcState::Uninitialized => None,
+            PolyIcState::Polymorphic { entries, len } => {
+                let mut res = None;
+                for e in &entries[..(*len as usize)] {
+                    if e.shape_id == shape_id {
+                        res = Some(e.slot);
+                        break;
+                    }
+                }
+                res
+            }
+            PolyIcState::Megamorphic => {
+                if let Some(ref idx_tbl) = self.mega_index {
+                    let mut h = mega_hash(shape_id);
+                    loop {
+                        let pos = idx_tbl[h];
+                        if pos == MEGA_INDEX_EMPTY {
+                            break None;
+                        }
+                        let entry = self.mega_table[pos as usize];
+                        if entry.shape_id == shape_id {
+                            break Some(entry.slot);
+                        }
+                        h = (h + 1) & MEGA_INDEX_MASK;
+                    }
+                } else {
+                    self.mega_table
+                        .iter()
+                        .find(|e| e.shape_id == shape_id)
+                        .map(|e| e.slot)
+                }
+            }
         };
         if found.is_some() {
             self.hits += 1;
@@ -1225,23 +1743,46 @@ impl PolyIc {
                 } else {
                     // Transition to Megamorphic, seeding the bounded lookup table with prior entries.
                     self.mega_table.clear();
+                    self.mega_table.reserve(count + 1);
                     for &e in &entries[..count] {
                         self.mega_table.push(e);
                     }
                     self.mega_table.push(entry);
+                    let mut idx_tbl = Box::new([MEGA_INDEX_EMPTY; MEGA_INDEX_SIZE]);
+                    rebuild_mega_index(&self.mega_table, &mut idx_tbl);
+                    self.mega_index = Some(idx_tbl);
                     self.mega_cursor = 0;
                     self.state = PolyIcState::Megamorphic;
                 }
             }
             PolyIcState::Megamorphic => {
-                if let Some(existing) = self.mega_table.iter_mut().find(|e| e.shape_id == shape_id)
-                {
-                    existing.slot = slot;
-                } else if self.mega_table.len() < MEGAMORPHIC_TABLE_CAP {
+                let idx_tbl = self
+                    .mega_index
+                    .get_or_insert_with(|| {
+                        let mut tbl = Box::new([MEGA_INDEX_EMPTY; MEGA_INDEX_SIZE]);
+                        rebuild_mega_index(&self.mega_table, &mut tbl);
+                        tbl
+                    });
+                let mut h = mega_hash(shape_id);
+                loop {
+                    let pos = idx_tbl[h];
+                    if pos == MEGA_INDEX_EMPTY {
+                        break;
+                    }
+                    if self.mega_table[pos as usize].shape_id == shape_id {
+                        self.mega_table[pos as usize].slot = slot;
+                        return;
+                    }
+                    h = (h + 1) & MEGA_INDEX_MASK;
+                }
+                if self.mega_table.len() < MEGAMORPHIC_TABLE_CAP {
+                    let new_pos = self.mega_table.len() as u8;
                     self.mega_table.push(entry);
+                    idx_tbl[h] = new_pos;
                 } else {
                     self.mega_table[self.mega_cursor] = entry;
                     self.mega_cursor = (self.mega_cursor + 1) % MEGAMORPHIC_TABLE_CAP;
+                    rebuild_mega_index(&self.mega_table, idx_tbl);
                 }
             }
         }
@@ -1417,19 +1958,63 @@ pub enum ExecOutcome {
     Deopt(DeoptFrame),
 }
 
+#[cold]
 fn build_deopt(
     pc: OsrPc,
     reason: DeoptReason,
-    regs: &BTreeMap<ValueId, SsaValue>,
+    regs: &[Option<SsaValue>],
+    sparse: &Option<BTreeMap<ValueId, SsaValue>>,
     steps_executed: u64,
 ) -> ExecOutcome {
-    let locals: Vec<(ValueId, SsaValue)> = regs.iter().map(|(&k, &v)| (k, v)).collect();
+    let mut locals: Vec<(ValueId, SsaValue)> = Vec::new();
+    for (idx, slot) in regs.iter().enumerate() {
+        if let Some(val) = *slot {
+            locals.push((idx as ValueId, val));
+        }
+    }
+    if let Some(ref map) = sparse {
+        for (&k, &v) in map {
+            locals.push((k, v));
+        }
+    }
     ExecOutcome::Deopt(DeoptFrame {
         pc,
         reason,
         locals,
         steps_executed,
     })
+}
+
+#[inline(always)]
+fn reg_get(
+    regs: &[Option<SsaValue>],
+    sparse: &Option<BTreeMap<ValueId, SsaValue>>,
+    id: ValueId,
+) -> SsaValue {
+    let idx = id as usize;
+    if idx < regs.len() {
+        regs[idx].unwrap_or(SsaValue::Undefined)
+    } else {
+        sparse
+            .as_ref()
+            .and_then(|m| m.get(&id).copied())
+            .unwrap_or(SsaValue::Undefined)
+    }
+}
+
+#[inline(always)]
+fn reg_set(
+    regs: &mut [Option<SsaValue>],
+    sparse: &mut Option<BTreeMap<ValueId, SsaValue>>,
+    id: ValueId,
+    val: SsaValue,
+) {
+    let idx = id as usize;
+    if idx < regs.len() {
+        regs[idx] = Some(val);
+    } else {
+        sparse.get_or_insert_with(BTreeMap::new).insert(id, val);
+    }
 }
 
 /// Executes an [`SsaFunction`] (either unoptimized or optimized) in the Tier-2 SSA register VM.
@@ -1441,225 +2026,364 @@ pub fn exec_ssa(
     args: &[SsaValue],
     heap: &mut Tier2Heap,
     ics: &mut [PolyIc],
-    mut fuel: u64,
+    fuel: u64,
 ) -> ExecOutcome {
-    let mut regs: BTreeMap<ValueId, SsaValue> = BTreeMap::new();
-    for (idx, &(param_id, _)) in func.params.iter().enumerate() {
-        let val = args.get(idx).copied().unwrap_or(SsaValue::Undefined);
-        regs.insert(param_id, val);
-    }
-
     if func.blocks.is_empty() {
         return ExecOutcome::Return(SsaValue::Undefined);
     }
 
+    const INLINE_REGS: usize = 64;
+    if (func.next_value as usize) <= INLINE_REGS {
+        let mut inline_regs = [None; INLINE_REGS];
+        exec_ssa_with_regs(func, args, heap, ics, fuel, &mut inline_regs)
+    } else {
+        let mut heap_regs = vec![None; func.next_value as usize];
+        exec_ssa_with_regs(func, args, heap, ics, fuel, &mut heap_regs)
+    }
+}
+
+fn exec_ssa_with_regs(
+    func: &SsaFunction,
+    args: &[SsaValue],
+    heap: &mut Tier2Heap,
+    ics: &mut [PolyIc],
+    mut fuel: u64,
+    regs: &mut [Option<SsaValue>],
+) -> ExecOutcome {
+    let mut sparse: Option<BTreeMap<ValueId, SsaValue>> = None;
+    for (idx, &(param_id, _)) in func.params.iter().enumerate() {
+        let val = args.get(idx).copied().unwrap_or(SsaValue::Undefined);
+        reg_set(regs, &mut sparse, param_id, val);
+    }
+
+    let blocks = func.blocks.as_slice();
+    let initial_fuel = fuel;
     let mut cur_bb: BlockId = 0;
     let mut prev_bb: Option<BlockId> = None;
-    let mut steps: u64 = 0;
+
+    // Zero-allocation stack scratch for Phi updates (falls back to Vec only if > 8 Phis in a block).
+    let mut phi_stack = [(0 as ValueId, SsaValue::Undefined); 8];
+    let mut phi_overflow: Vec<(ValueId, SsaValue)> = Vec::new();
+
+    // Per-block Phi layout cache for blocks 0..64:
+    // 0 = unknown, 1 = no Phis, 2 = contiguous leading Phis [0..end], 3 = scattered Phis.
+    let mut block_phi_kind = [0u8; 64];
+    let mut block_phi_end = [0u16; 64];
 
     loop {
-        let Some(bb) = func.blocks.get(cur_bb as usize) else {
-            return build_deopt(0, DeoptReason::ExplicitDeopt, &regs, steps);
+        let Some(bb) = blocks.get(cur_bb as usize) else {
+            return build_deopt(
+                0,
+                DeoptReason::ExplicitDeopt,
+                regs,
+                &sparse,
+                initial_fuel - fuel,
+            );
+        };
+        let defs = bb.defs.as_slice();
+
+        // Classify block Phi layout on first visit for fast hot-loop dispatch.
+        let (phi_kind, phi_end) = if (cur_bb as usize) < 64 {
+            let mut k = block_phi_kind[cur_bb as usize];
+            let mut end = block_phi_end[cur_bb as usize] as usize;
+            if k == 0 {
+                let mut lead = 0usize;
+                while lead < defs.len() && matches!(defs[lead].inst, SsaInst::Phi { .. }) {
+                    lead += 1;
+                }
+                let has_later = defs[lead..]
+                    .iter()
+                    .any(|d| matches!(d.inst, SsaInst::Phi { .. }));
+                if lead == 0 && !has_later {
+                    k = 1;
+                    end = 0;
+                } else if !has_later && lead <= u16::MAX as usize {
+                    k = 2;
+                    end = lead;
+                } else {
+                    k = 3;
+                    end = 0;
+                }
+                block_phi_kind[cur_bb as usize] = k;
+                block_phi_end[cur_bb as usize] = end as u16;
+            }
+            (k, end)
+        } else {
+            (3u8, 0usize)
         };
 
         // Evaluate all Phi nodes simultaneously from the previous block's register state
         // so cyclic phis in loops do not clobber each other.
-        let mut phi_updates: Vec<(ValueId, SsaValue)> = Vec::new();
-        for def in &bb.defs {
-            if let SsaInst::Phi { incoming } = &def.inst {
-                let chosen = prev_bb
-                    .and_then(|p| incoming.iter().find(|&&(b, _)| b == p))
-                    .or_else(|| incoming.first())
-                    .and_then(|&(_, v)| regs.get(&v).copied())
-                    .unwrap_or(SsaValue::Undefined);
-                phi_updates.push((def.id, chosen));
+        let exec_slice: &[SsaDef] = match phi_kind {
+            1 => defs,
+            2 => {
+                let mut stack_len = 0usize;
+                phi_overflow.clear();
+                for def in &defs[..phi_end] {
+                    if let SsaInst::Phi { incoming } = &def.inst {
+                        let chosen = match prev_bb {
+                            Some(p) => {
+                                let mut found = None;
+                                for &(b, v) in incoming {
+                                    if b == p {
+                                        found = Some(v);
+                                        break;
+                                    }
+                                }
+                                found
+                                    .or_else(|| incoming.first().map(|&(_, v)| v))
+                                    .map(|v| reg_get(regs, &sparse, v))
+                                    .unwrap_or(SsaValue::Undefined)
+                            }
+                            None => incoming
+                                .first()
+                                .map(|&(_, v)| reg_get(regs, &sparse, v))
+                                .unwrap_or(SsaValue::Undefined),
+                        };
+                        if stack_len < phi_stack.len() {
+                            phi_stack[stack_len] = (def.id, chosen);
+                            stack_len += 1;
+                        } else {
+                            phi_overflow.push((def.id, chosen));
+                        }
+                    }
+                }
+                for &(id, val) in &phi_stack[..stack_len] {
+                    reg_set(regs, &mut sparse, id, val);
+                }
+                for &(id, val) in &phi_overflow {
+                    reg_set(regs, &mut sparse, id, val);
+                }
+                &defs[phi_end..]
             }
-        }
-        for (id, val) in phi_updates {
-            regs.insert(id, val);
-        }
+            _ => {
+                let mut stack_len = 0usize;
+                phi_overflow.clear();
+                for def in defs {
+                    if let SsaInst::Phi { incoming } = &def.inst {
+                        let chosen = prev_bb
+                            .and_then(|p| incoming.iter().find(|&&(b, _)| b == p))
+                            .or_else(|| incoming.first())
+                            .map(|&(_, v)| reg_get(regs, &sparse, v))
+                            .unwrap_or(SsaValue::Undefined);
+                        if stack_len < phi_stack.len() {
+                            phi_stack[stack_len] = (def.id, chosen);
+                            stack_len += 1;
+                        } else {
+                            phi_overflow.push((def.id, chosen));
+                        }
+                    }
+                }
+                for &(id, val) in &phi_stack[..stack_len] {
+                    reg_set(regs, &mut sparse, id, val);
+                }
+                for &(id, val) in &phi_overflow {
+                    reg_set(regs, &mut sparse, id, val);
+                }
+                defs
+            }
+        };
 
         let mut next_bb: Option<BlockId> = None;
-        for def in &bb.defs {
-            if matches!(def.inst, SsaInst::Phi { .. }) {
+        for def in exec_slice {
+            if phi_kind == 3 && matches!(def.inst, SsaInst::Phi { .. }) {
                 continue;
             }
             if fuel == 0 {
-                return build_deopt(0, DeoptReason::FuelExhausted, &regs, steps);
+                return build_deopt(
+                    0,
+                    DeoptReason::FuelExhausted,
+                    regs,
+                    &sparse,
+                    initial_fuel - fuel,
+                );
             }
             fuel -= 1;
-            steps += 1;
 
             match &def.inst {
                 SsaInst::ConstI32(n) => {
-                    regs.insert(def.id, SsaValue::Int32(*n));
+                    reg_set(regs, &mut sparse, def.id, SsaValue::Int32(*n));
                 }
                 SsaInst::ConstF64(f) => {
-                    regs.insert(def.id, SsaValue::Float64(*f));
+                    reg_set(regs, &mut sparse, def.id, SsaValue::Float64(*f));
                 }
                 SsaInst::AddI32 { lhs, rhs, deopt_pc } => {
-                    let lv = regs.get(lhs).copied().unwrap_or(SsaValue::Undefined);
-                    let rv = regs.get(rhs).copied().unwrap_or(SsaValue::Undefined);
-                    let Some(a) = lv.as_i32() else {
+                    let lv = reg_get(regs, &sparse, *lhs);
+                    let rv = reg_get(regs, &sparse, *rhs);
+                    let (SsaValue::Int32(a), SsaValue::Int32(b)) = (lv, rv) else {
+                        let actual_type = if lv.as_i32().is_none() {
+                            lv.ssa_type()
+                        } else {
+                            rv.ssa_type()
+                        };
                         return build_deopt(
                             *deopt_pc,
-                            DeoptReason::NotInt32 { actual_type: lv.ssa_type() },
-                            &regs,
-                            steps,
-                        );
-                    };
-                    let Some(b) = rv.as_i32() else {
-                        return build_deopt(
-                            *deopt_pc,
-                            DeoptReason::NotInt32 { actual_type: rv.ssa_type() },
-                            &regs,
-                            steps,
+                            DeoptReason::NotInt32 { actual_type },
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     };
                     match a.checked_add(b) {
                         Some(sum) => {
-                            regs.insert(def.id, SsaValue::Int32(sum));
+                            reg_set(regs, &mut sparse, def.id, SsaValue::Int32(sum));
                         }
                         None => {
-                            return build_deopt(*deopt_pc, DeoptReason::Int32Overflow, &regs, steps);
+                            return build_deopt(
+                                *deopt_pc,
+                                DeoptReason::Int32Overflow,
+                                regs,
+                                &sparse,
+                                initial_fuel - fuel,
+                            );
                         }
                     }
                 }
                 SsaInst::SubI32 { lhs, rhs, deopt_pc } => {
-                    let lv = regs.get(lhs).copied().unwrap_or(SsaValue::Undefined);
-                    let rv = regs.get(rhs).copied().unwrap_or(SsaValue::Undefined);
-                    let Some(a) = lv.as_i32() else {
+                    let lv = reg_get(regs, &sparse, *lhs);
+                    let rv = reg_get(regs, &sparse, *rhs);
+                    let (SsaValue::Int32(a), SsaValue::Int32(b)) = (lv, rv) else {
+                        let actual_type = if lv.as_i32().is_none() {
+                            lv.ssa_type()
+                        } else {
+                            rv.ssa_type()
+                        };
                         return build_deopt(
                             *deopt_pc,
-                            DeoptReason::NotInt32 { actual_type: lv.ssa_type() },
-                            &regs,
-                            steps,
-                        );
-                    };
-                    let Some(b) = rv.as_i32() else {
-                        return build_deopt(
-                            *deopt_pc,
-                            DeoptReason::NotInt32 { actual_type: rv.ssa_type() },
-                            &regs,
-                            steps,
+                            DeoptReason::NotInt32 { actual_type },
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     };
                     match a.checked_sub(b) {
                         Some(diff) => {
-                            regs.insert(def.id, SsaValue::Int32(diff));
+                            reg_set(regs, &mut sparse, def.id, SsaValue::Int32(diff));
                         }
                         None => {
-                            return build_deopt(*deopt_pc, DeoptReason::Int32Overflow, &regs, steps);
+                            return build_deopt(
+                                *deopt_pc,
+                                DeoptReason::Int32Overflow,
+                                regs,
+                                &sparse,
+                                initial_fuel - fuel,
+                            );
                         }
                     }
                 }
                 SsaInst::MulI32 { lhs, rhs, deopt_pc } => {
-                    let lv = regs.get(lhs).copied().unwrap_or(SsaValue::Undefined);
-                    let rv = regs.get(rhs).copied().unwrap_or(SsaValue::Undefined);
-                    let Some(a) = lv.as_i32() else {
+                    let lv = reg_get(regs, &sparse, *lhs);
+                    let rv = reg_get(regs, &sparse, *rhs);
+                    let (SsaValue::Int32(a), SsaValue::Int32(b)) = (lv, rv) else {
+                        let actual_type = if lv.as_i32().is_none() {
+                            lv.ssa_type()
+                        } else {
+                            rv.ssa_type()
+                        };
                         return build_deopt(
                             *deopt_pc,
-                            DeoptReason::NotInt32 { actual_type: lv.ssa_type() },
-                            &regs,
-                            steps,
-                        );
-                    };
-                    let Some(b) = rv.as_i32() else {
-                        return build_deopt(
-                            *deopt_pc,
-                            DeoptReason::NotInt32 { actual_type: rv.ssa_type() },
-                            &regs,
-                            steps,
+                            DeoptReason::NotInt32 { actual_type },
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     };
                     match a.checked_mul(b) {
                         Some(prod) => {
-                            regs.insert(def.id, SsaValue::Int32(prod));
+                            reg_set(regs, &mut sparse, def.id, SsaValue::Int32(prod));
                         }
                         None => {
-                            return build_deopt(*deopt_pc, DeoptReason::Int32Overflow, &regs, steps);
+                            return build_deopt(
+                                *deopt_pc,
+                                DeoptReason::Int32Overflow,
+                                regs,
+                                &sparse,
+                                initial_fuel - fuel,
+                            );
                         }
                     }
                 }
                 SsaInst::AddF64 { lhs, rhs } => {
-                    let lv = regs.get(lhs).copied().unwrap_or(SsaValue::Undefined);
-                    let rv = regs.get(rhs).copied().unwrap_or(SsaValue::Undefined);
-                    let Some(a) = lv.as_f64() else {
+                    let lv = reg_get(regs, &sparse, *lhs);
+                    let rv = reg_get(regs, &sparse, *rhs);
+                    let (SsaValue::Float64(a), SsaValue::Float64(b)) = (lv, rv) else {
+                        let actual_type = if lv.as_f64().is_none() {
+                            lv.ssa_type()
+                        } else {
+                            rv.ssa_type()
+                        };
                         return build_deopt(
                             0,
-                            DeoptReason::NotFloat64 { actual_type: lv.ssa_type() },
-                            &regs,
-                            steps,
+                            DeoptReason::NotFloat64 { actual_type },
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     };
-                    let Some(b) = rv.as_f64() else {
-                        return build_deopt(
-                            0,
-                            DeoptReason::NotFloat64 { actual_type: rv.ssa_type() },
-                            &regs,
-                            steps,
-                        );
-                    };
-                    regs.insert(def.id, SsaValue::Float64(a + b));
+                    reg_set(regs, &mut sparse, def.id, SsaValue::Float64(a + b));
                 }
                 SsaInst::MulF64 { lhs, rhs } => {
-                    let lv = regs.get(lhs).copied().unwrap_or(SsaValue::Undefined);
-                    let rv = regs.get(rhs).copied().unwrap_or(SsaValue::Undefined);
-                    let Some(a) = lv.as_f64() else {
+                    let lv = reg_get(regs, &sparse, *lhs);
+                    let rv = reg_get(regs, &sparse, *rhs);
+                    let (SsaValue::Float64(a), SsaValue::Float64(b)) = (lv, rv) else {
+                        let actual_type = if lv.as_f64().is_none() {
+                            lv.ssa_type()
+                        } else {
+                            rv.ssa_type()
+                        };
                         return build_deopt(
                             0,
-                            DeoptReason::NotFloat64 { actual_type: lv.ssa_type() },
-                            &regs,
-                            steps,
+                            DeoptReason::NotFloat64 { actual_type },
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     };
-                    let Some(b) = rv.as_f64() else {
-                        return build_deopt(
-                            0,
-                            DeoptReason::NotFloat64 { actual_type: rv.ssa_type() },
-                            &regs,
-                            steps,
-                        );
-                    };
-                    regs.insert(def.id, SsaValue::Float64(a * b));
+                    reg_set(regs, &mut sparse, def.id, SsaValue::Float64(a * b));
                 }
                 SsaInst::CmpLtI32 { lhs, rhs } => {
-                    let lv = regs.get(lhs).copied().unwrap_or(SsaValue::Undefined);
-                    let rv = regs.get(rhs).copied().unwrap_or(SsaValue::Undefined);
-                    let Some(a) = lv.as_i32() else {
+                    let lv = reg_get(regs, &sparse, *lhs);
+                    let rv = reg_get(regs, &sparse, *rhs);
+                    let (SsaValue::Int32(a), SsaValue::Int32(b)) = (lv, rv) else {
+                        let actual_type = if lv.as_i32().is_none() {
+                            lv.ssa_type()
+                        } else {
+                            rv.ssa_type()
+                        };
                         return build_deopt(
                             0,
-                            DeoptReason::NotInt32 { actual_type: lv.ssa_type() },
-                            &regs,
-                            steps,
+                            DeoptReason::NotInt32 { actual_type },
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     };
-                    let Some(b) = rv.as_i32() else {
-                        return build_deopt(
-                            0,
-                            DeoptReason::NotInt32 { actual_type: rv.ssa_type() },
-                            &regs,
-                            steps,
-                        );
-                    };
-                    regs.insert(def.id, SsaValue::Bool(a < b));
+                    reg_set(regs, &mut sparse, def.id, SsaValue::Bool(a < b));
                 }
-                SsaInst::GuardShape { obj, expected_shape, deopt_pc } => {
-                    let ov = regs.get(obj).copied().unwrap_or(SsaValue::Undefined);
+                SsaInst::GuardShape {
+                    obj,
+                    expected_shape,
+                    deopt_pc,
+                } => {
+                    let ov = reg_get(regs, &sparse, *obj);
                     let Some(oid) = ov.as_obj() else {
                         return build_deopt(
                             *deopt_pc,
-                            DeoptReason::NotObject { actual_type: ov.ssa_type() },
-                            &regs,
-                            steps,
+                            DeoptReason::NotObject {
+                                actual_type: ov.ssa_type(),
+                            },
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     };
                     let Some(actual) = heap.shape_of(oid) else {
                         return build_deopt(
                             *deopt_pc,
                             DeoptReason::InvalidObject { obj: oid },
-                            &regs,
-                            steps,
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     };
                     if actual != *expected_shape {
@@ -1669,40 +2393,53 @@ pub fn exec_ssa(
                                 expected: *expected_shape,
                                 actual,
                             },
-                            &regs,
-                            steps,
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     }
-                    regs.insert(def.id, ov);
+                    reg_set(regs, &mut sparse, def.id, ov);
                 }
                 SsaInst::GuardInt32 { val, deopt_pc } => {
-                    let v = regs.get(val).copied().unwrap_or(SsaValue::Undefined);
+                    let v = reg_get(regs, &sparse, *val);
                     if v.as_i32().is_none() {
                         return build_deopt(
                             *deopt_pc,
-                            DeoptReason::NotInt32 { actual_type: v.ssa_type() },
-                            &regs,
-                            steps,
+                            DeoptReason::NotInt32 {
+                                actual_type: v.ssa_type(),
+                            },
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     }
-                    regs.insert(def.id, v);
+                    reg_set(regs, &mut sparse, def.id, v);
                 }
-                SsaInst::LoadPropIc { obj, key, ic_id, deopt_pc } => {
-                    let ov = regs.get(obj).copied().unwrap_or(SsaValue::Undefined);
+                SsaInst::LoadPropIc {
+                    obj,
+                    key,
+                    ic_id,
+                    deopt_pc,
+                } => {
+                    let ov = reg_get(regs, &sparse, *obj);
                     let Some(oid) = ov.as_obj() else {
                         return build_deopt(
                             *deopt_pc,
-                            DeoptReason::NotObject { actual_type: ov.ssa_type() },
-                            &regs,
-                            steps,
+                            DeoptReason::NotObject {
+                                actual_type: ov.ssa_type(),
+                            },
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     };
                     let Some(shape_id) = heap.shape_of(oid) else {
                         return build_deopt(
                             *deopt_pc,
                             DeoptReason::InvalidObject { obj: oid },
-                            &regs,
-                            steps,
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     };
                     let slot = if let Some(ic) = ics.get_mut(*ic_id as usize) {
@@ -1715,8 +2452,9 @@ pub fn exec_ssa(
                             return build_deopt(
                                 *deopt_pc,
                                 DeoptReason::MissingProperty { key: *key },
-                                &regs,
-                                steps,
+                                regs,
+                                &sparse,
+                                initial_fuel - fuel,
                             );
                         }
                     } else if let Some(slow_slot) = heap.lookup_prop_slow(oid, *key) {
@@ -1725,29 +2463,40 @@ pub fn exec_ssa(
                         return build_deopt(
                             *deopt_pc,
                             DeoptReason::MissingProperty { key: *key },
-                            &regs,
-                            steps,
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     };
                     let val = heap.get_slot(oid, slot).unwrap_or(SsaValue::Undefined);
-                    regs.insert(def.id, val);
+                    reg_set(regs, &mut sparse, def.id, val);
                 }
-                SsaInst::StorePropIc { obj, key, val, ic_id, deopt_pc } => {
-                    let ov = regs.get(obj).copied().unwrap_or(SsaValue::Undefined);
+                SsaInst::StorePropIc {
+                    obj,
+                    key,
+                    val,
+                    ic_id,
+                    deopt_pc,
+                } => {
+                    let ov = reg_get(regs, &sparse, *obj);
                     let Some(oid) = ov.as_obj() else {
                         return build_deopt(
                             *deopt_pc,
-                            DeoptReason::NotObject { actual_type: ov.ssa_type() },
-                            &regs,
-                            steps,
+                            DeoptReason::NotObject {
+                                actual_type: ov.ssa_type(),
+                            },
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     };
                     let Some(shape_id) = heap.shape_of(oid) else {
                         return build_deopt(
                             *deopt_pc,
                             DeoptReason::InvalidObject { obj: oid },
-                            &regs,
-                            steps,
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     };
                     let slot = if let Some(ic) = ics.get_mut(*ic_id as usize) {
@@ -1760,8 +2509,9 @@ pub fn exec_ssa(
                             return build_deopt(
                                 *deopt_pc,
                                 DeoptReason::MissingProperty { key: *key },
-                                &regs,
-                                steps,
+                                regs,
+                                &sparse,
+                                initial_fuel - fuel,
                             );
                         }
                     } else if let Some(slow_slot) = heap.lookup_prop_slow(oid, *key) {
@@ -1770,33 +2520,42 @@ pub fn exec_ssa(
                         return build_deopt(
                             *deopt_pc,
                             DeoptReason::MissingProperty { key: *key },
-                            &regs,
-                            steps,
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     };
-                    let store_val = regs.get(val).copied().unwrap_or(SsaValue::Undefined);
+                    let store_val = reg_get(regs, &sparse, *val);
                     if !heap.set_slot(oid, slot, store_val) {
                         return build_deopt(
                             *deopt_pc,
                             DeoptReason::InvalidObject { obj: oid },
-                            &regs,
-                            steps,
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     }
-                    regs.insert(def.id, store_val);
+                    reg_set(regs, &mut sparse, def.id, store_val);
                 }
                 SsaInst::Jump { target } => {
                     next_bb = Some(*target);
                     break;
                 }
-                SsaInst::Branch { cond, then_bb, else_bb } => {
-                    let cv = regs.get(cond).copied().unwrap_or(SsaValue::Undefined);
+                SsaInst::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    let cv = reg_get(regs, &sparse, *cond);
                     let Some(b) = cv.as_bool() else {
                         return build_deopt(
                             0,
-                            DeoptReason::NotBool { actual_type: cv.ssa_type() },
-                            &regs,
-                            steps,
+                            DeoptReason::NotBool {
+                                actual_type: cv.ssa_type(),
+                            },
+                            regs,
+                            &sparse,
+                            initial_fuel - fuel,
                         );
                     };
                     next_bb = Some(if b { *then_bb } else { *else_bb });
@@ -1804,12 +2563,12 @@ pub fn exec_ssa(
                 }
                 SsaInst::Return { val } => {
                     let ret = val
-                        .and_then(|v| regs.get(&v).copied())
+                        .map(|v| reg_get(regs, &sparse, v))
                         .unwrap_or(SsaValue::Undefined);
                     return ExecOutcome::Return(ret);
                 }
                 SsaInst::Deopt { pc, reason } => {
-                    return build_deopt(*pc, *reason, &regs, steps);
+                    return build_deopt(*pc, *reason, regs, &sparse, initial_fuel - fuel);
                 }
                 SsaInst::Phi { .. } => {}
             }
