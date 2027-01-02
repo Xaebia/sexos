@@ -4,15 +4,17 @@
 //! address ranges named in crates/sex-pdx/NVK_V3.md. Every hardware value
 //! comes from this boot's firmware or registers: GSP static info (enabled
 //! GPC/TPC masks, VRAM), the RM class list, GR engine 0 static info and the
-//! PCI config mirror in BAR0. A fact the service does not offer (GART
+//! PCI config mirror in BAR0. 17-20 say how the card divides its ZCULL memory; a program
+//! that gets no answer to them draws without it. A fact the service does not offer (GART
 //! aperture, CPU view of VRAM) is answered as a tagged zero, never as a guess.
 
 use core::sync::atomic::{AtomicU64, Ordering};
+use sex_gpu_nv::rm::ZcullInfo;
 
 pub(super) const OP: u64 = 0x4e56_4402;
 const VERSION: u64 = 2;
 const TAG: u64 = 0xd200;
-const MAX_SELECTOR: u64 = 16;
+const MAX_SELECTOR: u64 = 20;
 const FIELDS: usize = MAX_SELECTOR as usize + 1;
 const VALUE_MASK: u64 = (1 << 48) - 1;
 const WRITING: u64 = u64::MAX;
@@ -55,6 +57,8 @@ pub(super) struct Hardware {
     pub tpcs: u32,
     pub sm_per_tpc: u32,
     pub max_warps_per_sm: u32,
+    /// All zero: not known, so programs draw without ZCULL.
+    pub zcull: ZcullInfo,
 }
 
 pub(super) struct Snapshot {
@@ -108,9 +112,34 @@ impl Snapshot {
             values[14] = VA_USABLE.1 / PAGE_SIZE;
             values[15] = VA_REPLAY.0 / PAGE_SIZE;
             values[16] = VA_REPLAY.1 / PAGE_SIZE;
+            if let Some(words) = zcull_words(h.zcull) {
+                values[17..=20].copy_from_slice(&words);
+            }
         }
         Some(Self { epochs, values })
     }
+}
+
+/// Selectors 17-20, or nothing if a value does not fit its bits or would make Mesa divide by
+/// zero or overrun its 16 subregions.
+fn zcull_words(z: ZcullInfo) -> Option<[u64; 4]> {
+    let pack = |parts: [u32; 3], bits: u32| -> Option<u64> {
+        parts.iter().rev().try_fold(0u64, |word, &part| {
+            (u64::from(part) >> bits == 0).then(|| word << bits | u64::from(part))
+        })
+    };
+    let nonzero = [z.width_align, z.height_align, z.pixel_squares_by_aliquots, z.aliquot_total,
+        z.region_byte_multiplier, z.subregion_width_align, z.subregion_height_align];
+    if nonzero.contains(&0) || !(1..=16).contains(&z.subregion_count) {
+        return None;
+    }
+    Some([
+        pack([z.width_align, z.height_align, z.subregion_count], 16)?,
+        pack([z.pixel_squares_by_aliquots, z.aliquot_total, 0], 24)?,
+        // The headers may be empty; the multiplier keeps the word from being zero.
+        pack([z.region_byte_multiplier, z.region_header_size, z.subregion_header_size], 16)?,
+        pack([z.subregion_width_align, z.subregion_height_align, 0], 16)?,
+    ])
 }
 
 impl Hardware {
@@ -231,6 +260,7 @@ mod tests {
     const X17: Hardware = Hardware {
         bus: 1, devfn: 0, revision: 0xa1, classes_present: true, sm: 86,
         gpcs: 6, tpcs: 20, sm_per_tpc: 2, max_warps_per_sm: 48,
+        zcull: ZcullInfo::from_words([0; ZcullInfo::WORDS]),
     };
 
     #[test]
@@ -255,9 +285,36 @@ mod tests {
         assert_eq!(read(14), 0xd20e_0000_0400_0000);
         assert_eq!(read(15), 0xd20f_0000_0400_0000);
         assert_eq!(read(16), 0xd210_0000_0800_0000);
-        assert_eq!(store.reply((2, 8), (2, 17, 3), || Some(EPOCHS)), 0);
+        assert_eq!(store.reply((2, 8), (2, 21, 3), || Some(EPOCHS)), 0);
         store.enable_bind_engine();
         assert_eq!(read(3), 0xd203_0000_0000_003f);
+    }
+
+    #[test]
+    fn zcull_facts_pack_into_four_words_or_none() {
+        let z = ZcullInfo {
+            width_align: 0x140, height_align: 0x20, pixel_squares_by_aliquots: 0x1400, aliquot_total: 0x3000,
+            region_byte_multiplier: 0x40, region_header_size: 0x60, subregion_header_size: 0xc0,
+            subregion_count: 0x10, subregion_width_align: 0x140, subregion_height_align: 0x40,
+        };
+        let read = |zcull, selector| {
+            let store = Store::new();
+            store.publish(Snapshot::from_ga104(EPOCHS, 0x10de, 0x24dd, 0x174, VRAM_BYTES, VRAM_BYTES,
+                Some(Hardware { zcull, ..X17 })).unwrap());
+            store.reply((2, 8), (2, selector, 3), || Some(EPOCHS))
+        };
+        assert_eq!(read(z, 17), 0xd211_0010_0020_0140);
+        assert_eq!(read(z, 18), 0xd212_0030_0000_1400);
+        assert_eq!(read(z, 19), 0xd213_00c0_0060_0040);
+        assert_eq!(read(z, 20), 0xd214_0000_0040_0140);
+        for bad in [
+            X17.zcull,
+            ZcullInfo { subregion_count: 17, ..z },
+            ZcullInfo { pixel_squares_by_aliquots: 0, ..z },
+            ZcullInfo { aliquot_total: 1 << 24, ..z },
+        ] {
+            for selector in 17..=20 { assert_eq!(read(bad, selector), 0); }
+        }
     }
 
     #[test]
@@ -305,7 +362,7 @@ mod tests {
             ((0, 8), (2, 0, 0)),
             ((2, 0), (2, 0, 0)),
             ((2, 8), (1, 0, 0)),
-            ((2, 8), (2, 17, 3)),
+            ((2, 8), (2, 21, 3)),
             ((2, 8), (2, 1, 0)),
             ((2, 8), (2, 0, 2)),
             ((2, 8), (2, 1, (1 << 48) | 3)),
