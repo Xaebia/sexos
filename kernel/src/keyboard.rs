@@ -90,6 +90,25 @@ fn init_locked() {
     KEYBOARD_READY.store(true, Ordering::Release);
 }
 
+/// Re-initializes the i8042 PS/2 keyboard after S3 / s2idle resume if present at boot.
+pub fn resume() {
+    if !KEYBOARD_READY.load(Ordering::Acquire) { return; }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _port = PORT.lock();
+        if !probe_i8042() { return; }
+        let flushed = flush();
+        if let Some(mut cfg) = command(0x20).then(wait_read).flatten().filter(|c| *c != 0xFF) {
+            cfg = (cfg | 0x41) & !0x10;
+            let _ = command(0x60) && data(cfg);
+        }
+        let _ = command(0xAE);
+        if data(0xF4) { let _ = wait_read(); }
+        let late = flush();
+        PENDING_SINCE.store(0, Ordering::Relaxed);
+        crate::serial_println!("[kernel.ps2.resume] flushed={} late={}", flushed, late);
+    });
+}
+
 /// A key byte the controller holds that no IRQ1 brought (the edge was lost, or IRQ1 is
 /// not routed on this machine). The input ring's reader calls this when the ring is
 /// empty, so a keyboard whose interrupt never arrives still types, at the reader's pace.

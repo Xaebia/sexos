@@ -15,6 +15,8 @@ pub const PSD_BYTES: usize = 32;
 pub const FID_APST: u32 = 0x0C;
 /// Set Features feature id for Power Management (D3/suspend target power state).
 pub const FID_POWER_MGMT: u32 = 0x02;
+/// Set Features feature id for Number of Queues (required after reset before I/O queues).
+pub const FID_NUM_QUEUES: u32 = 0x07;
 pub const ENTRIES: usize = 32;
 
 /// Linux's default_ps_max_latency_us, on entry plus exit.

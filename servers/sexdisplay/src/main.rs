@@ -5490,6 +5490,13 @@ pub extern "C" fn _start() -> ! {
                     changed |= topology_apply_amd(ev);
                 }
                 if changed { CURSOR_UNDER_VALID = false; }
+                // Tell the ACPI service whether an external monitor is plugged: on AC it
+                // holds idle sleep off (`Sensors::sleep_inhibited`).
+                static mut LAST_DOCKED: u8 = u8::MAX;
+                let docked = TOPOLOGY.has_external() as u8;
+                if docked != LAST_DOCKED && sex_pdx::power::control(sex_pdx::power::CTL_DOCKED_DISPLAY, docked).is_ok() {
+                    LAST_DOCKED = docked;
+                }
             }
             changed
         };

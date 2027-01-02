@@ -88,6 +88,14 @@ impl Event {
 const EVENTS: u32 = 256;
 const KEPT: usize = 64;
 
+#[derive(Clone, Copy, Default)]
+pub struct SavedCtrl {
+    pub config: u32,
+    pub iman: u32,
+    pub erstsz: u32,
+    pub saved_ok: bool,
+}
+
 #[allow(dead_code)]
 pub struct Xhci {
     pub cap: u64,
@@ -106,6 +114,10 @@ pub struct Xhci {
     ev_idx: u32,
     ev_cycle: u32,
     pub dcbaa: u64,
+    pub dcbaa_phys: u64,
+    pub erst_phys: u64,
+    pub lease_slot: u64,
+    pub saved_ctrl: SavedCtrl,
     kept: [Event; KEPT],
     kept_head: usize,
     kept_len: usize,
@@ -235,13 +247,87 @@ impl Xhci {
         if !wait(op, 0x04, 1, false, 2000) { return Err(Failure::Reset); }
 
         let x = Xhci { cap, op, rt, db, limit, ports, slots, csz, pool, cmd, ev_phys, ev_va, ev_idx: 0,
-            ev_cycle: 1, dcbaa, kept: [Event::default(); KEPT], kept_head: 0, kept_len: 0, port_major, dropped: 0 };
+            ev_cycle: 1, dcbaa, dcbaa_phys, erst_phys, lease_slot: sex_pdx::SLOT_USB_HOST, saved_ctrl: SavedCtrl::default(),
+            kept: [Event::default(); KEPT], kept_head: 0, kept_len: 0, port_major, dropped: 0 };
         // Power every port the controller lets us switch (HCCPARAMS1.PPC).
         if hcc1 & (1 << 3) != 0 {
             for p in 1..=x.ports { let s = x.portsc(p); if s & (1 << 9) == 0 { x.set_portsc(p, (s & PORT_KEEP) | (1 << 9)); } }
         }
         log!("[sexusb.xhci.running] ports={} slots={} scratchpads={} ok=1", ports, slots, pads);
         Ok(x)
+    }
+
+    pub fn set_lease_slot(&mut self, slot: u64) { self.lease_slot = slot; }
+
+    /// xHCI §4.23.2 Controller Save State: disables interrupts, halts `USBCMD.R/S`,
+    /// asserts `USBCMD.CSS`, and waits for `USBSTS.SSS` to clear cleanly.
+    pub fn suspend_controller(&mut self) -> bool {
+        let ir = self.rt + 0x20;
+        let saved = SavedCtrl {
+            config: mmio_read32(self.op, 0x38),
+            iman: mmio_read32(ir, 0x00),
+            erstsz: mmio_read32(ir, 0x08),
+            saved_ok: false,
+        };
+        let cmd = mmio_read32(self.op, 0x00);
+        mmio_write32(self.op, 0x00, cmd & !(1 | (1 << 2))); // !R/S & !INTE
+        let halted = wait(self.op, 0x04, 1, true, 200);
+        let css_cmd = mmio_read32(self.op, 0x00) & !(1 | (1 << 2));
+        mmio_write32(self.op, 0x00, css_cmd | (1 << 8)); // USBCMD.CSS
+        let sss_done = wait(self.op, 0x04, 1 << 8, false, 400); // USBSTS.SSS
+        let sre = (mmio_read32(self.op, 0x04) & (1 << 10)) != 0; // USBSTS.SRE
+        let ok = halted && sss_done && !sre;
+        self.saved_ctrl = SavedCtrl { saved_ok: ok, ..saved };
+        log!("[sexusb.xhci.css] halted={} sss_done={} sre={} ok={}", halted as u8, sss_done as u8, sre as u8, ok as u8);
+        ok
+    }
+
+    /// xHCI §4.23.2 Controller Restore State (with full register re-init fallback if
+    /// S3 power loss wiped `DCBAAP` or `USBCMD.CRS` reports `SRE`).
+    pub fn resume_controller(&mut self) -> bool {
+        let _ = wait(self.op, 0x04, 1 << 11, false, 400); // USBSTS.CNR == 0
+        let ir = self.rt + 0x20;
+        let sts = mmio_read32(self.op, 0x04);
+        let dcbaap_lo = mmio_read32(self.op, 0x30) as u64;
+        let can_crs = self.saved_ctrl.saved_ok
+            && (sts & (1 << 10)) == 0
+            && dcbaap_lo == (self.dcbaa_phys & 0xFFFF_FFFF);
+        let mut crs_ok = false;
+        if can_crs {
+            let cmd = mmio_read32(self.op, 0x00);
+            mmio_write32(self.op, 0x00, (cmd & !1) | (1 << 9)); // USBCMD.CRS
+            let rss_done = wait(self.op, 0x04, 1 << 9, false, 400); // USBSTS.RSS
+            let sts2 = mmio_read32(self.op, 0x04);
+            crs_ok = rss_done && (sts2 & ((1 << 10) | (1 << 12))) == 0;
+        }
+        let mut reinit = false;
+        if !crs_ok {
+            reinit = true;
+            mmio_write32(self.op, 0x00, mmio_read32(self.op, 0x00) & !1);
+            let _ = wait(self.op, 0x04, 1, true, 200);
+            mmio_write32(self.op, 0x00, 1 << 1); // HCRST
+            let _ = wait(self.op, 0x00, 1 << 1, false, 400);
+            let _ = wait(self.op, 0x04, 1 << 11, false, 400);
+            mmio_write32(self.op, 0x38, self.saved_ctrl.config.max(self.slots));
+            write64(self.op, 0x30, self.dcbaa_phys);
+            write64(self.op, 0x18, self.cmd.dequeue_pointer());
+            mmio_write32(ir, 0x08, self.saved_ctrl.erstsz.max(1));
+            write64(ir, 0x18, (self.ev_phys + self.ev_idx as u64 * 16) | (1 << 3));
+            write64(ir, 0x10, self.erst_phys);
+            let hcc1 = mmio_read32(self.cap, 0x10);
+            if hcc1 & (1 << 3) != 0 {
+                for p in 1..=self.ports {
+                    let s = self.portsc(p);
+                    if s & (1 << 9) == 0 { self.set_portsc(p, (s & PORT_KEEP) | (1 << 9)); }
+                }
+            }
+        }
+        mmio_write32(ir, 0x00, self.saved_ctrl.iman | 2); // IMAN.IE + W1C IP
+        mmio_write32(self.op, 0x00, 1 | (1 << 2)); // RUN_STOP | INTE
+        let running = wait(self.op, 0x04, 1, false, 400);
+        self.ack_interrupt();
+        log!("[sexusb.xhci.crs] can_crs={} crs_ok={} reinit={} running={}", can_crs as u8, crs_ok as u8, reinit as u8, running as u8);
+        running
     }
 
     pub fn portsc(&self, port: u32) -> u32 { mmio_read32(self.op, 0x400 + (port as u64 - 1) * 0x10) }

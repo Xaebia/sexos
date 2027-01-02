@@ -228,6 +228,12 @@ pub mod id {
     /// CPU package power cap in watts (0 = off, the default: the firmware's own limits).
     /// Cooler and slower under long loads; the fans stay on. Sent as `power::CTL_CPU_CAP`.
     pub const POWER_CPU_CAP: u16 = 89;
+    /// Suspend when the laptop lid closes (1 = sleep on lid close, 0 = ignore).
+    pub const SLEEP_ON_LID_CLOSE: u16 = 79;
+    /// Keep awake when lid closes while docked to an external display (1 = inhibit, 0 = sleep anyway).
+    pub const SLEEP_DOCKED_LID_OVERRIDE: u16 = 80;
+    /// Preferred suspend target (`0 = auto`, `1 = s0ix`, `2 = s3`).
+    pub const SLEEP_TARGET: u16 = 81;
 }
 
 /// Programs (program store names) the Shell may start at login and whose
@@ -274,6 +280,8 @@ pub const COLOUR_FILTERS: &[&str] = &["Off", "High contrast", "Inverted", "Grays
 
 /// Screen reader verbosity levels, matching `ScreenReaderVerbosity` (`0..=3`). Append-only.
 pub const READER_VERBOSITIES: &[&str] = &["off", "terse", "normal", "verbose"];
+/// Preferred suspend target (`power.sleep_mode`). Append-only.
+pub const SLEEP_TARGETS: &[&str] = &["auto", "s0ix", "s3"];
 
 /// Programs that open each kind of file, the default first. Append-only.
 pub const PDF_PROGRAMS: &[&str] = &["vellum", "kaleidoscope"];
@@ -443,6 +451,10 @@ pub const KEYS: &[Key] = &[
     Key { id: id::TELEMETRY_OPT_IN, name: "privacy.telemetry_opt_in", label: "Opt-in anonymized crash reports", kind: Kind::Bool, default: 0 },
     Key { id: id::POWER_FANS, name: "power.fans", label: "Fans", kind: Kind::Choice(FAN_MODES), default: 0 },
     Key { id: id::POWER_CPU_CAP, name: "power.cpu_cap_w", label: "CPU power limit (watts, 0 off)", kind: int(0, 90), default: 0 },
+    // Suspend when the laptop lid closes (`1`, the default: the Shell sleeps on lid close; `0` = ignore the lid).
+    Key { id: id::SLEEP_ON_LID_CLOSE, name: "power.lid_sleep", label: "Sleep when lid closes", kind: Kind::Bool, default: 1 },
+    Key { id: id::SLEEP_DOCKED_LID_OVERRIDE, name: "power.docked_stay_awake", label: "Stay awake when docked to an external display", kind: Kind::Bool, default: 1 },
+    Key { id: id::SLEEP_TARGET, name: "power.sleep_mode", label: "Sleep mode", kind: Kind::Choice(SLEEP_TARGETS), default: 0 },
     Key { id: id::BLUETOOTH, name: "bluetooth.on", label: "Bluetooth", kind: Kind::Bool, default: 1 },
     Key { id: id::LANGUAGE, name: "locale.language", label: "Language", kind: Kind::Choice(LANGUAGES), default: 0 },
     Key { id: id::FORMATS, name: "locale.formats", label: "Date, time and number formats", kind: Kind::Choice(FORMATS), default: 0 },
@@ -1021,5 +1033,38 @@ mod tests {
         assert_eq!(ar_cfg.language(), "ar");
         assert_eq!(ar_cfg.formats_language(), "ar");
         assert_eq!(ar_cfg.choice(id::LAYOUT), Some("ara"));
+    }
+
+    /// Rule 1: Upgraded-machine fixture with existing login, settings, and no `[sleep]`
+    /// section preserves the default sleep policy cleanly alongside existing settings.
+    #[test]
+    fn upgraded_machine_fixture_preserves_default_sleep_policy() {
+        let legacy_settings = br#"
+[appearance]
+theme = "Dark"
+
+[setup]
+done = true
+
+[session]
+lock_on_idle = true
+
+[startup]
+programs = ["tether", "spindle"]
+"#;
+        let mut cfg = Config::new();
+        let rep = cfg.read(legacy_settings);
+        assert_eq!(rep.invalid, 0);
+        assert_eq!(rep.unknown, 0);
+        // Existing login & settings preserved:
+        assert_eq!(cfg.value(id::SETUP_DONE), 1);
+        assert_eq!(cfg.choice(id::THEME), Some("Dark"));
+        assert_eq!(cfg.value(id::LOCK_ON_IDLE), 1);
+        assert!(cfg.holds(id::STARTUP, program_index(b"tether").unwrap()));
+        // Sleep settings unset -> lid sleep on, docked override on, target auto:
+        assert_eq!(cfg.value(id::SLEEP_ON_LID_CLOSE), 1);
+        assert_eq!(cfg.value(id::SLEEP_DOCKED_LID_OVERRIDE), 1);
+        assert_eq!(cfg.value(id::SLEEP_TARGET), 0);
+        assert_eq!(cfg.choice(id::SLEEP_TARGET), Some("auto"));
     }
 }

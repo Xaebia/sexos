@@ -234,9 +234,19 @@ impl Backlight {
     }
 }
 
-/// Drains brightness requests the desktop queued through the kernel.
+/// Firmware sleep or docked-display control drained from the kernel.
+#[derive(Clone, Copy)]
+pub enum ControlEvent {
+    Soak { wake_secs: u8, s3: bool },
+    DockedDisplay(bool),
+    SleepPolicy { lid_close: bool, docked_override: bool, target: u8 },
+    SleepInhibit(u8),
+}
+
+/// Drains brightness, thermal, dGPU, and sleep requests queued through the kernel.
 pub fn controls(aml: &Aml, light: &mut Backlight, awcc: &mut Option<crate::wmi::Awcc>, charge: &mut Option<crate::wmi::Charging>,
-                asus: &mut Option<crate::wmi::Asus>, gpus: &mut [crate::Parked], amd: &mut Option<crate::amd::Amd>) -> bool {
+                asus: &mut Option<crate::wmi::Asus>, gpus: &mut [crate::Parked], amd: &mut Option<crate::amd::Amd>,
+                on_event: &mut impl FnMut(ControlEvent)) -> bool {
     let mut any = false;
     for _ in 0..8 {
         let r = w::call4(w::FW_CONTROL, 0, 0, 0);
@@ -255,6 +265,13 @@ pub fn controls(aml: &Aml, light: &mut Backlight, awcc: &mut Option<crate::wmi::
                 (Some(a), Some(m)) => a.set_fans(aml, m, "desktop"),
                 (_, m) => serial_println!("[sexacpi.awcc.fans] value={} known={} supported={}", value, m.is_some() as u8, awcc.is_some() as u8),
             },
+            w::CTL_SLEEP_SOAK => on_event(ControlEvent::Soak { wake_secs: (value & 0x7F).clamp(1, 30), s3: (value & 0x80) != 0 }),
+            w::CTL_SLEEP_POLICY => {
+                let (lid_close, docked_override, target) = w::unpack_sleep_policy(value);
+                on_event(ControlEvent::SleepPolicy { lid_close, docked_override, target });
+            }
+            w::CTL_SLEEP_INHIBIT => on_event(ControlEvent::SleepInhibit(value & 3)),
+            w::CTL_DOCKED_DISPLAY => on_event(ControlEvent::DockedDisplay(value != 0)),
             // The kernel already set the CPU's preference; the fans follow here.
             w::CTL_CHARGE => match (charge.as_mut(), asus.as_mut()) {
                 (Some(c), _) => c.set(aml, value),

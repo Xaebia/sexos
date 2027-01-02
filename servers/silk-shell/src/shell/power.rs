@@ -68,9 +68,13 @@ pub(crate) unsafe fn laptop_poll() {
         sex_pdx::serial_record!("[shell.power.button.claim] ok={}", r.is_ok() as u8);
     }
     let Ok(s) = power_now() else { return };
+    if LAPTOP_SLEEPING && !s.sleeping {
+        LAPTOP_SLEEPING = false;
+        sex_pdx::serial_record!("[shell.sleep] enter=0 by=wake ok=1");
+    }
     if s.lid_open != LAPTOP_LID {
         if let (Some(was), Some(open)) = (LAPTOP_LID, s.lid_open) {
-            if was != open { lid_changed(open); }
+            if was != open { lid_changed(open, &s); }
         }
         LAPTOP_LID = s.lid_open;
     }
@@ -106,21 +110,38 @@ pub(crate) unsafe fn sleep_exit(by: &str) {
     LAPTOP_SLEEPING = false;
     sex_pdx::serial_record!("[shell.sleep] enter=0 by={} ok={}", by, r.is_ok() as u8);
 }
+/// Lid sleep is on in Settings.
+unsafe fn lid_sleep_allowed(_s: &sex_pdx::power::Sensors) -> bool {
+    crate::config_watch::value(sex_config::id::SLEEP_ON_LID_CLOSE) != 0
+}
+
 #[path = "../lid_policy.rs"]
 mod lid_policy;
 
 /// The lid closed or opened. When an external monitor is active on lid close, SexDisplay
 /// parks the internal eDP without blanking the external output and Shell stays awake
-/// (lid-closed docked mode). Otherwise Shell enters/exits sleep as normal.
-unsafe fn lid_changed(open: bool) {
+/// (lid-closed docked mode). Otherwise Shell enters/exits sleep as normal, as Settings'
+/// "Sleep when the lid closes" and "Stay awake on an external display" say. Closing the
+/// lid is a person's own ask, so sleep blockers (a Tether session, a wake lock) hold off
+/// only idle sleep, as on Linux.
+unsafe fn lid_changed(open: bool, s: &sex_pdx::power::Sensors) {
     let closed_launcher = !open && COMMAND_PALETTE_OPEN && toggle_command_palette();
     sex_pdx::serial_record!("[shell.lid] open={} launcher_closed={}", open as u8, closed_launcher as u8);
     let docked = sex_pdx::display_monitors::notify_lid_state(open);
+    let docked_override = crate::config_watch::value(sex_config::id::SLEEP_DOCKED_LID_OVERRIDE) != 0;
     let mut sleeping = LAPTOP_SLEEPING;
     let (action, _sleep_ctl) = lid_policy::apply_lid_transition(open, docked, &mut sleeping);
     match action {
-        lid_policy::LidAction::DockedStayAwake => {
+        lid_policy::LidAction::DockedStayAwake if docked_override || !lid_sleep_allowed(s) => {
             sex_pdx::serial_record!("[shell.lid.docked] open=0 eDP_parked=1 sleeping=0");
+        }
+        lid_policy::LidAction::DockedStayAwake => {
+            sleep_enter("lid");
+        }
+        lid_policy::LidAction::EnterSleep if !lid_sleep_allowed(s) => {
+            sex_pdx::serial_record!(
+                "[shell.lid] open=0 sleep_on_lid=0 suspend_suppressed=1"
+            );
         }
         lid_policy::LidAction::EnterSleep => {
             sleep_enter("lid");
