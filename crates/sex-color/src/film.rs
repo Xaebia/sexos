@@ -3,18 +3,139 @@
 
 use alloc::string::ToString;
 use alloc::vec::Vec;
-use libm::{expf, log10f, powf};
+use libm::exp2f;
 
 use crate::frame::{LinearFrame, RgbaF32};
 use crate::lut::Lut3D;
 use crate::space::{linear_to_srgb, mul_mat3, srgb_to_linear};
 
-const LN_10: f32 = core::f32::consts::LN_10;
+const LOG2_10: f32 = core::f32::consts::LOG2_10;
+const LOG10_2: f32 = core::f32::consts::LOG10_2;
+
 const CINEON_REF_WHITE: f32 = 685.0;
 const CINEON_REF_BLACK: f32 = 95.0;
 const CINEON_CODE_RANGE: f32 = 1023.0;
 const CINEON_STEP: f32 = 300.0; // 0.6 display gamma / 0.002 density per code step
 const CINEON_LIN_BLACK: f32 = 0.010_797_752; // 10^((95 - 685) / 300)
+const CINEON_BLACK_NORM: f32 = CINEON_REF_BLACK / CINEON_CODE_RANGE;
+const CINEON_LIN_SCALE: f32 = 1.0 - CINEON_LIN_BLACK;
+const CINEON_INV_LIN_SCALE: f32 = 1.0 / (1.0 - CINEON_LIN_BLACK);
+const CINEON_ENC_A: f32 = CINEON_REF_WHITE / CINEON_CODE_RANGE;
+const CINEON_ENC_B: f32 = (CINEON_STEP * LOG10_2) / CINEON_CODE_RANGE;
+const CINEON_DEC_A: f32 = (CINEON_CODE_RANGE / CINEON_STEP) * LOG2_10;
+const CINEON_DEC_B: f32 = (CINEON_REF_WHITE / CINEON_STEP) * LOG2_10;
+
+/// Fast branchless zero-division `< 1.7e-6`-accurate `log2(x)` for positive normal `x >= 2^-126`,
+/// exact `0.0` at `x == 1.0`.
+#[inline(always)]
+fn fast_log2_normal(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let adj = bits.wrapping_sub(0x3F35_04F3);
+    let e = ((adj as i32) >> 23) as f32;
+    let m = f32::from_bits((adj & 0x007F_FFFF).wrapping_add(0x3F35_04F3));
+    let u = m - 1.0;
+    let poly = (((((0.163_373_93 * u - 0.270_253_15) * u + 0.298_494_2) * u - 0.359_271_5) * u
+        + 0.480_392_93)
+        * u
+        - 0.721_368_13)
+        * u
+        + 1.442_701_1;
+    e + u * poly
+}
+
+/// Fast branchless `< 2.1e-7`-relative-error `2^y` for `y in [-125.0, 126.0]`, exact `1.0` at `y == 0.0`.
+#[inline(always)]
+fn fast_exp2_bounded(y: f32) -> f32 {
+    let n = (y + if y >= 0.0 { 0.5 } else { -0.5 }) as i32;
+    let f = y - n as f32;
+    let poly = ((((0.001_339_086_3 * f + 0.009_676_032) * f + 0.055_503_57) * f
+        + 0.240_221_07)
+        * f
+        + 0.693_147_2)
+        * f
+        + 1.0;
+    let scale = f32::from_bits(((n + 127) as u32) << 23);
+    poly * scale
+}
+
+/// Fast `< 2.1e-7`-relative-error `2^y` across the full `f32` range.
+#[inline(always)]
+fn fast_exp2(y: f32) -> f32 {
+    if y <= -126.0 {
+        return 0.0;
+    }
+    if y >= 127.0 {
+        return exp2f(y);
+    }
+    fast_exp2_bounded(y)
+}
+
+/// Precomputed per-stock H&D sensitometric constants (eliminates per-pixel `t0`/`t1` recomputation).
+#[derive(Clone, Copy)]
+struct PreparedFilm {
+    dye_matrix: [[f32; 3]; 3],
+    gamma: [f32; 3],
+    neg_dmin_log2: [f32; 3],
+    neg_dspan_log2: [f32; 3],
+    toe: f32,
+    shift_log2: [f32; 3],
+    scale: [f32; 3],
+    bias: [f32; 3],
+}
+
+impl PreparedFilm {
+    const fn from_params(p: FilmParams, scale: [f32; 3], bias: [f32; 3]) -> Self {
+        Self {
+            dye_matrix: p.dye_matrix,
+            gamma: p.gamma,
+            neg_dmin_log2: [
+                -LOG2_10 * p.dmin[0],
+                -LOG2_10 * p.dmin[1],
+                -LOG2_10 * p.dmin[2],
+            ],
+            neg_dspan_log2: [
+                -LOG2_10 * (p.dmax[0] - p.dmin[0]),
+                -LOG2_10 * (p.dmax[1] - p.dmin[1]),
+                -LOG2_10 * (p.dmax[2] - p.dmin[2]),
+            ],
+            toe: p.toe,
+            shift_log2: [
+                p.gamma[0] * LOG2_10 * p.exposure_shift,
+                p.gamma[1] * LOG2_10 * p.exposure_shift,
+                p.gamma[2] * LOG2_10 * p.exposure_shift,
+            ],
+            scale,
+            bias,
+        }
+    }
+
+    #[inline(always)]
+    fn eval_channel(&self, x: f32, c: usize) -> f32 {
+        let xp = if x > 0.0 { x } else { 0.0 };
+        // xp + toe >= 0.0025 (normal float), y1 in [-12, 40], neg_density_log2 in [-9, 0]: branchless!
+        let y1 = (self.gamma[c] * fast_log2_normal(xp + self.toe) + self.shift_log2[c]).min(40.0);
+        let e = fast_exp2_bounded(y1);
+        let neg_density_log2 = self.neg_dmin_log2[c] + self.neg_dspan_log2[c] / (1.0 + e);
+        let tv = fast_exp2_bounded(neg_density_log2);
+        let out = self.bias[c] + self.scale[c] * tv;
+        if out > 0.0 { out } else { 0.0 }
+    }
+
+    #[inline(always)]
+    fn eval_linear(&self, rgb: [f32; 3]) -> [f32; 3] {
+        let clean = [
+            if rgb[0].is_finite() && rgb[0] > 0.0 { rgb[0] } else { 0.0 },
+            if rgb[1].is_finite() && rgb[1] > 0.0 { rgb[1] } else { 0.0 },
+            if rgb[2].is_finite() && rgb[2] > 0.0 { rgb[2] } else { 0.0 },
+        ];
+        let dyed = mul_mat3(&self.dye_matrix, clean);
+        [
+            self.eval_channel(dyed[0], 0),
+            self.eval_channel(dyed[1], 1),
+            self.eval_channel(dyed[2], 2),
+        ]
+    }
+}
 
 /// Physical cinema and photographic film stock presets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -293,18 +414,81 @@ impl FilmStock {
                 toe: CINEON_LIN_BLACK,
                 exposure_shift: 0.0,
                 black_floor: [
-                    CINEON_REF_BLACK / CINEON_CODE_RANGE,
-                    CINEON_REF_BLACK / CINEON_CODE_RANGE,
-                    CINEON_REF_BLACK / CINEON_CODE_RANGE,
+                    CINEON_BLACK_NORM,
+                    CINEON_BLACK_NORM,
+                    CINEON_BLACK_NORM,
                 ],
                 white_ceil: [
-                    CINEON_REF_WHITE / CINEON_CODE_RANGE,
-                    CINEON_REF_WHITE / CINEON_CODE_RANGE,
-                    CINEON_REF_WHITE / CINEON_CODE_RANGE,
+                    CINEON_ENC_A,
+                    CINEON_ENC_A,
+                    CINEON_ENC_A,
                 ],
                 halation_strength: 0.0,
                 grain_strength: 0.0,
             },
+        }
+    }
+
+    #[inline]
+    const fn prepared(self) -> Option<PreparedFilm> {
+        let p = self.params();
+        match self {
+            Self::Kodak2383Print => Some(PreparedFilm::from_params(
+                p,
+                [2.388_536_2, 2.310_136_3, 2.368_685_7],
+                [-0.007_739_743_7, -0.006_454_315_5, -0.004_920_596_3],
+            )),
+            Self::Kodak2393Print => Some(PreparedFilm::from_params(
+                p,
+                [2.155_564_5, 2.098_569_4, 2.187_293_8],
+                [-0.004_398_524_3, -0.003_842_390_4, -0.002_761_293_2],
+            )),
+            Self::KodakVision3_5219 => Some(PreparedFilm::from_params(
+                p,
+                [3.379_576_4, 3.278_495_8, 3.185_477_5],
+                [-0.027_051_067, -0.025_988_93, -0.022_250_593],
+            )),
+            Self::Portra160 => Some(PreparedFilm::from_params(
+                p,
+                [3.337_507_5, 3.255_055_4, 3.299_528_4],
+                [-0.035_976_782, -0.036_568_955, -0.040_900_91],
+            )),
+            Self::Portra400 => Some(PreparedFilm::from_params(
+                p,
+                [3.247_534_3, 3.163_071_4, 3.164_234_6],
+                [-0.026_708_066, -0.025_906_159, -0.031_566_426],
+            )),
+            Self::Portra800 => Some(PreparedFilm::from_params(
+                p,
+                [3.039_243_5, 3.000_138_5, 3.023_962],
+                [-0.014_056_627, -0.012_903_229, -0.018_858_552],
+            )),
+            Self::Ektar100 => Some(PreparedFilm::from_params(
+                p,
+                [2.559_232_7, 2.588_663_6, 2.492_955_7],
+                [-0.009_888_319, -0.010_022_994, -0.008_361_883],
+            )),
+            Self::Gold200 => Some(PreparedFilm::from_params(
+                p,
+                [2.978_941_7, 2.994_033, 3.040_054_6],
+                [-0.011_440_284, -0.016_060_071, -0.023_861_285],
+            )),
+            Self::Fuji3510Print => Some(PreparedFilm::from_params(
+                p,
+                [2.992_915_9, 2.829_854_7, 2.885_755],
+                [-0.016_103_19, -0.008_254_621, -0.009_019_028],
+            )),
+            Self::Fuji3513Di => Some(PreparedFilm::from_params(
+                p,
+                [2.364_678_4, 2.293_494_5, 2.348_993_3],
+                [-0.006_653_629_7, -0.003_756_721_7, -0.002_141_056_3],
+            )),
+            Self::AgfaCp30 => Some(PreparedFilm::from_params(
+                p,
+                [2.782_501_5, 2.809_338, 2.811_656],
+                [-0.010_621_452, -0.014_048_558, -0.013_877_02],
+            )),
+            Self::CineonLog => None,
         }
     }
 
@@ -321,32 +505,16 @@ impl FilmStock {
     }
 
     /// Evaluates the physical film stock curve on a linear-light RGB triplet (`[0.0, inf)`).
+    #[inline]
     pub fn apply_linear(self, rgb: [f32; 3]) -> [f32; 3] {
-        let clean = [
-            if rgb[0].is_finite() { rgb[0].max(0.0) } else { 0.0 },
-            if rgb[1].is_finite() { rgb[1].max(0.0) } else { 0.0 },
-            if rgb[2].is_finite() { rgb[2].max(0.0) } else { 0.0 },
-        ];
-        if matches!(self, Self::CineonLog) {
-            return [
-                linear_to_cineon_log(clean[0]),
-                linear_to_cineon_log(clean[1]),
-                linear_to_cineon_log(clean[2]),
-            ];
+        match self.prepared() {
+            Some(prep) => prep.eval_linear(rgb),
+            None => [
+                linear_to_cineon_log(rgb[0]),
+                linear_to_cineon_log(rgb[1]),
+                linear_to_cineon_log(rgb[2]),
+            ],
         }
-
-        let p = self.params();
-        let dyed = mul_mat3(&p.dye_matrix, clean);
-        let mut out = [0.0f32; 3];
-        for c in 0..3 {
-            let x = dyed[c].max(0.0);
-            let t0 = hd_transmittance(0.0, p.gamma[c], p.dmin[c], p.dmax[c], p.toe, p.exposure_shift);
-            let t1 = hd_transmittance(1.0, p.gamma[c], p.dmin[c], p.dmax[c], p.toe, p.exposure_shift);
-            let tv = hd_transmittance(x, p.gamma[c], p.dmin[c], p.dmax[c], p.toe, p.exposure_shift);
-            let norm = (tv - t0) / (t1 - t0).max(1e-6);
-            out[c] = (p.black_floor[c] + (p.white_ceil[c] - p.black_floor[c]) * norm).max(0.0);
-        }
-        out
     }
 
     /// Evaluates the film stock on sRGB-encoded `[0.0, 1.0]` RGB, returning sRGB-encoded RGB.
@@ -370,29 +538,60 @@ impl FilmStock {
 
     /// Applies this film stock in place across every pixel in `frame` (preserving alpha).
     pub fn apply_frame(self, frame: &mut LinearFrame) {
-        for px in &mut frame.pixels {
-            let rgb = self.apply_linear(px.rgb());
-            *px = RgbaF32::from_rgb(rgb, px.0[3]);
+        match self.prepared() {
+            Some(prep) => {
+                for px in &mut frame.pixels {
+                    let rgb = prep.eval_linear(px.rgb());
+                    *px = RgbaF32::from_rgb(rgb, px.0[3]);
+                }
+            }
+            None => {
+                for px in &mut frame.pixels {
+                    let rgb = [
+                        linear_to_cineon_log(px.0[0]),
+                        linear_to_cineon_log(px.0[1]),
+                        linear_to_cineon_log(px.0[2]),
+                    ];
+                    *px = RgbaF32::from_rgb(rgb, px.0[3]);
+                }
+            }
         }
     }
 
     /// Bakes this film stock into a `size x size x size` 3D LUT over linear `[0.0, 1.0]^3`.
     pub fn bake_lut3d(self, size: usize) -> Lut3D {
         let sz = size.clamp(2, 128);
-        let denom = (sz - 1) as f32;
+        let inv_denom = 1.0 / (sz - 1) as f32;
         let mut table = Vec::with_capacity(sz * sz * sz);
-        for b in 0..sz {
-            let bf = b as f32 / denom;
-            for g in 0..sz {
-                let gf = g as f32 / denom;
-                for r in 0..sz {
-                    let rf = r as f32 / denom;
-                    let mapped = self.apply_linear([rf, gf, bf]);
-                    table.push([
-                        mapped[0].clamp(0.0, 1.0),
-                        mapped[1].clamp(0.0, 1.0),
-                        mapped[2].clamp(0.0, 1.0),
-                    ]);
+        match self.prepared() {
+            Some(prep) => {
+                for b in 0..sz {
+                    let bf = b as f32 * inv_denom;
+                    for g in 0..sz {
+                        let gf = g as f32 * inv_denom;
+                        for r in 0..sz {
+                            let rf = r as f32 * inv_denom;
+                            let mapped = prep.eval_linear([rf, gf, bf]);
+                            table.push([
+                                mapped[0].clamp(0.0, 1.0),
+                                mapped[1].clamp(0.0, 1.0),
+                                mapped[2].clamp(0.0, 1.0),
+                            ]);
+                        }
+                    }
+                }
+            }
+            None => {
+                let mut lut1d = Vec::with_capacity(sz);
+                for i in 0..sz {
+                    lut1d.push(linear_to_cineon_log(i as f32 * inv_denom).clamp(0.0, 1.0));
+                }
+                for &bv in &lut1d {
+                    for &gv in &lut1d {
+                        for &rv in &lut1d {
+                            table.push([rv, gv, bv]);
+                        }
+                    }
                 }
             }
         }
@@ -408,20 +607,38 @@ impl FilmStock {
     /// Bakes this film stock into a `size x size x size` 3D LUT for sRGB-encoded `[0.0, 1.0]^3`.
     pub fn bake_srgb_lut3d(self, size: usize) -> Lut3D {
         let sz = size.clamp(2, 128);
-        let denom = (sz - 1) as f32;
+        let inv_denom = 1.0 / (sz - 1) as f32;
+        let mut lin_axis = Vec::with_capacity(sz);
+        for i in 0..sz {
+            lin_axis.push(srgb_to_linear(i as f32 * inv_denom).max(0.0));
+        }
         let mut table = Vec::with_capacity(sz * sz * sz);
-        for b in 0..sz {
-            let bf = b as f32 / denom;
-            for g in 0..sz {
-                let gf = g as f32 / denom;
-                for r in 0..sz {
-                    let rf = r as f32 / denom;
-                    let mapped = self.apply_srgb([rf, gf, bf]);
-                    table.push([
-                        mapped[0].clamp(0.0, 1.0),
-                        mapped[1].clamp(0.0, 1.0),
-                        mapped[2].clamp(0.0, 1.0),
-                    ]);
+        match self.prepared() {
+            Some(prep) => {
+                for &bl in &lin_axis {
+                    for &gl in &lin_axis {
+                        for &rl in &lin_axis {
+                            let graded = prep.eval_linear([rl, gl, bl]);
+                            table.push([
+                                linear_to_srgb(graded[0]).clamp(0.0, 1.0),
+                                linear_to_srgb(graded[1]).clamp(0.0, 1.0),
+                                linear_to_srgb(graded[2]).clamp(0.0, 1.0),
+                            ]);
+                        }
+                    }
+                }
+            }
+            None => {
+                let mut enc_axis = Vec::with_capacity(sz);
+                for &lv in &lin_axis {
+                    enc_axis.push(linear_to_cineon_log(lv).clamp(0.0, 1.0));
+                }
+                for &bv in &enc_axis {
+                    for &gv in &enc_axis {
+                        for &rv in &enc_axis {
+                            table.push([rv, gv, bv]);
+                        }
+                    }
                 }
             }
         }
@@ -435,28 +652,14 @@ impl FilmStock {
     }
 }
 
-#[inline]
-fn hd_transmittance(
-    x: f32,
-    gamma: f32,
-    dmin: f32,
-    dmax: f32,
-    toe: f32,
-    exposure_shift: f32,
-) -> f32 {
-    let le = log10f(x.max(0.0) + toe) + exposure_shift;
-    let density = dmin + (dmax - dmin) / (1.0 + expf(gamma * LN_10 * le));
-    powf(10.0, -density)
-}
-
 /// Encodes linear light (`[0.0, inf)`, `1.0` = 90% ref white) into normalized Kodak Cineon 10-bit Log `[0.0, 1.0]`.
 #[inline]
 pub fn linear_to_cineon_log(v: f32) -> f32 {
     if !v.is_finite() || v <= 0.0 {
-        return CINEON_REF_BLACK / CINEON_CODE_RANGE;
+        return CINEON_BLACK_NORM;
     }
-    let scaled = v * (1.0 - CINEON_LIN_BLACK) + CINEON_LIN_BLACK;
-    ((CINEON_REF_WHITE + CINEON_STEP * log10f(scaled)) / CINEON_CODE_RANGE).clamp(0.0, 1.0)
+    let scaled = v * CINEON_LIN_SCALE + CINEON_LIN_BLACK;
+    (CINEON_ENC_A + CINEON_ENC_B * fast_log2_normal(scaled)).clamp(0.0, 1.0)
 }
 
 /// Decodes normalized Kodak Cineon 10-bit Log `[0.0, 1.0]` back to linear light.
@@ -465,6 +668,6 @@ pub fn cineon_log_to_linear(cv: f32) -> f32 {
     if !cv.is_finite() {
         return 0.0;
     }
-    let exp_val = (cv * CINEON_CODE_RANGE - CINEON_REF_WHITE) / CINEON_STEP;
-    ((powf(10.0, exp_val) - CINEON_LIN_BLACK) / (1.0 - CINEON_LIN_BLACK)).max(0.0)
+    let exp2_val = cv * CINEON_DEC_A - CINEON_DEC_B;
+    ((fast_exp2(exp2_val) - CINEON_LIN_BLACK) * CINEON_INV_LIN_SCALE).max(0.0)
 }
