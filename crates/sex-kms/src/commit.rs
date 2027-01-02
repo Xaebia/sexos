@@ -75,6 +75,83 @@ pub struct Checked {
     pub touched: u32,
 }
 
+/// Zero-allocation bitmask diff between two [`State`] snapshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct StateDiff {
+    /// CRTCs whose `active` or `mode` changed (bits `0..32`).
+    pub crtcs: u32,
+    /// CRTCs requiring a full modeset (activity, active mode, or connector routing changed).
+    pub modeset: u32,
+    /// Planes whose state changed (bits `0..64`).
+    pub planes: u64,
+    /// Connectors whose CRTC routing changed (bits `0..64`).
+    pub connectors: u64,
+    /// Set if any plane with index `>= 64` changed.
+    pub overflow_planes: bool,
+    /// Set if any connector with index `>= 64` changed.
+    pub overflow_connectors: bool,
+}
+
+impl StateDiff {
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.crtcs == 0
+            && self.modeset == 0
+            && self.planes == 0
+            && self.connectors == 0
+            && !self.overflow_planes
+            && !self.overflow_connectors
+    }
+}
+
+/// Computes an O(N) zero-allocation bitmask diff between two [`State`] snapshots.
+pub fn diff(prev: &State, next: &State) -> StateDiff {
+    let mut out = StateDiff::default();
+    let n_crtcs = prev.crtcs.len().max(next.crtcs.len()).min(32);
+    for c in 0..n_crtcs {
+        let a = prev.crtcs.get(c).copied().unwrap_or_default();
+        let b = next.crtcs.get(c).copied().unwrap_or_default();
+        if a != b {
+            let bit = 1u32 << c;
+            out.crtcs |= bit;
+            if a.active != b.active || (b.active && a.mode != b.mode) {
+                out.modeset |= bit;
+            }
+        }
+    }
+    let n_conns = prev.connectors.len().max(next.connectors.len());
+    for i in 0..n_conns {
+        let a = prev.connectors.get(i).copied().flatten();
+        let b = next.connectors.get(i).copied().flatten();
+        if a != b {
+            if i < 64 {
+                out.connectors |= 1u64 << i;
+            } else {
+                out.overflow_connectors = true;
+            }
+            if let Some(c) = a {
+                if c < 32 { out.modeset |= 1u32 << c; }
+            }
+            if let Some(c) = b {
+                if c < 32 { out.modeset |= 1u32 << c; }
+            }
+        }
+    }
+    let n_planes = prev.planes.len().max(next.planes.len());
+    for i in 0..n_planes {
+        let a = prev.planes.get(i).copied().unwrap_or_default();
+        let b = next.planes.get(i).copied().unwrap_or_default();
+        if a != b {
+            if i < 64 {
+                out.planes |= 1u64 << i;
+            } else {
+                out.overflow_planes = true;
+            }
+        }
+    }
+    out
+}
+
 /// Reported at vblank after a flip reaches the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlipEvent { pub crtc: u32, pub sequence: u64, pub time_us: u64 }
@@ -82,6 +159,8 @@ pub struct FlipEvent { pub crtc: u32, pub sequence: u64, pub time_us: u64 }
 pub fn check(dev: &Device, cur: &State, commit: Commit<'_>) -> Result<Checked, CommitError> {
     let mut next = cur.clone();
     let mut touched = 0u32;
+    let mut state_changed_crtcs = 0u32;
+    let mut route_changed_crtcs = 0u32;
     let crtc_count = dev.crtcs.min(32).min(next.crtcs.len() as u32);
     let plane_count = next.planes.len();
     let crtc_bit = |c: u32| -> Result<u32, CommitError> {
@@ -108,21 +187,35 @@ pub fn check(dev: &Device, cur: &State, commit: Commit<'_>) -> Result<Checked, C
                     let bit = crtc_bit(c)?;
                     if con.possible_crtcs & bit == 0 { return Err(CommitError::CrtcNotPossible { connector, crtc: c }); }
                 }
-                if let Some(old) = next.connectors[idx] {
-                    if let Some(bit) = 1u32.checked_shl(old) { touched |= bit; }
+                let old = next.connectors[idx];
+                if let Some(old_c) = old {
+                    if let Some(bit) = 1u32.checked_shl(old_c) {
+                        touched |= bit;
+                        if old_c < crtc_count && old != crtc {
+                            route_changed_crtcs |= bit;
+                        }
+                    }
                 }
-                if let Some(c) = crtc { touched |= 1u32 << c; }
+                if let Some(c) = crtc {
+                    let bit = 1u32 << c;
+                    touched |= bit;
+                    if old != crtc {
+                        route_changed_crtcs |= bit;
+                    }
+                }
                 next.connectors[idx] = crtc;
             }
             Change::Active { crtc, on } => {
                 let bit = crtc_bit(crtc)?;
                 next.crtcs[crtc as usize].active = on;
                 touched |= bit;
+                state_changed_crtcs |= bit;
             }
             Change::Mode { crtc, mode } => {
                 let bit = crtc_bit(crtc)?;
                 next.crtcs[crtc as usize].mode = mode;
                 touched |= bit;
+                state_changed_crtcs |= bit;
             }
             Change::Plane { plane: p, crtc, fb, src, dst } => {
                 let pl = plane_cap(p)?;
@@ -155,16 +248,25 @@ pub fn check(dev: &Device, cur: &State, commit: Commit<'_>) -> Result<Checked, C
         }
     }
 
+    // O(popcount) modeset detection: only inspect CRTCs touched by Active, Mode, or Route.
     let mut modeset = 0u32;
-    for c in 0..crtc_count {
+    let mut check_mask = state_changed_crtcs | route_changed_crtcs;
+    while check_mask != 0 {
+        let c = check_mask.trailing_zeros();
+        let bit = 1u32 << c;
+        check_mask &= check_mask - 1;
         let (a, b) = (&cur.crtcs[c as usize], &next.crtcs[c as usize]);
-        let routing_changed = cur.crtc_connectors(c).ne(next.crtc_connectors(c));
+        let routing_changed = (route_changed_crtcs & bit) != 0
+            && cur.crtc_connectors(c).ne(next.crtc_connectors(c));
         if a.active != b.active || (b.active && a.mode != b.mode) || routing_changed {
-            modeset |= 1u32 << c;
+            modeset |= bit;
         }
     }
     if modeset != 0 && commit.flags & ALLOW_MODESET == 0 { return Err(CommitError::ModesetNotAllowed); }
 
+    // Single pass over connectors: validate bindings, disconnected modesets, and mode acceptance.
+    let mut crtc_has_connector = 0u32;
+    let mut first_rejected = [u32::MAX; 32];
     for (i, bound) in next.connectors.iter().enumerate() {
         let Some(c) = *bound else { continue };
         let bit = crtc_bit(c)?;
@@ -172,23 +274,51 @@ pub fn check(dev: &Device, cur: &State, commit: Commit<'_>) -> Result<Checked, C
         if con.status == Status::Disconnected && modeset & bit != 0 {
             return Err(CommitError::ConnectorDisconnected(i as u32));
         }
+        crtc_has_connector |= bit;
+        let ci = c as usize;
+        if first_rejected[ci] == u32::MAX {
+            let cst = next.crtcs[ci];
+            if cst.active {
+                if let Some(mode) = cst.mode {
+                    if mode.valid() && !con.accepts(&mode) {
+                        first_rejected[ci] = i as u32;
+                    }
+                }
+            }
+        }
     }
+
+    // Single pass over planes to build active-primary CRTC bitmask (O(P) instead of O(K * P)).
+    let mut crtc_has_primary = 0u32;
+    for (i, p) in next.planes.iter().enumerate() {
+        if let (Some(c), Some(_)) = (p.crtc, p.fb) {
+            if c < crtc_count && dev.planes.get(i).is_some_and(|pl| pl.kind == PlaneKind::Primary) {
+                crtc_has_primary |= 1u32 << c;
+            }
+        }
+    }
+
+    // O(K) CRTC completeness validation preserving exact CRTC-index error precedence.
     for c in 0..crtc_count {
         let st = next.crtcs[c as usize];
         if !st.active { continue; }
-        let mode = st.mode.filter(|m| m.valid()).ok_or(CommitError::CrtcIncomplete(c))?;
-        let mut any = false;
-        for i in next.crtc_connectors(c) {
-            any = true;
-            let Some(con) = dev.connectors.get(i) else { return Err(CommitError::NoSuchConnector(i as u32)); };
-            if !con.accepts(&mode) { return Err(CommitError::ModeRejected { connector: i as u32, crtc: c }); }
+        let bit = 1u32 << c;
+        if !st.mode.is_some_and(|m| m.valid()) {
+            return Err(CommitError::CrtcIncomplete(c));
         }
-        if !any { return Err(CommitError::CrtcIncomplete(c)); }
-        let primary_on = next.planes.iter().enumerate()
-            .any(|(i, p)| p.crtc == Some(c) && p.fb.is_some()
-                && dev.planes.get(i).is_some_and(|pl| pl.kind == PlaneKind::Primary));
-        if !primary_on { return Err(CommitError::NoPrimary(c)); }
+        let rej = first_rejected[c as usize];
+        if rej != u32::MAX {
+            return Err(CommitError::ModeRejected { connector: rej, crtc: c });
+        }
+        if crtc_has_connector & bit == 0 {
+            return Err(CommitError::CrtcIncomplete(c));
+        }
+        if crtc_has_primary & bit == 0 {
+            return Err(CommitError::NoPrimary(c));
+        }
     }
+
+    // Single pass over planes: validate format, source/destination geometry, scaling, and viewport.
     for (i, st) in next.planes.iter().enumerate() {
         let p = i as u32;
         let (Some(c), Some(fbid)) = (st.crtc, st.fb) else { continue };
@@ -214,6 +344,7 @@ pub fn check(dev: &Device, cur: &State, commit: Commit<'_>) -> Result<Checked, C
 pub struct FrameCounter { last: Option<u32>, seq: u64, bits: u32 }
 impl FrameCounter {
     pub fn new(bits: u32) -> Self { Self { last: None, seq: 0, bits: bits.clamp(1, 32) } }
+    #[inline]
     pub fn update(&mut self, raw: u32) -> u64 {
         let mask = if self.bits == 32 { u32::MAX } else { (1u32 << self.bits) - 1 };
         let raw = raw & mask;
@@ -221,6 +352,7 @@ impl FrameCounter {
         self.last = Some(raw);
         self.seq
     }
+    #[inline]
     pub fn sequence(&self) -> u64 { self.seq }
 }
 

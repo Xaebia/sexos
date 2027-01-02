@@ -11,6 +11,7 @@
 //! Plain data and arithmetic only: no hardware access, no syscalls. The host
 //! tests in `tests/` check it without a machine (`scripts/kms_host_gate.sh`).
 #![no_std]
+#![forbid(unsafe_code)]
 extern crate alloc;
 
 pub mod atomic_modeset;

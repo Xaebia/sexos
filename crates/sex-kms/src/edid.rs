@@ -83,26 +83,56 @@ pub struct Edid {
     pub bad_extensions: u8,
 }
 
+/// Auto-vectorizable modulo-256 sum of an exact 128-byte EDID block
+/// (compiles to NEON `add.16b`/`addv.16b` on ARM64 and SSE2 `paddb` on x86_64).
+#[inline]
+pub(crate) fn sum_mod256_block(block: &[u8; BLOCK]) -> u8 {
+    block.iter().copied().fold(0u8, u8::wrapping_add)
+}
+
+/// Auto-vectorizable modulo-256 sum of an arbitrary slice (e.g., DisplayID).
+#[inline]
+pub(crate) fn sum_mod256_slice(bytes: &[u8]) -> u8 {
+    bytes.iter().copied().fold(0u8, u8::wrapping_add)
+}
+
+#[inline]
 pub fn checksum_ok(block: &[u8]) -> bool {
-    block.len() >= BLOCK && block[..BLOCK].iter().fold(0u8, |a, b| a.wrapping_add(*b)) == 0
+    let Some(arr) = block.get(..BLOCK).and_then(|s| <&[u8; BLOCK]>::try_from(s).ok()) else {
+        return false;
+    };
+    sum_mod256_block(arr) == 0
 }
 
 /// Bytes a reader must fetch for the whole EDID, from the base block alone.
+#[inline]
 pub fn total_len(base: &[u8]) -> usize {
     if base.len() < BLOCK { BLOCK } else { BLOCK * (1 + base[126] as usize) }
 }
 
+#[inline]
+fn mode_bloom_idx(m: &Mode) -> (usize, u64) {
+    let h = (m.clock_khz as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ ((m.hdisplay as u64) << 16)
+        ^ (m.vdisplay as u64);
+    let idx = ((h ^ (h >> 27)) & 255) as usize;
+    (idx >> 6, 1u64 << (idx & 63))
+}
+
 impl Edid {
     pub fn parse(bytes: &[u8]) -> Result<Edid, EdidError> {
-        if bytes.len() < BLOCK { return Err(EdidError::TooShort); }
-        if bytes[..8] != HEADER { return Err(EdidError::BadHeader); }
-        if !checksum_ok(bytes) { return Err(EdidError::BadChecksum); }
-        let b = &bytes[..BLOCK];
+        let Some(b) = bytes.get(..BLOCK).and_then(|s| <&[u8; BLOCK]>::try_from(s).ok()) else {
+            return Err(EdidError::TooShort);
+        };
+        if b[..8] != HEADER { return Err(EdidError::BadHeader); }
+        if sum_mod256_block(b) != 0 { return Err(EdidError::BadChecksum); }
         let id = u16::from_be_bytes([b[8], b[9]]);
         let letter = |s: u16| {
             let v = s & 0x1f;
             if (1..=26).contains(&v) { b'A' - 1 + v as u8 } else { b'?' }
         };
+        let extensions = b[126];
         let mut e = Edid {
             vendor: [letter(id >> 10), letter(id >> 5), letter(id)],
             product: u16::from_le_bytes([b[10], b[11]]),
@@ -112,18 +142,20 @@ impl Edid {
             digital: b[20] & 0x80 != 0,
             width_mm: b[21] as u16 * 10,
             height_mm: b[22] as u16 * 10,
-            extensions: b[126],
+            modes: Vec::with_capacity(16 + (extensions as usize).min(4) * 16),
+            extensions,
             ..Edid::default()
         };
         if e.digital && e.version >= (1, 4) {
             e.bpc = match (b[20] >> 4) & 7 { 1 => Some(6), 2 => Some(8), 3 => Some(10), 4 => Some(12), 5 => Some(14), 6 => Some(16), _ => None };
         }
+        let mut mode_bloom = [0u64; 4];
         let mut sized = false;
-        for (i, d) in b[54..126].chunks(18).enumerate() {
+        for (i, d) in b[54..126].chunks_exact(18).enumerate() {
             if let Some((mut m, wmm, hmm)) = detailed(d) {
                 if i == 0 { m.flags |= FLAG_PREFERRED; }
                 if !sized && wmm > 0 && hmm > 0 { e.width_mm = wmm; e.height_mm = hmm; sized = true; }
-                e.push(m);
+                e.push_dedup(m, &mut mode_bloom);
             } else if d[0] == 0 && d[1] == 0 && d[2] == 0 {
                 match d[3] {
                     0xFC => e.name = text(&d[5..18]),
@@ -136,20 +168,24 @@ impl Edid {
                 }
             }
         }
-        for bit in 0..16 {
-            let byte = b[35 + bit / 8];
-            if byte & (0x80 >> (bit % 8)) != 0 {
-                if let Some(m) = ESTABLISHED[bit] { e.push(m); }
+        let mut est = u16::from_be_bytes([b[35], b[36]]);
+        while est != 0 {
+            let bit = est.leading_zeros() as usize;
+            est &= !(0x8000u16 >> bit);
+            if let Some(m) = ESTABLISHED[bit] {
+                e.push_dedup(m, &mut mode_bloom);
             }
         }
-        for s in b[38..54].chunks(2) {
+        for s in b[38..54].chunks_exact(2) {
             if (s[0] == 1 && s[1] == 1) || s[0] == 0 { continue; }
             let w = (s[0] as u16 + 31) * 8;
             let h = match s[1] >> 6 {
                 0 => if e.version >= (1, 3) { w * 10 / 16 } else { w },
                 1 => w * 3 / 4, 2 => w * 4 / 5, _ => w * 9 / 16,
             };
-            if let Some(m) = cvt_rb(w, h, (s[1] & 0x3f) as u16 + 60) { e.push(m); }
+            if let Some(m) = cvt_rb(w, h, (s[1] & 0x3f) as u16 + 60) {
+                e.push_dedup(m, &mut mode_bloom);
+            }
         }
         let expected_blocks = 1 + e.extensions as usize;
         let blocks = (bytes.len() / BLOCK).min(expected_blocks);
@@ -158,12 +194,17 @@ impl Edid {
             e.bad_extensions = e.bad_extensions.saturating_add(missing.min(u8::MAX as usize) as u8);
         }
         let mut forum_tmds_clock_khz = None;
+        let mut seen_vics = [0u64; 4];
         for n in 1..blocks {
             let x = &bytes[n * BLOCK..(n + 1) * BLOCK];
-            if !checksum_ok(x) { e.bad_extensions = e.bad_extensions.saturating_add(1); continue; }
-            match x[0] {
-                0x02 => e.cta(x, &mut forum_tmds_clock_khz),
-                0x70 => e.displayid(x),
+            let Ok(x_arr) = <&[u8; BLOCK]>::try_from(x) else { continue; };
+            if sum_mod256_block(x_arr) != 0 {
+                e.bad_extensions = e.bad_extensions.saturating_add(1);
+                continue;
+            }
+            match x_arr[0] {
+                0x02 => e.cta(x_arr, &mut forum_tmds_clock_khz, &mut seen_vics, &mut mode_bloom),
+                0x70 => e.displayid(x_arr, &mut mode_bloom),
                 _ => {}
             }
         }
@@ -171,27 +212,43 @@ impl Edid {
         Ok(e)
     }
 
-    fn push(&mut self, m: Mode) {
-        if !m.valid() || self.modes.iter().any(|o| o.same_timing(&m)) { return; }
+    #[inline]
+    fn push_dedup(&mut self, m: Mode, bloom: &mut [u64; 4]) {
+        let (word, bit) = mode_bloom_idx(&m);
+        if (bloom[word] & bit) != 0 && self.modes.iter().any(|o| o.same_timing(&m)) {
+            return;
+        }
+        bloom[word] |= bit;
         self.modes.push(m);
     }
 
-    fn cta(&mut self, x: &[u8], forum_tmds_clock_khz: &mut Option<u32>) {
+    fn cta(
+        &mut self,
+        x: &[u8; BLOCK],
+        forum_tmds_clock_khz: &mut Option<u32>,
+        seen_vics: &mut [u64; 4],
+        mode_bloom: &mut [u64; 4],
+    ) {
         if x[2] > 127 { return; }
         let dtd = x[2] as usize;
         if x[1] >= 2 && x[3] & 0x40 != 0 { self.audio = true; }
-        let mut i = 4;
+        let mut i = 4usize;
         while i < dtd {
-            let tag = x[i] >> 5;
-            let len = (x[i] & 0x1f) as usize;
-            let Some(end) = i.checked_add(1).and_then(|s| s.checked_add(len)) else { break; };
+            let header = x[i];
+            let tag = header >> 5;
+            let len = (header & 0x1f) as usize;
+            let end = i + 1 + len;
             if end > dtd { break; }
             let body = &x[i + 1..end];
             match tag {
                 1 => if body.len() >= 3 { self.audio = true; },
                 2 => for &v in body {
                     let vic = if (129..=192).contains(&v) { v & 0x7f } else { v };
-                    if let Some(m) = cta_vic(vic) { self.push(m); }
+                    let word = (vic >> 6) as usize;
+                    let mask = 1u64 << (vic & 63);
+                    if (seen_vics[word] & mask) != 0 { continue; }
+                    seen_vics[word] |= mask;
+                    if let Some(m) = cta_vic(vic) { self.push_dedup(m, mode_bloom); }
                 },
                 3 if body.len() >= 3 => {
                     let oui = body[0] as u32 | (body[1] as u32) << 8 | (body[2] as u32) << 16;
@@ -208,36 +265,36 @@ impl Edid {
                         if let Some(&rate) = body.get(6).filter(|&&rate| rate != 0) {
                             self.max_tmds_clock_khz = Some(u32::from(rate) * 5_000);
                         }
-                    } else if oui == 0xC45DD8 {
-                        if body.len() >= 7 {
+                    } else if oui == 0xC45DD8 && body.len() >= 7 {
+                        self.hdmi = true;
+                        self.hdmi_forum = Some(forum_caps(body));
+                        let rate = u32::from(body[4]) * 5_000;
+                        if rate > 340_000 { *forum_tmds_clock_khz = Some(rate); }
+                    }
+                }
+                7 if !body.is_empty() => {
+                    match body[0] {
+                        0x06 if body.len() >= 3 => {
+                            self.hdr_static_metadata = Some(HdrStaticMetadata {
+                                eotf_mask: body[1] & 0x0f,
+                                metadata_type_mask: body[2] & 1,
+                                desired_content_max_luminance: body.get(3).copied(),
+                                desired_content_max_frame_average_luminance: body.get(4).copied(),
+                                desired_content_min_luminance: body.get(5).copied(),
+                            });
+                        }
+                        // HDMI Forum extended sink capability block (HF-SCDB) puts
+                        // Max_TMDS_Character_Rate at the same payload offset as HF-VSDB.
+                        0x79 if body.len() >= 7 => {
+                            let rate = u32::from(body[4]) * 5_000;
+                            if rate > 340_000 { *forum_tmds_clock_khz = Some(rate); }
                             self.hdmi = true;
                             self.hdmi_forum = Some(forum_caps(body));
                         }
+                        _ => {}
                     }
                 }
                 _ => {}
-            }
-            if tag == 7 && body.len() >= 3 && body[0] == 0x06 {
-                self.hdr_static_metadata = Some(HdrStaticMetadata {
-                    eotf_mask: body[1] & 0x0f,
-                    metadata_type_mask: body[2] & 1,
-                    desired_content_max_luminance: body.get(3).copied(),
-                    desired_content_max_frame_average_luminance: body.get(4).copied(),
-                    desired_content_min_luminance: body.get(5).copied(),
-                });
-            }
-            // The Forum vendor block and extended sink capability block put
-            // Max_TMDS_Character_Rate at the same payload offset. Linux DRM
-            // uses this field in place of the legacy maximum above 340 MHz.
-            if len >= 7 && ((tag == 3 && body.starts_with(&[0xd8, 0x5d, 0xc4]))
-                || (tag == 7 && body[0] == 0x79))
-            {
-                let rate = u32::from(body[4]) * 5_000;
-                if rate > 340_000 { *forum_tmds_clock_khz = Some(rate); }
-            }
-            if tag == 7 && body.len() >= 7 && body[0] == 0x79 {
-                self.hdmi = true;
-                self.hdmi_forum = Some(forum_caps(body));
             }
             i = end;
         }
@@ -246,27 +303,27 @@ impl Edid {
             while o + 18 <= 127 {
                 let slot = &x[o..o + 18];
                 if slot[0] == 0 && slot[1] == 0 { break; }
-                if let Some((m, _, _)) = detailed(slot) { self.push(m); }
+                if let Some((m, _, _)) = detailed(slot) { self.push_dedup(m, mode_bloom); }
                 o += 18;
             }
         }
     }
 
-    fn displayid(&mut self, x: &[u8]) {
-        let Some(end) = 5usize.checked_add(x[2] as usize) else { return; };
+    fn displayid(&mut self, x: &[u8; BLOCK], mode_bloom: &mut [u64; 4]) {
+        let end = 5usize + x[2] as usize;
         if end >= 127 { return; }
-        if x[1..=end].iter().fold(0u8, |a, &b| a.wrapping_add(b)) != 0 { return; }
-        let mut i = 5;
+        if sum_mod256_slice(&x[1..=end]) != 0 { return; }
+        let mut i = 5usize;
         while i + 3 <= end {
             let tag = x[i];
             let len = x[i + 2] as usize;
-            let Some(body_end) = i.checked_add(3).and_then(|s| s.checked_add(len)) else { break; };
+            let body_end = i + 3 + len;
             if body_end > end { break; }
             if tag == 0x03 || tag == 0x22 {
                 let clock_mul = if tag == 0x03 { 10u32 } else { 1u32 };
                 for d in x[i + 3..body_end].chunks_exact(20) {
                     if let Some(m) = displayid_timing(d, clock_mul) {
-                        self.push(m);
+                        self.push_dedup(m, mode_bloom);
                     }
                 }
             }
@@ -313,6 +370,7 @@ fn forum_caps(body: &[u8]) -> HdmiForumCaps {
 }
 
 /// A detailed timing descriptor: the mode and its image size in millimetres.
+#[inline]
 pub fn detailed(d: &[u8]) -> Option<(Mode, u16, u16)> {
     if d.len() < 18 { return None; }
     let clock = u16::from_le_bytes([d[0], d[1]]) as u32 * 10;
@@ -346,6 +404,7 @@ pub fn detailed(d: &[u8]) -> Option<(Mode, u16, u16)> {
 
 /// Decode a 20-byte DisplayID Type I (`clock_mul = 10`) or Type VII (`clock_mul = 1`)
 /// detailed timing descriptor.
+#[inline]
 pub(crate) fn displayid_timing(d: &[u8], clock_mul: u32) -> Option<Mode> {
     if d.len() < 20 { return None; }
     let raw_clk = (d[0] as u32) | ((d[1] as u32) << 8) | ((d[2] as u32) << 16);
@@ -375,8 +434,29 @@ pub(crate) fn displayid_timing(d: &[u8], clock_mul: u32) -> Option<Mode> {
     m.valid().then_some(m)
 }
 
+#[inline]
+pub(crate) fn parse_ascii_desc(b: &[u8]) -> String {
+    // EDID text descriptors are 13 bytes; filter & trim on the stack so we allocate at most once.
+    let mut buf = [0u8; 13];
+    let mut n = 0usize;
+    for &c in b.iter().take(13) {
+        if c == 0x0a || c == 0 { break; }
+        if (0x20..0x7f).contains(&c) {
+            buf[n] = c;
+            n += 1;
+        }
+    }
+    while n > 0 && buf[n - 1] == b' ' {
+        n -= 1;
+    }
+    if n == 0 {
+        return String::new();
+    }
+    // All bytes in buf[..n] were verified to be ASCII 0x20..0x7f.
+    String::from(core::str::from_utf8(&buf[..n]).unwrap_or(""))
+}
+
+#[inline]
 fn text(b: &[u8]) -> String {
-    let mut s = String::new();
-    for &c in b { if c == 0x0a || c == 0 { break; } if (0x20..0x7f).contains(&c) { s.push(c as char); } }
-    String::from(s.trim_end())
+    parse_ascii_desc(b)
 }

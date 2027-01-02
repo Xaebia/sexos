@@ -24,16 +24,50 @@ pub struct GammaLut {
 impl GammaLut {
     /// Creates a linear identity gamma LUT of `size` entries across `[0..=u16::MAX]`.
     pub fn identity(size: usize) -> Self {
-        let mut channel = Vec::with_capacity(size);
-        if size == 1 {
-            channel.push(u16::MAX);
-        } else if size > 1 {
-            let denom = (size - 1) as u128;
-            for i in 0..size {
-                let val = ((i as u128 * u16::MAX as u128) + denom / 2) / denom;
-                channel.push(val as u16);
+        let channel: Vec<u16> = if size == 0 {
+            Vec::new()
+        } else if size == 1 {
+            alloc::vec![u16::MAX]
+        } else if size == 2 {
+            alloc::vec![0, u16::MAX]
+        } else {
+            let denom = (size - 1) as u64;
+            let num_step = u16::MAX as u64;
+            if num_step % denom == 0 {
+                // Exact integer step (e.g. size == 256 => step 257): fully auto-vectorizable.
+                let step = (num_step / denom) as u16;
+                (0..size).map(|i| (i as u16).wrapping_mul(step)).collect()
+            } else if size <= 16_777_215 {
+                // Exact Granlund-Montgomery 64-bit reciprocal multiply-high (1 umulh/elem,
+                // zero divisions, zero branches, 100% bit-exact for all n * denom < 2^64).
+                let half = denom >> 1;
+                let recip = ((1u128 << 64) + (denom as u128) - 1) / (denom as u128);
+                (0..size)
+                    .map(|i| {
+                        let n = (i as u64) * num_step + half;
+                        (((n as u128) * recip) >> 64) as u16
+                    })
+                    .collect()
+            } else {
+                // Fallback branchless Bresenham for gigantic (>16M) LUTs.
+                let q = num_step / denom;
+                let r = num_step % denom;
+                let mut val = 0u64;
+                let mut err = denom >> 1;
+                let mut out = alloc::vec![0u16; size];
+                for slot in &mut out[1..] {
+                    val += q;
+                    err += r;
+                    let wrap = err >= denom;
+                    val += wrap as u64;
+                    if wrap {
+                        err -= denom;
+                    }
+                    *slot = val as u16;
+                }
+                out
             }
-        }
+        };
         Self {
             red: channel.clone(),
             green: channel.clone(),
@@ -282,6 +316,17 @@ pub struct ModesetPlanner {
     generation: u64,
 }
 
+/// Zero-allocation bitmask diff between current planner state and a [`ValidationPlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct AtomicDiff {
+    pub crtcs: u32,
+    pub modeset_crtcs: u32,
+    pub planes: u64,
+    pub connectors: u64,
+    pub overflow_planes: bool,
+    pub overflow_connectors: bool,
+}
+
 impl ModesetPlanner {
     /// Initializes a planner from static hardware caps and initial connector bindings.
     pub fn new(caps: HardwareCaps, connectors: Vec<ConnectorBinding>) -> Self {
@@ -319,54 +364,110 @@ impl ModesetPlanner {
         &self.connectors
     }
 
+    /// Computes an O(N) zero-allocation bitmask diff between `self` and `plan`.
+    pub fn diff_plan(&self, plan: &ValidationPlan) -> AtomicDiff {
+        let mut out = AtomicDiff {
+            modeset_crtcs: plan.modeset_crtcs,
+            ..AtomicDiff::default()
+        };
+        let n_crtcs = self.crtcs.len().min(plan.crtcs.len()).min(32);
+        for i in 0..n_crtcs {
+            if self.crtcs[i] != plan.crtcs[i] {
+                out.crtcs |= 1u32 << i;
+            }
+        }
+        let n_planes = self.planes.len().min(plan.planes.len());
+        for i in 0..n_planes {
+            if self.planes[i] != plan.planes[i] {
+                if i < 64 {
+                    out.planes |= 1u64 << i;
+                } else {
+                    out.overflow_planes = true;
+                }
+            }
+        }
+        let n_conns = self.connectors.len().max(plan.connectors.len());
+        for i in 0..n_conns {
+            let changed = match (self.connectors.get(i), plan.connectors.get(i)) {
+                (Some(a), Some(b)) => a != b,
+                _ => true,
+            };
+            if changed {
+                if i < 64 {
+                    out.connectors |= 1u64 << i;
+                } else {
+                    out.overflow_connectors = true;
+                }
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn find_plane_caps_idx(&self, plane_id: u32) -> Option<usize> {
+        let idx = plane_id as usize;
+        if idx < self.caps.planes.len() && self.caps.planes[idx].id == plane_id {
+            Some(idx)
+        } else {
+            self.caps.planes.iter().position(|pc| pc.id == plane_id)
+        }
+    }
+
     /// Validates an [`AtomicCommit`] against hardware caps and current state
     /// without mutating `self`.
     pub fn validate(&self, commit: &AtomicCommit) -> Result<ValidationPlan, ModesetError> {
         let crtc_limit = self.caps.crtc_count.min(32).min(self.crtcs.len() as u32);
-        let mut next_crtcs = self.crtcs.clone();
-        let mut next_planes = self.planes.clone();
-        let mut next_connectors = self.connectors.clone();
 
-        // 1. Apply proposed CRTC updates (detect duplicates and unknown IDs).
-        let mut seen_crtcs: Vec<u32> = Vec::new();
+        // Pre-validate commit IDs, duplicates, and plane kinds with stack bitmasks
+        // before cloning any state vectors (zero allocations on early failure).
+        let mut seen_crtcs = 0u32;
         for c in &commit.crtcs {
             if c.id >= crtc_limit {
                 return Err(ModesetError::UnknownCrtc(c.id));
             }
-            if seen_crtcs.contains(&c.id) {
+            let bit = 1u32 << c.id;
+            if (seen_crtcs & bit) != 0 {
                 return Err(ModesetError::DuplicateCrtc(c.id));
             }
-            seen_crtcs.push(c.id);
-            next_crtcs[c.id as usize] = c.clone();
+            seen_crtcs |= bit;
         }
 
-        // 2. Apply proposed connector updates.
-        let mut seen_conns: Vec<u32> = Vec::new();
+        let mut seen_conns_mask = 0u64;
+        let mut seen_conns_high: Vec<u32> = Vec::new();
         for conn in &commit.connectors {
-            if seen_conns.contains(&conn.connector_id) {
-                return Err(ModesetError::DuplicateConnector(conn.connector_id));
-            }
-            seen_conns.push(conn.connector_id);
-            if let Some(existing) = next_connectors
-                .iter_mut()
-                .find(|c| c.connector_id == conn.connector_id)
-            {
-                *existing = conn.clone();
+            if conn.connector_id < 64 {
+                let bit = 1u64 << conn.connector_id;
+                if (seen_conns_mask & bit) != 0 {
+                    return Err(ModesetError::DuplicateConnector(conn.connector_id));
+                }
+                seen_conns_mask |= bit;
             } else {
-                next_connectors.push(conn.clone());
+                if seen_conns_high.contains(&conn.connector_id) {
+                    return Err(ModesetError::DuplicateConnector(conn.connector_id));
+                }
+                seen_conns_high.push(conn.connector_id);
             }
         }
 
-        // 3. Apply proposed plane updates.
-        let mut seen_planes: Vec<u32> = Vec::new();
+        let mut seen_planes_mask = 0u64;
+        let mut seen_planes_high: Vec<u32> = Vec::new();
         for p in &commit.planes {
-            if seen_planes.contains(&p.id) {
-                return Err(ModesetError::DuplicatePlane(p.id));
+            if p.id < 64 {
+                let bit = 1u64 << p.id;
+                if (seen_planes_mask & bit) != 0 {
+                    return Err(ModesetError::DuplicatePlane(p.id));
+                }
+                seen_planes_mask |= bit;
+            } else {
+                if seen_planes_high.contains(&p.id) {
+                    return Err(ModesetError::DuplicatePlane(p.id));
+                }
+                seen_planes_high.push(p.id);
             }
-            seen_planes.push(p.id);
-            let Some(caps) = self.caps.planes.iter().find(|pc| pc.id == p.id) else {
+            let Some(cap_idx) = self.find_plane_caps_idx(p.id) else {
                 return Err(ModesetError::UnknownPlane(p.id));
             };
+            let caps = &self.caps.planes[cap_idx];
             if p.kind != caps.kind {
                 return Err(ModesetError::PlaneKindMismatch {
                     plane_id: p.id,
@@ -374,36 +475,96 @@ impl ModesetPlanner {
                     got: p.kind,
                 });
             }
-            let Some(slot) = next_planes.iter_mut().find(|ep| ep.id == p.id) else {
+            if !(cap_idx < self.planes.len() && self.planes[cap_idx].id == p.id)
+                && !self.planes.iter().any(|ep| ep.id == p.id)
+            {
                 return Err(ModesetError::UnknownPlane(p.id));
+            }
+        }
+
+        let mut next_crtcs = self.crtcs.clone();
+        let mut next_planes = self.planes.clone();
+        let mut next_connectors = self.connectors.clone();
+
+        // 1. Apply proposed CRTC updates.
+        for c in &commit.crtcs {
+            next_crtcs[c.id as usize] = c.clone();
+        }
+
+        // 2. Apply proposed connector updates & track CRTCs whose routing may have changed.
+        let mut route_touched_crtcs = 0u32;
+        for conn in &commit.connectors {
+            if let Some(existing) = next_connectors
+                .iter_mut()
+                .find(|c| c.connector_id == conn.connector_id)
+            {
+                let old_crtc = existing.crtc_id;
+                let new_crtc = conn.crtc_id;
+                if old_crtc != new_crtc {
+                    if let Some(c) = old_crtc {
+                        if c < crtc_limit { route_touched_crtcs |= 1u32 << c; }
+                    }
+                    if let Some(c) = new_crtc {
+                        if c < crtc_limit { route_touched_crtcs |= 1u32 << c; }
+                    }
+                }
+                *existing = conn.clone();
+            } else {
+                if let Some(c) = conn.crtc_id {
+                    if c < crtc_limit { route_touched_crtcs |= 1u32 << c; }
+                }
+                next_connectors.push(conn.clone());
+            }
+        }
+
+        // 3. Apply proposed plane updates (O(1) direct index fast path).
+        for p in &commit.planes {
+            let slot = if (p.id as usize) < next_planes.len() && next_planes[p.id as usize].id == p.id {
+                &mut next_planes[p.id as usize]
+            } else {
+                let Some(slot) = next_planes.iter_mut().find(|ep| ep.id == p.id) else {
+                    return Err(ModesetError::UnknownPlane(p.id));
+                };
+                slot
             };
             *slot = *p;
         }
 
-        // 4. Determine which CRTCs require a modeset.
+        // 4. O(popcount) modeset detection: zero work & zero allocations on plane-only flips.
         let mut modeset_crtcs = 0u32;
-        for c_id in 0..crtc_limit {
+        let mut check_mask = seen_crtcs | route_touched_crtcs;
+        while check_mask != 0 {
+            let c_id = check_mask.trailing_zeros();
+            let bit = 1u32 << c_id;
+            check_mask &= check_mask - 1;
             let old = &self.crtcs[c_id as usize];
             let new = &next_crtcs[c_id as usize];
-            let routing_changed =
-                crtc_connector_ids(&self.connectors, c_id) != crtc_connector_ids(&next_connectors, c_id);
             let mode_changed = new.active && old.mode != new.mode;
             let vrr_changed = old.vrr_enabled != new.vrr_enabled;
+            let routing_changed = (route_touched_crtcs & bit) != 0
+                && crtc_routing_changed(&self.connectors, &next_connectors, c_id);
             if old.active != new.active || mode_changed || vrr_changed || routing_changed {
-                modeset_crtcs |= 1u32 << c_id;
+                modeset_crtcs |= bit;
             }
         }
         if modeset_crtcs != 0 && !commit.allow_modeset {
             return Err(ModesetError::ModesetNotAllowed);
         }
 
-        // 5. Validate connector bindings and CRTC routing.
-        for conn in &next_connectors {
+        // 5. Validate connector bindings and build stack per-CRTC linked list for O(1) Step 6 lookup.
+        const NO_LINK: u8 = u8::MAX;
+        let use_stack_links = next_connectors.len() <= 64;
+        let mut head = [NO_LINK; 32];
+        let mut tail = [NO_LINK; 32];
+        let mut next_link = [NO_LINK; 64];
+        let mut crtc_has_connector = 0u32;
+        for (idx, conn) in next_connectors.iter().enumerate() {
             if let Some(c_id) = conn.crtc_id {
                 if c_id >= crtc_limit {
                     return Err(ModesetError::UnknownCrtc(c_id));
                 }
-                if (conn.possible_crtcs & (1u32 << c_id)) == 0 {
+                let bit = 1u32 << c_id;
+                if (conn.possible_crtcs & bit) == 0 {
                     return Err(ModesetError::CrtcConnectorIncompatible {
                         connector_id: conn.connector_id,
                         crtc_id: c_id,
@@ -411,6 +572,18 @@ impl ModesetPlanner {
                 }
                 if next_crtcs[c_id as usize].active && !conn.connected {
                     return Err(ModesetError::ConnectorDisconnected(conn.connector_id));
+                }
+                crtc_has_connector |= bit;
+                if use_stack_links {
+                    let ci = c_id as usize;
+                    let li = idx as u8;
+                    if head[ci] == NO_LINK {
+                        head[ci] = li;
+                        tail[ci] = li;
+                    } else {
+                        next_link[tail[ci] as usize] = li;
+                        tail[ci] = li;
+                    }
                 }
             }
         }
@@ -446,9 +619,11 @@ impl ModesetPlanner {
                 });
             }
 
-            let mut bound_count = 0usize;
-            for conn in next_connectors.iter().filter(|c| c.crtc_id == Some(crtc.id)) {
-                bound_count += 1;
+            if (crtc_has_connector & (1u32 << crtc.id)) == 0 {
+                return Err(ModesetError::CrtcWithoutConnector(crtc.id));
+            }
+
+            let check_conn = |conn: &ConnectorBinding| -> Result<(), ModesetError> {
                 if !conn.accepts_mode(&mode) {
                     return Err(ModesetError::ModeNotSupported {
                         connector_id: conn.connector_id,
@@ -480,10 +655,19 @@ impl ModesetPlanner {
                         });
                     }
                 }
-            }
+                Ok(())
+            };
 
-            if bound_count == 0 {
-                return Err(ModesetError::CrtcWithoutConnector(crtc.id));
+            if use_stack_links {
+                let mut cur_idx = head[crtc.id as usize];
+                while cur_idx != NO_LINK {
+                    check_conn(&next_connectors[cur_idx as usize])?;
+                    cur_idx = next_link[cur_idx as usize];
+                }
+            } else {
+                for conn in next_connectors.iter().filter(|c| c.crtc_id == Some(crtc.id)) {
+                    check_conn(conn)?;
+                }
             }
 
             total_pixel_clock_khz_u64 = total_pixel_clock_khz_u64.saturating_add(mode.clock_khz as u64);
@@ -500,7 +684,7 @@ impl ModesetPlanner {
         }
 
         // 7. Validate all planes: CRTC handles, compatibility, format, bounds, scaling, Z-order.
-        for plane in &next_planes {
+        for (idx, plane) in next_planes.iter().enumerate() {
             if let Some(c_id) = plane.crtc_id {
                 if c_id >= crtc_limit {
                     return Err(ModesetError::UnknownCrtc(c_id));
@@ -519,12 +703,15 @@ impl ModesetPlanner {
             }
             let mode = crtc.mode.unwrap();
 
-            let caps = self
-                .caps
-                .planes
-                .iter()
-                .find(|pc| pc.id == plane.id)
-                .ok_or(ModesetError::UnknownPlane(plane.id))?;
+            let caps = if idx < self.caps.planes.len() && self.caps.planes[idx].id == plane.id {
+                &self.caps.planes[idx]
+            } else {
+                self.caps
+                    .planes
+                    .iter()
+                    .find(|pc| pc.id == plane.id)
+                    .ok_or(ModesetError::UnknownPlane(plane.id))?
+            };
 
             if plane.kind != caps.kind {
                 return Err(ModesetError::PlaneKindMismatch {
@@ -588,45 +775,77 @@ impl ModesetPlanner {
             }
         }
 
-        // 8. Per-CRTC primary plane uniqueness and Z-order consistency.
+        // 8. Per-CRTC primary plane uniqueness and Z-order consistency (zero heap alloc for <= 32 planes/CRTC).
         for crtc in next_crtcs.iter().take(crtc_limit as usize).filter(|c| c.active) {
-            let active_planes: Vec<&PlaneState> = next_planes
-                .iter()
-                .filter(|p| p.is_enabled() && p.crtc_id == Some(crtc.id))
-                .collect();
+            let mut stack_buf = [(0u16, 0u32); 32];
+            let mut stack_len = 0usize;
+            let mut spill: Vec<(u16, u32)> = Vec::new();
+            let mut primary: Option<(u16, u32)> = None;
+            let mut zpos_seen = 0u64;
+            let mut zpos_collision = false;
+            let mut has_high_zpos = false;
 
-            let mut primary: Option<&PlaneState> = None;
-            for &p in &active_planes {
+            for p in &next_planes {
+                if !p.is_enabled() || p.crtc_id != Some(crtc.id) {
+                    continue;
+                }
                 if p.kind == PlaneKind::Primary {
                     if primary.is_some() {
                         return Err(ModesetError::MultiplePrimaryPlanes { crtc_id: crtc.id });
                     }
-                    primary = Some(p);
+                    primary = Some((p.zpos, p.id));
+                }
+                if p.zpos < 64 {
+                    let bit = 1u64 << p.zpos;
+                    if (zpos_seen & bit) != 0 {
+                        zpos_collision = true;
+                    }
+                    zpos_seen |= bit;
+                } else {
+                    has_high_zpos = true;
+                }
+                if spill.is_empty() && stack_len < 32 {
+                    stack_buf[stack_len] = (p.zpos, p.id);
+                    stack_len += 1;
+                } else {
+                    if spill.is_empty() {
+                        spill.extend_from_slice(&stack_buf[..stack_len]);
+                    }
+                    spill.push((p.zpos, p.id));
                 }
             }
-            let Some(primary_plane) = primary else {
+
+            let Some((primary_zpos, primary_id)) = primary else {
                 return Err(ModesetError::MissingPrimaryPlane(crtc.id));
             };
 
-            for i in 0..active_planes.len() {
-                for j in (i + 1)..active_planes.len() {
-                    if active_planes[i].zpos == active_planes[j].zpos {
-                        return Err(ModesetError::PlaneZOrderConflict {
-                            crtc_id: crtc.id,
-                            zpos: active_planes[i].zpos,
-                            plane_a: active_planes[i].id,
-                            plane_b: active_planes[j].id,
-                        });
+            let active: &[(u16, u32)] = if spill.is_empty() {
+                &stack_buf[..stack_len]
+            } else {
+                &spill
+            };
+
+            if zpos_collision || has_high_zpos {
+                for i in 0..active.len() {
+                    for j in (i + 1)..active.len() {
+                        if active[i].0 == active[j].0 {
+                            return Err(ModesetError::PlaneZOrderConflict {
+                                crtc_id: crtc.id,
+                                zpos: active[i].0,
+                                plane_a: active[i].1,
+                                plane_b: active[j].1,
+                            });
+                        }
                     }
                 }
             }
 
-            for &p in &active_planes {
-                if p.id != primary_plane.id && p.zpos <= primary_plane.zpos {
+            for &(zpos, id) in active {
+                if id != primary_id && zpos <= primary_zpos {
                     return Err(ModesetError::PlanePrimaryNotLowestZ {
                         crtc_id: crtc.id,
-                        primary_plane_id: primary_plane.id,
-                        other_plane_id: p.id,
+                        primary_plane_id: primary_id,
+                        other_plane_id: id,
                     });
                 }
             }
@@ -649,8 +868,7 @@ impl ModesetPlanner {
     /// Validates, executes `apply` on the hardware driver, and commits atomically.
     ///
     /// If `commit.test_only` is `true`, `apply` is not invoked and state is untouched.
-    /// If `apply` returns `Err(e)`, the planner instantaneously rolls back to the
-    /// exact previous state without advancing `generation`.
+    /// If `apply` returns `Err(e)`, `self` is never mutated and `generation` does not advance.
     pub fn commit_with_apply<F>(
         &mut self,
         commit: &AtomicCommit,
@@ -664,20 +882,19 @@ impl ModesetPlanner {
             return Ok(CommitOutcome::DryRun(plan));
         }
 
-        // Snapshot previous state for instant rollback on hardware apply failure.
-        let prev_crtcs = self.crtcs.clone();
-        let prev_planes = self.planes.clone();
-        let prev_connectors = self.connectors.clone();
+        // Execute hardware apply before mutating `self` so failures leave state untouched
+        // with zero snapshot clones or rollback copies.
+        apply(&plan)?;
 
-        self.crtcs = plan.crtcs.clone();
-        self.planes = plan.planes.clone();
-        self.connectors = plan.connectors.clone();
-
-        if let Err(err) = apply(&plan) {
-            self.crtcs = prev_crtcs;
-            self.planes = prev_planes;
-            self.connectors = prev_connectors;
-            return Err(err);
+        // Update only the state slices actually touched by this commit.
+        for c in &commit.crtcs {
+            self.crtcs[c.id as usize] = plan.crtcs[c.id as usize].clone();
+        }
+        if !commit.planes.is_empty() {
+            self.planes.copy_from_slice(&plan.planes);
+        }
+        if !commit.connectors.is_empty() {
+            self.connectors.clone_from(&plan.connectors);
         }
 
         self.generation = self.generation.wrapping_add(1);
@@ -688,11 +905,49 @@ impl ModesetPlanner {
     }
 }
 
-/// Sorted IDs of the connectors routed to `crtc_id` (any `u32` ID, no bitmask).
-fn crtc_connector_ids(connectors: &[ConnectorBinding], crtc_id: u32) -> Vec<u32> {
+/// Checks whether the set of connectors routed to `crtc_id` differs between `old` and `new`.
+/// Uses zero-allocation `u64` bitmasks when all connector IDs are `< 64`, falling back
+/// to exact sorted ID comparison only when any connector ID is `>= 64`.
+fn crtc_routing_changed(
+    old: &[ConnectorBinding],
+    new: &[ConnectorBinding],
+    crtc_id: u32,
+) -> bool {
+    let mut old_mask = 0u64;
+    let mut new_mask = 0u64;
+    let mut has_high = false;
+    for c in old {
+        if c.crtc_id == Some(crtc_id) {
+            if c.connector_id < 64 {
+                old_mask |= 1u64 << c.connector_id;
+            } else {
+                has_high = true;
+            }
+        }
+    }
+    for c in new {
+        if c.crtc_id == Some(crtc_id) {
+            if c.connector_id < 64 {
+                new_mask |= 1u64 << c.connector_id;
+            } else {
+                has_high = true;
+            }
+        }
+    }
+    if old_mask != new_mask {
+        return true;
+    }
+    if !has_high {
+        return false;
+    }
+    crtc_high_connector_ids(old, crtc_id) != crtc_high_connector_ids(new, crtc_id)
+}
+
+/// Sorted IDs `>= 64` of the connectors routed to `crtc_id`.
+fn crtc_high_connector_ids(connectors: &[ConnectorBinding], crtc_id: u32) -> Vec<u32> {
     let mut ids: Vec<u32> = connectors
         .iter()
-        .filter(|c| c.crtc_id == Some(crtc_id))
+        .filter(|c| c.crtc_id == Some(crtc_id) && c.connector_id >= 64)
         .map(|c| c.connector_id)
         .collect();
     ids.sort_unstable();
