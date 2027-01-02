@@ -80,17 +80,83 @@ impl AuditEntry {
     };
 
     /// Recompute the SHA-256 digest over this entry's canonical binary layout.
+    #[inline]
     pub fn compute_hash(&self) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(b"sexos.collar.audit.v1");
-        hasher.update(&self.prev_hash);
-        hasher.update(&self.seq.to_le_bytes());
-        hasher.update(&self.timestamp.to_le_bytes());
-        hasher.update(&self.app_id.to_le_bytes());
-        hasher.update(&[self.action.as_u8(), self.decision.as_u8()]);
-        hasher.update(&self.detail_hash);
-        hasher.finalize()
+        compute_audit_entry_hash_fast(
+            &self.prev_hash,
+            self.seq,
+            self.timestamp,
+            self.app_id,
+            self.action.as_u8(),
+            self.decision.as_u8(),
+            &self.detail_hash,
+        )
     }
+}
+
+/// Fast 2-block specialized SHA-256 over the fixed 107-byte canonical
+/// `sexos.collar.audit.v1` layout (zero streaming/buffer overhead).
+#[inline]
+pub(crate) fn compute_audit_entry_hash_fast(
+    prev_hash: &[u8; 32],
+    seq: u64,
+    timestamp: u64,
+    app_id: u32,
+    action_code: u8,
+    decision_code: u8,
+    detail_hash: &[u8; 32],
+) -> [u8; 32] {
+    // Total message length = 21 + 32 + 8 + 8 + 4 + 2 + 32 = 107 bytes = 856 bits.
+    // Fits in exactly two 64-byte SHA-256 blocks.
+    let seq_le = seq.to_le_bytes();
+    let ts_le = timestamp.to_le_bytes();
+    let app_le = app_id.to_le_bytes();
+
+    let mut b0 = [0u8; 64];
+    b0[0..21].copy_from_slice(b"sexos.collar.audit.v1");
+    b0[21..53].copy_from_slice(prev_hash);
+    b0[53..61].copy_from_slice(&seq_le);
+    b0[61..64].copy_from_slice(&ts_le[0..3]);
+
+    let mut b1 = [0u8; 64];
+    b1[0..5].copy_from_slice(&ts_le[3..8]);
+    b1[5..9].copy_from_slice(&app_le);
+    b1[9] = action_code;
+    b1[10] = decision_code;
+    b1[11..43].copy_from_slice(detail_hash);
+    b1[43] = 0x80;
+    // b1[44..56] are already 0; bit length = 107 * 8 = 856 = 0x0358.
+    b1[62] = 0x03;
+    b1[63] = 0x58;
+
+    let mut state = Sha256::INIT;
+    Sha256::compress_state(&mut state, &b0);
+    Sha256::compress_state(&mut state, &b1);
+
+    let mut out = [0u8; 32];
+    for (i, &word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Fast single-block SHA-256 for short payloads (`len <= 55` bytes).
+#[inline]
+pub(crate) fn sha256_short_block(data: &[u8]) -> [u8; 32] {
+    debug_assert!(data.len() <= 55);
+    let mut block = [0u8; 64];
+    let len = data.len();
+    block[..len].copy_from_slice(data);
+    block[len] = 0x80;
+    let bit_len = (len as u64) * 8;
+    block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    let mut state = Sha256::INIT;
+    Sha256::compress_state(&mut state, &block);
+    let mut out = [0u8; 32];
+    for (i, &word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
 
 /// Integrity violation reported by [`AuditRing::verify_chain`].
@@ -221,26 +287,39 @@ impl<const N: usize> AuditRing<N> {
         }
 
         self.slots[self.write_pos] = entry;
-        self.write_pos = (self.write_pos + 1) % N;
+        let next_pos = self.write_pos + 1;
+        self.write_pos = if next_pos == N { 0 } else { next_pos };
         entry
     }
 
-    /// Return the entry at `logical_index` (`0` = oldest retained, `len - 1` = newest).
-    pub fn get(&self, logical_index: usize) -> Option<&AuditEntry> {
-        if logical_index >= self.len || N == 0 {
-            return None;
+    #[inline]
+    const fn oldest_slot(&self) -> usize {
+        if self.write_pos >= self.len {
+            self.write_pos - self.len
+        } else {
+            self.write_pos + N - self.len
         }
-        let oldest = (self.write_pos + N - self.len) % N;
-        let idx = (oldest + logical_index) % N;
+    }
+
+    /// Return the entry at `logical_index` (`0` = oldest retained, `len - 1` = newest).
+    #[inline]
+    pub fn get(&self, logical_index: usize) -> Option<&AuditEntry> {
+        let idx = self.slot_index(logical_index)?;
         Some(&self.slots[idx])
     }
 
     /// Return the most recently recorded entry, if any.
+    #[inline]
     pub fn latest(&self) -> Option<&AuditEntry> {
-        if self.len == 0 {
+        if self.len == 0 || N == 0 {
             None
         } else {
-            self.get(self.len - 1)
+            let idx = if self.write_pos == 0 {
+                N - 1
+            } else {
+                self.write_pos - 1
+            };
+            Some(&self.slots[idx])
         }
     }
 
@@ -275,9 +354,14 @@ impl<const N: usize> AuditRing<N> {
 
         let mut expected_seq = self.anchor_seq;
         let mut expected_prev = self.anchor_prev_hash;
+        let mut slot = self.oldest_slot();
 
         for i in 0..self.len {
-            let entry = self.get(i).ok_or(AuditVerifyError::MetadataMismatch)?;
+            let entry = &self.slots[slot];
+            slot += 1;
+            if slot == N {
+                slot = 0;
+            }
             if entry.seq != expected_seq {
                 return Err(AuditVerifyError::SequenceMismatch {
                     index: i,
@@ -301,12 +385,14 @@ impl<const N: usize> AuditRing<N> {
         Ok(())
     }
 
+    #[inline]
     fn slot_index(&self, logical_index: usize) -> Option<usize> {
         if logical_index >= self.len || N == 0 {
             return None;
         }
-        let oldest = (self.write_pos + N - self.len) % N;
-        Some((oldest + logical_index) % N)
+        let oldest = self.oldest_slot();
+        let sum = oldest + logical_index;
+        Some(if sum >= N { sum - N } else { sum })
     }
 
     /// Return a mutable reference to the raw slot at `logical_index` without
@@ -330,9 +416,13 @@ impl<const N: usize> AuditRing<N> {
     /// Strictly for tamper-detection proofs and tests.
     #[doc(hidden)]
     pub fn drop_latest_unchecked(&mut self) {
-        if self.len > 0 {
+        if self.len > 0 && N > 0 {
             self.len -= 1;
-            self.write_pos = (self.write_pos + N - 1) % N;
+            self.write_pos = if self.write_pos == 0 {
+                N - 1
+            } else {
+                self.write_pos - 1
+            };
         }
     }
 }
@@ -396,6 +486,7 @@ impl Sha256 {
         }
     }
 
+    #[inline]
     pub fn update(&mut self, mut data: &[u8]) {
         self.total_len = self.total_len.wrapping_add(data.len() as u64);
 
@@ -405,108 +496,144 @@ impl Sha256 {
             self.buf_len += take;
             data = &data[take..];
             if self.buf_len == 64 {
-                let block = self.buf;
-                self.compress(&block);
+                Self::compress_state(&mut self.state, &self.buf);
                 self.buf_len = 0;
             }
         }
 
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            self.compress(&block);
-            data = &data[64..];
+        let chunks = data.chunks_exact(64);
+        let rem = chunks.remainder();
+        for chunk in chunks {
+            if let Ok(block) = <&[u8; 64]>::try_from(chunk) {
+                Self::compress_state(&mut self.state, block);
+            }
         }
 
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
         }
     }
 
+    #[inline]
     pub fn finalize(mut self) -> [u8; 32] {
         let bit_len = self.total_len.wrapping_mul(8);
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
 
         if self.buf_len > 56 {
-            for b in &mut self.buf[self.buf_len..64] {
-                *b = 0;
-            }
-            let block = self.buf;
-            self.compress(&block);
+            self.buf[self.buf_len..64].fill(0);
+            Self::compress_state(&mut self.state, &self.buf);
             self.buf_len = 0;
         }
 
-        for b in &mut self.buf[self.buf_len..56] {
-            *b = 0;
-        }
+        self.buf[self.buf_len..56].fill(0);
         self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buf;
-        self.compress(&block);
+        Self::compress_state(&mut self.state, &self.buf);
 
         let mut out = [0u8; 32];
-        for (i, word) in self.state.iter().enumerate() {
+        for (i, &word) in self.state.iter().enumerate() {
             out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
         }
         out
     }
 
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 64];
+    fn compress_state(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 16];
         for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
+            let j = i * 4;
+            w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
         }
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(Self::K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
 
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
+        macro_rules! sha_round {
+            ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $k:expr, $w:expr) => {{
+                let s1 = $e.rotate_right(6) ^ $e.rotate_right(11) ^ $e.rotate_right(25);
+                let ch = ($e & $f) ^ ((!$e) & $g);
+                let t1 = $h
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add($k)
+                    .wrapping_add($w);
+                let s0 = $a.rotate_right(2) ^ $a.rotate_right(13) ^ $a.rotate_right(22);
+                let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
+                let t2 = s0.wrapping_add(maj);
+                $d = $d.wrapping_add(t1);
+                $h = t1.wrapping_add(t2);
+            }};
         }
 
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
+        macro_rules! expand {
+            ($i:expr) => {{
+                let w15 = w[($i + 1) & 15];
+                let w2 = w[($i + 14) & 15];
+                let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+                let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+                let nw = w[$i & 15]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[($i + 9) & 15])
+                    .wrapping_add(s1);
+                w[$i & 15] = nw;
+                nw
+            }};
+        }
+
+        sha_round!(a, b, c, d, e, f, g, h, Self::K[0], w[0]);
+        sha_round!(h, a, b, c, d, e, f, g, Self::K[1], w[1]);
+        sha_round!(g, h, a, b, c, d, e, f, Self::K[2], w[2]);
+        sha_round!(f, g, h, a, b, c, d, e, Self::K[3], w[3]);
+        sha_round!(e, f, g, h, a, b, c, d, Self::K[4], w[4]);
+        sha_round!(d, e, f, g, h, a, b, c, Self::K[5], w[5]);
+        sha_round!(c, d, e, f, g, h, a, b, Self::K[6], w[6]);
+        sha_round!(b, c, d, e, f, g, h, a, Self::K[7], w[7]);
+        sha_round!(a, b, c, d, e, f, g, h, Self::K[8], w[8]);
+        sha_round!(h, a, b, c, d, e, f, g, Self::K[9], w[9]);
+        sha_round!(g, h, a, b, c, d, e, f, Self::K[10], w[10]);
+        sha_round!(f, g, h, a, b, c, d, e, Self::K[11], w[11]);
+        sha_round!(e, f, g, h, a, b, c, d, Self::K[12], w[12]);
+        sha_round!(d, e, f, g, h, a, b, c, Self::K[13], w[13]);
+        sha_round!(c, d, e, f, g, h, a, b, Self::K[14], w[14]);
+        sha_round!(b, c, d, e, f, g, h, a, Self::K[15], w[15]);
+
+        let mut r = 16usize;
+        while r < 64 {
+            let w0 = expand!(r);
+            sha_round!(a, b, c, d, e, f, g, h, Self::K[r], w0);
+            let w1 = expand!(r + 1);
+            sha_round!(h, a, b, c, d, e, f, g, Self::K[r + 1], w1);
+            let w2 = expand!(r + 2);
+            sha_round!(g, h, a, b, c, d, e, f, Self::K[r + 2], w2);
+            let w3 = expand!(r + 3);
+            sha_round!(f, g, h, a, b, c, d, e, Self::K[r + 3], w3);
+            let w4 = expand!(r + 4);
+            sha_round!(e, f, g, h, a, b, c, d, Self::K[r + 4], w4);
+            let w5 = expand!(r + 5);
+            sha_round!(d, e, f, g, h, a, b, c, Self::K[r + 5], w5);
+            let w6 = expand!(r + 6);
+            sha_round!(c, d, e, f, g, h, a, b, Self::K[r + 6], w6);
+            let w7 = expand!(r + 7);
+            sha_round!(b, c, d, e, f, g, h, a, Self::K[r + 7], w7);
+            r += 8;
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
     }
 }
 
 /// One-shot SHA-256 digest helper.
+#[inline]
 pub fn sha256(data: &[u8]) -> [u8; 32] {
+    if data.len() <= 55 {
+        return sha256_short_block(data);
+    }
     let mut h = Sha256::new();
     h.update(data);
     h.finalize()

@@ -17,10 +17,26 @@
 //!   approved write, move, graft, or prune with its inverse rollback payload
 //!   for deterministic reverse-order (LIFO) restoration.
 
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::service::SILK_SHELL_PD;
+
+const IDX_EMPTY: u32 = u32::MAX;
+
+#[inline]
+const fn hash_u64(v: u64) -> usize {
+    let x = v ^ (v >> 30);
+    let x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let x = x ^ (x >> 27);
+    x.wrapping_mul(0x94d0_49bb_1331_11eb) as usize
+}
+
+#[inline]
+const fn hash_u32(v: u32) -> usize {
+    v.wrapping_mul(0x9E37_79B1) as usize
+}
 
 /// Default maximum total actions allowed in a single AI-agent session.
 pub const DEFAULT_MAX_SESSION_ACTIONS: u32 = 64;
@@ -284,6 +300,9 @@ pub struct UndoJournalEntry {
 #[derive(Clone, Debug)]
 pub struct ActionUndoJournal {
     entries: Vec<UndoJournalEntry>,
+    /// Per-session index: `session_id -> (pending_count, indices in self.entries)`.
+    session_index: BTreeMap<u64, (usize, Vec<usize>)>,
+    pending_total: usize,
     next_entry_id: u64,
     total_rollbacks: u64,
 }
@@ -292,6 +311,8 @@ impl ActionUndoJournal {
     pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            session_index: BTreeMap::new(),
+            pending_total: 0,
             next_entry_id: 1,
             total_rollbacks: 0,
         }
@@ -308,6 +329,7 @@ impl ActionUndoJournal {
     ) -> u64 {
         let entry_id = self.next_entry_id;
         self.next_entry_id = self.next_entry_id.saturating_add(1);
+        let idx = self.entries.len();
         self.entries.push(UndoJournalEntry {
             entry_id,
             session_id,
@@ -317,6 +339,13 @@ impl ActionUndoJournal {
             inverse,
             rolled_back: false,
         });
+        self.pending_total = self.pending_total.saturating_add(1);
+        let slot = self
+            .session_index
+            .entry(session_id)
+            .or_insert_with(|| (0, Vec::new()));
+        slot.0 = slot.0.saturating_add(1);
+        slot.1.push(idx);
         entry_id
     }
 
@@ -329,16 +358,18 @@ impl ActionUndoJournal {
     }
 
     /// Number of entries that have not yet been rolled back.
+    #[inline]
     pub fn pending_count(&self) -> usize {
-        self.entries.iter().filter(|e| !e.rolled_back).count()
+        self.pending_total
     }
 
     /// Number of pending entries belonging to `session_id`.
+    #[inline]
     pub fn pending_for_session(&self, session_id: u64) -> usize {
-        self.entries
-            .iter()
-            .filter(|e| e.session_id == session_id && !e.rolled_back)
-            .count()
+        self.session_index
+            .get(&session_id)
+            .map(|(pending, _)| *pending)
+            .unwrap_or(0)
     }
 
     pub fn total_rollbacks(&self) -> u64 {
@@ -351,9 +382,16 @@ impl ActionUndoJournal {
 
     /// Roll back the single most recent pending entry for `session_id` (LIFO).
     pub fn rollback_last(&mut self, session_id: u64) -> Option<UndoJournalEntry> {
-        for entry in self.entries.iter_mut().rev() {
-            if entry.session_id == session_id && !entry.rolled_back {
+        let (pending, indices) = self.session_index.get_mut(&session_id)?;
+        if *pending == 0 {
+            return None;
+        }
+        for &idx in indices.iter().rev() {
+            let entry = &mut self.entries[idx];
+            if !entry.rolled_back {
                 entry.rolled_back = true;
+                *pending = pending.saturating_sub(1);
+                self.pending_total = self.pending_total.saturating_sub(1);
                 self.total_rollbacks = self.total_rollbacks.saturating_add(1);
                 return Some(entry.clone());
             }
@@ -364,10 +402,19 @@ impl ActionUndoJournal {
     /// 1-click session rollback: marks all pending entries for `session_id` as
     /// rolled back and returns them in strict reverse chronological (LIFO) order.
     pub fn rollback_session(&mut self, session_id: u64) -> Vec<UndoJournalEntry> {
-        let mut plan = Vec::new();
-        for entry in self.entries.iter_mut().rev() {
-            if entry.session_id == session_id && !entry.rolled_back {
+        let Some((pending, indices)) = self.session_index.get_mut(&session_id) else {
+            return Vec::new();
+        };
+        if *pending == 0 {
+            return Vec::new();
+        }
+        let mut plan = Vec::with_capacity(*pending);
+        for &idx in indices.iter().rev() {
+            let entry = &mut self.entries[idx];
+            if !entry.rolled_back {
                 entry.rolled_back = true;
+                *pending = pending.saturating_sub(1);
+                self.pending_total = self.pending_total.saturating_sub(1);
                 self.total_rollbacks = self.total_rollbacks.saturating_add(1);
                 plan.push(entry.clone());
             }
@@ -387,13 +434,22 @@ impl ActionUndoJournal {
     where
         F: FnMut(&UndoJournalEntry) -> Result<(), E>,
     {
+        let Some((pending, indices)) = self.session_index.get_mut(&session_id) else {
+            return Ok(0);
+        };
+        if *pending == 0 {
+            return Ok(0);
+        }
         let mut applied = 0usize;
-        for entry in self.entries.iter_mut().rev() {
-            if entry.session_id == session_id && !entry.rolled_back {
+        for &idx in indices.iter().rev() {
+            let entry = &mut self.entries[idx];
+            if !entry.rolled_back {
                 if let Err(err) = apply(entry) {
                     return Err((entry.entry_id, err));
                 }
                 entry.rolled_back = true;
+                *pending = pending.saturating_sub(1);
+                self.pending_total = self.pending_total.saturating_sub(1);
                 self.total_rollbacks = self.total_rollbacks.saturating_add(1);
                 applied += 1;
             }
@@ -401,11 +457,49 @@ impl ActionUndoJournal {
         Ok(applied)
     }
 
+    fn rebuild_session_index(&mut self) {
+        self.session_index.clear();
+        self.pending_total = 0;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let slot = self
+                .session_index
+                .entry(entry.session_id)
+                .or_insert_with(|| (0, Vec::new()));
+            if !entry.rolled_back {
+                slot.0 = slot.0.saturating_add(1);
+                self.pending_total = self.pending_total.saturating_add(1);
+            }
+            slot.1.push(idx);
+        }
+    }
+
     /// Remove all journal entries belonging to `session_id`.
     pub fn clear_session(&mut self, session_id: u64) -> usize {
+        if !self.session_index.contains_key(&session_id) {
+            return 0;
+        }
         let before = self.entries.len();
         self.entries.retain(|e| e.session_id != session_id);
-        before - self.entries.len()
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            self.rebuild_session_index();
+        }
+        removed
+    }
+
+    fn clear_sessions(&mut self, doomed: &[u64]) {
+        if self.entries.is_empty() || doomed.is_empty() {
+            return;
+        }
+        let any_present = doomed.iter().any(|sid| self.session_index.contains_key(sid));
+        if !any_present {
+            return;
+        }
+        let before = self.entries.len();
+        self.entries.retain(|e| !doomed.contains(&e.session_id));
+        if self.entries.len() != before {
+            self.rebuild_session_index();
+        }
     }
 }
 
@@ -445,7 +539,11 @@ pub struct AgentSession {
     pub write_actions: u32,
     pub network_actions: u32,
     taint_sources: Vec<String>,
-    window_timestamps: Vec<u64>,
+    window_timestamps: VecDeque<u64>,
+    window_monotonic: bool,
+    window_last_ts: u64,
+    /// Number of live (unconsumed) human consent overrides targeting this session.
+    live_overrides: u32,
 }
 
 impl AgentSession {
@@ -460,7 +558,10 @@ impl AgentSession {
             write_actions: 0,
             network_actions: 0,
             taint_sources: Vec::new(),
-            window_timestamps: Vec::new(),
+            window_timestamps: VecDeque::new(),
+            window_monotonic: true,
+            window_last_ts: 0,
+            live_overrides: 0,
         }
     }
 
@@ -468,15 +569,36 @@ impl AgentSession {
         &self.taint_sources
     }
 
+    #[inline]
     fn prune_window(&mut self, now_secs: u64) {
         if self.budget.rate_window_secs == 0 {
             self.window_timestamps.clear();
+            self.window_monotonic = true;
+            self.window_last_ts = 0;
             return;
         }
         let cutoff = now_secs.saturating_sub(self.budget.rate_window_secs);
-        self.window_timestamps.retain(|&ts| ts > cutoff);
+        if self.window_monotonic {
+            while let Some(&front) = self.window_timestamps.front() {
+                if front <= cutoff {
+                    self.window_timestamps.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if self.window_timestamps.is_empty() {
+                self.window_last_ts = 0;
+            }
+        } else {
+            self.window_timestamps.retain(|&ts| ts > cutoff);
+            if self.window_timestamps.is_empty() {
+                self.window_monotonic = true;
+                self.window_last_ts = 0;
+            }
+        }
     }
 
+    #[inline]
     fn is_budget_exhausted(&mut self, action: AgentActionKind, now_secs: u64) -> bool {
         if self.total_actions >= self.budget.max_total_actions {
             return true;
@@ -498,6 +620,7 @@ impl AgentSession {
         false
     }
 
+    #[inline]
     fn consume_budget(&mut self, action: AgentActionKind, now_secs: u64) {
         self.total_actions = self.total_actions.saturating_add(1);
         if action.is_mutating() {
@@ -507,7 +630,12 @@ impl AgentSession {
             self.network_actions = self.network_actions.saturating_add(1);
         }
         if self.budget.rate_window_secs > 0 {
-            self.window_timestamps.push(now_secs);
+            if !self.window_timestamps.is_empty() && now_secs < self.window_last_ts {
+                self.window_monotonic = false;
+            } else {
+                self.window_last_ts = now_secs;
+            }
+            self.window_timestamps.push_back(now_secs);
         }
     }
 }
@@ -530,6 +658,13 @@ pub struct AgentGuardPosture {
 #[derive(Clone, Debug)]
 pub struct AiAgentGuard {
     sessions: Vec<AgentSession>,
+    /// Open-addressed hash index: `session_id -> index in self.sessions`.
+    session_id_index: Vec<u32>,
+    /// Open-addressed hash index: `agent_pd -> first index in self.sessions`.
+    pd_session_index: Vec<u32>,
+    /// Incremental count of sessions at `TaintLevel::UntrustedExternal`.
+    tainted_sessions: usize,
+    /// Unconsumed human consent overrides (consumed entries are removed immediately).
     consent_overrides: Vec<HumanConsentOverride>,
     undo_journal: ActionUndoJournal,
     next_session_id: u64,
@@ -545,6 +680,9 @@ impl AiAgentGuard {
     pub const fn new() -> Self {
         Self {
             sessions: Vec::new(),
+            session_id_index: Vec::new(),
+            pd_session_index: Vec::new(),
+            tainted_sessions: 0,
             consent_overrides: Vec::new(),
             undo_journal: ActionUndoJournal::new(),
             next_session_id: 1,
@@ -553,6 +691,118 @@ impl AiAgentGuard {
             total_consent_prompts: 0,
             total_taint_denials: 0,
             total_budget_denials: 0,
+        }
+    }
+
+    #[inline]
+    fn find_session_idx(&self, session_id: u64) -> Option<usize> {
+        if self.session_id_index.is_empty() {
+            return None;
+        }
+        let mask = self.session_id_index.len() - 1;
+        let mut slot = hash_u64(session_id) & mask;
+        loop {
+            let idx = self.session_id_index[slot];
+            if idx == IDX_EMPTY {
+                return None;
+            }
+            let i = idx as usize;
+            if self.sessions[i].session_id == session_id {
+                return Some(i);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn find_pd_first_session_idx(&self, agent_pd: u32) -> Option<usize> {
+        if self.pd_session_index.is_empty() {
+            return None;
+        }
+        let mask = self.pd_session_index.len() - 1;
+        let mut slot = hash_u32(agent_pd) & mask;
+        loop {
+            let idx = self.pd_session_index[slot];
+            if idx == IDX_EMPTY {
+                return None;
+            }
+            let i = idx as usize;
+            if self.sessions[i].agent_pd == agent_pd {
+                return Some(i);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn rebuild_session_indices(&mut self) {
+        if self.sessions.is_empty() {
+            self.session_id_index.clear();
+            self.pd_session_index.clear();
+            self.tainted_sessions = 0;
+            return;
+        }
+        let cap = (self.sessions.len().saturating_mul(2))
+            .next_power_of_two()
+            .max(8);
+        let mask = cap - 1;
+        self.session_id_index.clear();
+        self.session_id_index.resize(cap, IDX_EMPTY);
+        self.pd_session_index.clear();
+        self.pd_session_index.resize(cap, IDX_EMPTY);
+
+        let mut tainted = 0usize;
+        for (i, s) in self.sessions.iter().enumerate() {
+            if s.taint == TaintLevel::UntrustedExternal {
+                tainted += 1;
+            }
+            let mut slot = hash_u64(s.session_id) & mask;
+            while self.session_id_index[slot] != IDX_EMPTY {
+                slot = (slot + 1) & mask;
+            }
+            self.session_id_index[slot] = i as u32;
+
+            // Only insert the first session index for each agent_pd.
+            let mut pslot = hash_u32(s.agent_pd) & mask;
+            loop {
+                let cur = self.pd_session_index[pslot];
+                if cur == IDX_EMPTY {
+                    self.pd_session_index[pslot] = i as u32;
+                    break;
+                }
+                if self.sessions[cur as usize].agent_pd == s.agent_pd {
+                    break;
+                }
+                pslot = (pslot + 1) & mask;
+            }
+        }
+        self.tainted_sessions = tainted;
+    }
+
+    fn insert_session_indices(&mut self, session_id: u64, agent_pd: u32, idx: usize) {
+        if self.session_id_index.is_empty()
+            || (self.sessions.len() * 2) > self.session_id_index.len()
+        {
+            self.rebuild_session_indices();
+            return;
+        }
+        let mask = self.session_id_index.len() - 1;
+        let mut slot = hash_u64(session_id) & mask;
+        while self.session_id_index[slot] != IDX_EMPTY {
+            slot = (slot + 1) & mask;
+        }
+        self.session_id_index[slot] = idx as u32;
+
+        let mut pslot = hash_u32(agent_pd) & mask;
+        loop {
+            let cur = self.pd_session_index[pslot];
+            if cur == IDX_EMPTY {
+                self.pd_session_index[pslot] = idx as u32;
+                break;
+            }
+            if self.sessions[cur as usize].agent_pd == agent_pd {
+                break;
+            }
+            pslot = (pslot + 1) & mask;
         }
     }
 
@@ -565,25 +815,30 @@ impl AiAgentGuard {
     ) -> u64 {
         let session_id = self.next_session_id;
         self.next_session_id = self.next_session_id.saturating_add(1);
+        let idx = self.sessions.len();
         self.sessions
             .push(AgentSession::new(session_id, agent_pd, budget, now_secs));
+        self.insert_session_indices(session_id, agent_pd, idx);
         session_id
     }
 
     /// Look up or implicitly create a session keyed by `agent_pd` (used by Ring-3 PDX).
+    #[inline]
     pub fn ensure_pd_session(&mut self, agent_pd: u32, now_secs: u64) -> u64 {
-        if let Some(existing) = self.sessions.iter().find(|s| s.agent_pd == agent_pd) {
-            return existing.session_id;
+        if let Some(idx) = self.find_pd_first_session_idx(agent_pd) {
+            return self.sessions[idx].session_id;
         }
         self.start_session(agent_pd, SessionBudget::standard(), now_secs)
     }
 
     /// Look up an agent session by ID.
+    #[inline]
     pub fn session(&self, session_id: u64) -> Option<&AgentSession> {
-        self.sessions.iter().find(|s| s.session_id == session_id)
+        self.find_session_idx(session_id).map(|i| &self.sessions[i])
     }
 
     /// Return the current monotonic [`TaintLevel`] for `session_id`.
+    #[inline]
     pub fn session_taint(&self, session_id: u64) -> Option<TaintLevel> {
         self.session(session_id).map(|s| s.taint)
     }
@@ -596,8 +851,15 @@ impl AiAgentGuard {
         observed: TaintLevel,
         source: &str,
     ) -> Option<TaintLevel> {
-        let session = self.sessions.iter_mut().find(|s| s.session_id == session_id)?;
-        session.taint = session.taint.escalate(observed);
+        let idx = self.find_session_idx(session_id)?;
+        let session = &mut self.sessions[idx];
+        let prev_taint = session.taint;
+        session.taint = prev_taint.escalate(observed);
+        if prev_taint != TaintLevel::UntrustedExternal
+            && session.taint == TaintLevel::UntrustedExternal
+        {
+            self.tainted_sessions = self.tainted_sessions.saturating_add(1);
+        }
         // The source list is bounded (the Ring-3 heap is small); the taint level
         // itself still escalates once the list is full.
         if !source.is_empty()
@@ -629,9 +891,9 @@ impl AiAgentGuard {
         if target.is_empty() {
             return Err(ConsentError::EmptyTarget);
         }
-        if self.session(session_id).is_none() {
-            return Err(ConsentError::UnknownSession);
-        }
+        let session_idx = self
+            .find_session_idx(session_id)
+            .ok_or(ConsentError::UnknownSession)?;
 
         let bounded_ttl = ttl_secs.min(MAX_AGENT_CONSENT_TTL_SECS);
         let consent_id = self.next_consent_id;
@@ -645,27 +907,13 @@ impl AiAgentGuard {
             expires_at: now_secs.saturating_add(bounded_ttl),
             consumed: false,
         });
+        self.sessions[session_idx].live_overrides =
+            self.sessions[session_idx].live_overrides.saturating_add(1);
         Ok(consent_id)
     }
 
     /// Evaluate whether `session_id` may execute `action` on `target` at `now_secs`.
-    ///
-    /// Policy order (fail-closed):
-    /// 1. Unknown session -> `RequireConsentCard`.
-    /// 2. Session total/category/sliding-window budget exhausted -> `DenyBudgetExhausted`.
-    /// 3. Valid, unexpired, one-shot human Collar Consent Card override matching
-    ///    `(session_id, action, target)` -> atomically consumed, budget incremented, `Allow`.
-    /// 4. Taint-level rules:
-    ///    - `UntrustedExternal`:
-    ///      - `NetworkEgress` | `SystemPrune` -> `DenyTaintExfiltration`
-    ///      - `WriteLocal` | `SystemGraft` | `ClipboardRead` | `LaunchApp` -> `RequireConsentCard`
-    ///      - `ReadLocal` -> `Allow`
-    ///    - `LocalWorkspace`:
-    ///      - `SystemPrune` | `SystemGraft` | `ClipboardRead` -> `RequireConsentCard`
-    ///      - `ReadLocal` | `WriteLocal` | `NetworkEgress` | `LaunchApp` -> `Allow`
-    ///    - `TrustedUser`:
-    ///      - `SystemPrune` | `SystemGraft` -> `RequireConsentCard`
-    ///      - `ReadLocal` | `WriteLocal` | `NetworkEgress` | `ClipboardRead` | `LaunchApp` -> `Allow`
+    #[inline]
     pub fn evaluate_action(
         &mut self,
         session_id: u64,
@@ -673,11 +921,7 @@ impl AiAgentGuard {
         target: &str,
         now_secs: u64,
     ) -> GuardDecision {
-        let Some(session_idx) = self
-            .sessions
-            .iter()
-            .position(|s| s.session_id == session_id)
-        else {
+        let Some(session_idx) = self.find_session_idx(session_id) else {
             self.total_consent_prompts = self.total_consent_prompts.saturating_add(1);
             return GuardDecision::RequireConsentCard;
         };
@@ -689,16 +933,21 @@ impl AiAgentGuard {
         }
 
         // 2. Check for an explicit, unexpired, one-shot human Collar Consent Card override.
-        if let Some(override_entry) = self.consent_overrides.iter_mut().find(|c| {
-            c.session_id == session_id
-                && c.action == action
-                && c.target == target
-                && c.is_valid_at(now_secs)
-        }) {
-            override_entry.consumed = true;
-            self.sessions[session_idx].consume_budget(action, now_secs);
-            self.total_allows = self.total_allows.saturating_add(1);
-            return GuardDecision::Allow;
+        // O(1) skip whenever this session has zero live unconsumed overrides.
+        if self.sessions[session_idx].live_overrides > 0 {
+            if let Some(pos) = self.consent_overrides.iter().position(|c| {
+                c.session_id == session_id
+                    && c.action == action
+                    && c.target == target
+                    && c.is_valid_at(now_secs)
+            }) {
+                self.consent_overrides.swap_remove(pos);
+                self.sessions[session_idx].live_overrides =
+                    self.sessions[session_idx].live_overrides.saturating_sub(1);
+                self.sessions[session_idx].consume_budget(action, now_secs);
+                self.total_allows = self.total_allows.saturating_add(1);
+                return GuardDecision::Allow;
+            }
         }
 
         // 3. Evaluate taint-level information-flow policy.
@@ -810,12 +1059,18 @@ impl AiAgentGuard {
     /// unconsumed) human consent overrides so no background agent can act while
     /// the user is away. Returns the number of active overrides revoked.
     pub fn on_session_lock(&mut self, now_secs: u64) -> usize {
+        if self.consent_overrides.is_empty() {
+            return 0;
+        }
         let mut revoked = 0usize;
-        for override_entry in &mut self.consent_overrides {
+        for override_entry in &self.consent_overrides {
             if override_entry.is_valid_at(now_secs) {
                 revoked += 1;
             }
-            override_entry.consumed = true;
+        }
+        self.consent_overrides.clear();
+        for s in &mut self.sessions {
+            s.live_overrides = 0;
         }
         revoked
     }
@@ -823,6 +1078,9 @@ impl AiAgentGuard {
     /// Prune all sessions, consent overrides, and undo journal entries belonging
     /// to an exiting protection domain (`agent_pd`).
     pub fn prune_pd_sessions(&mut self, agent_pd: u32) -> usize {
+        if self.find_pd_first_session_idx(agent_pd).is_none() {
+            return 0;
+        }
         let doomed: Vec<u64> = self
             .sessions
             .iter()
@@ -834,10 +1092,12 @@ impl AiAgentGuard {
             return 0;
         }
         self.sessions.retain(|s| s.agent_pd != agent_pd);
-        for sid in doomed {
-            self.consent_overrides.retain(|c| c.session_id != sid);
-            self.undo_journal.clear_session(sid);
+        self.rebuild_session_indices();
+        if !self.consent_overrides.is_empty() {
+            self.consent_overrides
+                .retain(|c| !doomed.contains(&c.session_id));
         }
+        self.undo_journal.clear_sessions(&doomed);
         removed
     }
 
@@ -850,20 +1110,19 @@ impl AiAgentGuard {
     }
 
     /// Compute a live security posture snapshot for Silk Shell and Monitor.
+    #[inline]
     pub fn posture(&self, now_secs: u64) -> AgentGuardPosture {
-        let tainted_sessions = self
-            .sessions
-            .iter()
-            .filter(|s| s.taint == TaintLevel::UntrustedExternal)
-            .count();
-        let active_consent_overrides = self
-            .consent_overrides
-            .iter()
-            .filter(|c| c.is_valid_at(now_secs))
-            .count();
+        let active_consent_overrides = if self.consent_overrides.is_empty() {
+            0
+        } else {
+            self.consent_overrides
+                .iter()
+                .filter(|c| c.is_valid_at(now_secs))
+                .count()
+        };
         AgentGuardPosture {
             active_sessions: self.sessions.len(),
-            tainted_sessions,
+            tainted_sessions: self.tainted_sessions,
             active_consent_overrides,
             pending_undo_entries: self.undo_journal.pending_count(),
             total_allows: self.total_allows,

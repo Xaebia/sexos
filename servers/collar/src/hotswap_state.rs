@@ -211,6 +211,7 @@ impl PreservedAuditTip {
 }
 
 /// Compute a canonical Collar audit entry SHA-256 digest (`sexos.collar.audit.v1`).
+#[inline]
 pub fn compute_audit_entry_hash(
     prev_hash: &[u8; 32],
     seq: u64,
@@ -221,15 +222,15 @@ pub fn compute_audit_entry_hash(
     detail: &[u8],
 ) -> [u8; 32] {
     let detail_hash = sha256(detail);
-    let mut hasher = Sha256::new();
-    hasher.update(AUDIT_ENTRY_DOMAIN);
-    hasher.update(prev_hash);
-    hasher.update(&seq.to_le_bytes());
-    hasher.update(&timestamp_secs.to_le_bytes());
-    hasher.update(&app_id.to_le_bytes());
-    hasher.update(&[action_code, decision_code]);
-    hasher.update(&detail_hash);
-    hasher.finalize()
+    crate::audit_ring::compute_audit_entry_hash_fast(
+        prev_hash,
+        seq,
+        timestamp_secs,
+        app_id,
+        action_code,
+        decision_code,
+        &detail_hash,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -497,18 +498,108 @@ pub fn active_cap_bits_map(grants: &[PreservedCapGrant], now_ms: u64) -> BTreeMa
     map
 }
 
+/// Build sorted, coalesced `(pd_id, OR(cap_bits))` pairs for active grants at `now_ms`.
+fn active_cap_bits_sorted(grants: &[PreservedCapGrant], now_ms: u64) -> Vec<(u32, u64)> {
+    let mut pairs: Vec<(u32, u64)> = Vec::new();
+    for grant in grants {
+        if grant.is_active(now_ms) {
+            pairs.push((grant.pd_id, grant.cap_bits));
+        }
+    }
+    if pairs.len() <= 1 {
+        return pairs;
+    }
+    pairs.sort_unstable_by_key(|&(pd, _)| pd);
+    let mut write = 0usize;
+    for read in 1..pairs.len() {
+        if pairs[read].0 == pairs[write].0 {
+            pairs[write].1 |= pairs[read].1;
+        } else {
+            write += 1;
+            pairs[write] = pairs[read];
+        }
+    }
+    pairs.truncate(write + 1);
+    pairs
+}
+
+fn hash_sorted_cap_bits(pairs: &[(u32, u64)]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(CAP_BITS_DIGEST_DOMAIN);
+    hasher.update(&(pairs.len() as u64).to_le_bytes());
+    let mut chunk = [0u8; 60]; // 5 entries * 12 bytes
+    let mut pos = 0usize;
+    for &(pd_id, bits) in pairs {
+        chunk[pos..pos + 4].copy_from_slice(&pd_id.to_le_bytes());
+        chunk[pos + 4..pos + 12].copy_from_slice(&bits.to_le_bytes());
+        pos += 12;
+        if pos == chunk.len() {
+            hasher.update(&chunk);
+            pos = 0;
+        }
+    }
+    if pos > 0 {
+        hasher.update(&chunk[..pos]);
+    }
+    hasher.finalize()
+}
+
+/// Two-pointer subset check on two strictly ascending `(pd_id, cap_bits)` slices.
+fn check_sorted_no_inflation(
+    exported: &[(u32, u64)],
+    hydrated: &[(u32, u64)],
+) -> Result<(), HotswapError> {
+    let mut ei = 0usize;
+    for &(pd_id, hydrated_bits) in hydrated {
+        while ei < exported.len() && exported[ei].0 < pd_id {
+            ei += 1;
+        }
+        let exported_bits = if ei < exported.len() && exported[ei].0 == pd_id {
+            exported[ei].1
+        } else {
+            0
+        };
+        if (hydrated_bits & !exported_bits) != 0 {
+            return Err(HotswapError::CapabilityInflationDetected {
+                pd_id,
+                exported_bits,
+                hydrated_bits,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Compute the canonical SHA-256 digest committing to all active capability
 /// bits per PD at `now_ms`.
 pub fn compute_cap_bits_digest(grants: &[PreservedCapGrant], now_ms: u64) -> [u8; 32] {
-    let map = active_cap_bits_map(grants, now_ms);
-    let mut hasher = Sha256::new();
-    hasher.update(CAP_BITS_DIGEST_DOMAIN);
-    hasher.update(&(map.len() as u64).to_le_bytes());
-    for (pd_id, bits) in map {
-        hasher.update(&pd_id.to_le_bytes());
-        hasher.update(&bits.to_le_bytes());
+    if grants.len() <= 64 {
+        // Zero-heap stack fast path for small grant tables.
+        let mut stack = [(0u32, 0u64); 64];
+        let mut len = 0usize;
+        for grant in grants {
+            if grant.is_active(now_ms) {
+                stack[len] = (grant.pd_id, grant.cap_bits);
+                len += 1;
+            }
+        }
+        if len > 1 {
+            stack[..len].sort_unstable_by_key(|&(pd, _)| pd);
+            let mut write = 0usize;
+            for read in 1..len {
+                if stack[read].0 == stack[write].0 {
+                    stack[write].1 |= stack[read].1;
+                } else {
+                    write += 1;
+                    stack[write] = stack[read];
+                }
+            }
+            len = write + 1;
+        }
+        return hash_sorted_cap_bits(&stack[..len]);
     }
-    hasher.finalize()
+    let sorted = active_cap_bits_sorted(grants, now_ms);
+    hash_sorted_cap_bits(&sorted)
 }
 
 // ---------------------------------------------------------------------------
@@ -537,36 +628,58 @@ impl CollarHotswapCapsule {
     pub fn compute_capsule_sha256(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(CAPSULE_DIGEST_DOMAIN);
-        hasher.update(&self.magic);
-        hasher.update(&self.version.to_le_bytes());
-        hasher.update(&self.generation.to_le_bytes());
-        hasher.update(&self.exported_at_ms.to_le_bytes());
 
-        hasher.update(&(self.grants.len() as u32).to_le_bytes());
+        let mut hdr = [0u8; 30];
+        hdr[0..8].copy_from_slice(&self.magic);
+        hdr[8..10].copy_from_slice(&self.version.to_le_bytes());
+        hdr[10..18].copy_from_slice(&self.generation.to_le_bytes());
+        hdr[18..26].copy_from_slice(&self.exported_at_ms.to_le_bytes());
+        hdr[26..30].copy_from_slice(&(self.grants.len() as u32).to_le_bytes());
+        hasher.update(&hdr);
+
+        let mut batch = [0u8; 63]; // 3 * 21-byte records per update
+        let mut pos = 0usize;
         for g in &self.grants {
-            hasher.update(&g.pd_id.to_le_bytes());
-            hasher.update(&g.cap_bits.to_le_bytes());
-            hasher.update(&g.expires_at_ms.to_le_bytes());
-            hasher.update(&[u8::from(g.revoked)]);
+            batch[pos..pos + 4].copy_from_slice(&g.pd_id.to_le_bytes());
+            batch[pos + 4..pos + 12].copy_from_slice(&g.cap_bits.to_le_bytes());
+            batch[pos + 12..pos + 20].copy_from_slice(&g.expires_at_ms.to_le_bytes());
+            batch[pos + 20] = u8::from(g.revoked);
+            pos += 21;
+            if pos == batch.len() {
+                hasher.update(&batch);
+                pos = 0;
+            }
+        }
+        if pos > 0 {
+            hasher.update(&batch[..pos]);
+            pos = 0;
         }
 
         hasher.update(&(self.taint_marks.len() as u32).to_le_bytes());
         for t in &self.taint_marks {
-            hasher.update(&t.session_id.to_le_bytes());
-            hasher.update(&t.pd_id.to_le_bytes());
-            hasher.update(&[t.taint.as_u8()]);
-            hasher.update(&t.escalated_at_ms.to_le_bytes());
+            batch[pos..pos + 8].copy_from_slice(&t.session_id.to_le_bytes());
+            batch[pos + 8..pos + 12].copy_from_slice(&t.pd_id.to_le_bytes());
+            batch[pos + 12] = t.taint.as_u8();
+            batch[pos + 13..pos + 21].copy_from_slice(&t.escalated_at_ms.to_le_bytes());
+            pos += 21;
+            if pos == batch.len() {
+                hasher.update(&batch);
+                pos = 0;
+            }
+        }
+        if pos > 0 {
+            hasher.update(&batch[..pos]);
         }
 
-        hasher.update(&self.audit_tip.last_seq.to_le_bytes());
-        hasher.update(&self.audit_tip.last_entry_hash);
-        hasher.update(&self.cap_bits_digest);
+        let mut tail = [0u8; 72];
+        tail[0..8].copy_from_slice(&self.audit_tip.last_seq.to_le_bytes());
+        tail[8..40].copy_from_slice(&self.audit_tip.last_entry_hash);
+        tail[40..72].copy_from_slice(&self.cap_bits_digest);
+        hasher.update(&tail);
         hasher.finalize()
     }
 
-    /// Verify magic, version, bounds, audit-tip well-formedness, `cap_bits_digest`,
-    /// and full-capsule SHA-256 integrity tag.
-    pub fn verify_integrity(&self) -> Result<(), HotswapError> {
+    fn verify_envelope_and_sha(&self) -> Result<(), HotswapError> {
         if self.magic != CAPSULE_MAGIC {
             return Err(HotswapError::InvalidMagic);
         }
@@ -588,6 +701,13 @@ impl CollarHotswapCapsule {
         if !ct_eq_32(&expected_sha, &self.capsule_sha256) {
             return Err(HotswapError::CapsuleTampered);
         }
+        Ok(())
+    }
+
+    /// Verify magic, version, bounds, audit-tip well-formedness, `cap_bits_digest`,
+    /// and full-capsule SHA-256 integrity tag.
+    pub fn verify_integrity(&self) -> Result<(), HotswapError> {
+        self.verify_envelope_and_sha()?;
         let expected_cap_digest = compute_cap_bits_digest(&self.grants, self.exported_at_ms);
         if !ct_eq_32(&expected_cap_digest, &self.cap_bits_digest) {
             return Err(HotswapError::CapBitsDigestMismatch);
@@ -603,7 +723,9 @@ impl CollarHotswapCapsule {
         // Taints: 21 bytes each (8 + 4 + 1 + 8)
         // AuditTip: 8 + 32 = 40
         // Digests: 32 + 32 = 64
-        let cap = 26 + 8 + self.grants.len() * 21 + self.taint_marks.len() * 21 + 40 + 64;
+        let cap = 138usize
+            .saturating_add(self.grants.len().saturating_mul(21))
+            .saturating_add(self.taint_marks.len().saturating_mul(21));
         let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(&self.magic);
         out.extend_from_slice(&self.version.to_le_bytes());
@@ -652,6 +774,14 @@ impl CollarHotswapCapsule {
         if grant_count > MAX_PRESERVED_GRANTS {
             return Err(HotswapError::TooManyGrants(grant_count));
         }
+        // Fail closed before allocating if truncated (prevents small-heap OOM on forged counts).
+        let min_after_grants = grant_count
+            .checked_mul(21)
+            .and_then(|n| n.checked_add(4 + 40 + 64))
+            .ok_or(HotswapError::TruncatedEncoding)?;
+        if cur.remaining() < min_after_grants {
+            return Err(HotswapError::TruncatedEncoding);
+        }
         let mut grants = Vec::with_capacity(grant_count);
         for _ in 0..grant_count {
             let pd_id = cur.read_u32_le()?;
@@ -674,6 +804,13 @@ impl CollarHotswapCapsule {
         let taint_count = cur.read_u32_le()? as usize;
         if taint_count > MAX_PRESERVED_TAINT_MARKS {
             return Err(HotswapError::TooManyTaintMarks(taint_count));
+        }
+        let min_after_taints = taint_count
+            .checked_mul(21)
+            .and_then(|n| n.checked_add(40 + 64))
+            .ok_or(HotswapError::TruncatedEncoding)?;
+        if cur.remaining() < min_after_taints {
+            return Err(HotswapError::TruncatedEncoding);
         }
         let mut taint_marks = Vec::with_capacity(taint_count);
         for _ in 0..taint_count {
@@ -745,20 +882,7 @@ pub struct HydrateReport {
 /// FIPS 180-4 SHA-256.
 pub fn export_collar_state(live: &CollarLiveState, now_ms: u64) -> CollarHotswapCapsule {
     // Deduplicate taint marks monotonically by session_id so the highest mark wins.
-    let mut taint_map: BTreeMap<u64, PreservedTaintMark> = BTreeMap::new();
-    for mark in &live.taint_marks {
-        taint_map
-            .entry(mark.session_id)
-            .and_modify(|existing| {
-                let escalated = existing.taint.escalate(mark.taint);
-                if escalated != existing.taint {
-                    existing.taint = escalated;
-                    existing.escalated_at_ms = mark.escalated_at_ms;
-                }
-            })
-            .or_insert(*mark);
-    }
-    let taint_marks: Vec<PreservedTaintMark> = taint_map.into_values().collect();
+    let taint_marks = merge_taint_marks(&[], &live.taint_marks);
     let cap_bits_digest = compute_cap_bits_digest(&live.grants, now_ms);
 
     let mut capsule = CollarHotswapCapsule {
@@ -774,6 +898,45 @@ pub fn export_collar_state(live: &CollarLiveState, now_ms: u64) -> CollarHotswap
     };
     capsule.capsule_sha256 = capsule.compute_capsule_sha256();
     capsule
+}
+
+fn merge_taint_marks(
+    prior: &[PreservedTaintMark],
+    incoming: &[PreservedTaintMark],
+) -> Vec<PreservedTaintMark> {
+    let total = prior.len().saturating_add(incoming.len());
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut marks: Vec<(PreservedTaintMark, usize)> = Vec::with_capacity(total);
+    let mut order = 0usize;
+    for &m in prior {
+        marks.push((m, order));
+        order += 1;
+    }
+    for &m in incoming {
+        marks.push((m, order));
+        order += 1;
+    }
+    // Sort by (session_id, arrival_order) so monotonic escalation matches BTreeMap merge order.
+    marks.sort_unstable_by_key(|&(m, ord)| (m.session_id, ord));
+
+    let mut out = Vec::with_capacity(total);
+    let mut cur = marks[0].0;
+    for &(m, _) in &marks[1..] {
+        if m.session_id == cur.session_id {
+            let escalated = cur.taint.escalate(m.taint);
+            if escalated != cur.taint {
+                cur.taint = escalated;
+                cur.escalated_at_ms = m.escalated_at_ms;
+            }
+        } else {
+            out.push(cur);
+            cur = m;
+        }
+    }
+    out.push(cur);
+    out
 }
 
 /// Hydrate a new Collar instance from a [`CollarHotswapCapsule`] at `now_ms`.
@@ -799,8 +962,15 @@ pub fn hydrate_collar_state_with_prior(
     now_ms: u64,
     prior_taints: &[PreservedTaintMark],
 ) -> HydrateReport {
-    if let Err(err) = capsule.verify_integrity() {
+    if let Err(err) = capsule.verify_envelope_and_sha() {
         return fail_closed_report(err, prior_taints);
+    }
+
+    // Build exported active capability map ONCE and verify cap_bits_digest against it.
+    let exported_active = active_cap_bits_sorted(&capsule.grants, capsule.exported_at_ms);
+    let expected_cap_digest = hash_sorted_cap_bits(&exported_active);
+    if !ct_eq_32(&expected_cap_digest, &capsule.cap_bits_digest) {
+        return fail_closed_report(HotswapError::CapBitsDigestMismatch, prior_taints);
     }
 
     if now_ms < capsule.exported_at_ms {
@@ -813,67 +983,35 @@ pub fn hydrate_collar_state_with_prior(
         );
     }
 
-    // Exported active capability map (verified against capsule.cap_bits_digest).
-    let exported_active = active_cap_bits_map(&capsule.grants, capsule.exported_at_ms);
-
     // Prune expired and revoked grants at hydrate timestamp `now_ms`.
-    let mut restored_grants = Vec::new();
+    let mut restored_grants = Vec::with_capacity(capsule.grants.len());
     let mut pruned_grants = 0usize;
-    for grant in &capsule.grants {
+    for &grant in &capsule.grants {
         if grant.is_active(now_ms) {
-            restored_grants.push(*grant);
+            restored_grants.push(grant);
         } else {
             pruned_grants = pruned_grants.saturating_add(1);
         }
     }
 
-    // Zero-capability-inflation check: every hydrated PD's effective bits must
-    // be a strict subset of its exported active bits.
-    let hydrated_active = active_cap_bits_map(&restored_grants, now_ms);
-    for (&pd_id, &hydrated_bits) in &hydrated_active {
-        let exported_bits = exported_active.get(&pd_id).copied().unwrap_or(0);
-        if (hydrated_bits & !exported_bits) != 0 {
-            return fail_closed_report(
-                HotswapError::CapabilityInflationDetected {
-                    pd_id,
-                    exported_bits,
-                    hydrated_bits,
-                },
-                prior_taints,
-            );
+    // Zero-capability-inflation check and post-hydrate digest match.
+    // If zero grants were pruned, restored_grants == capsule.grants and every grant is
+    // active at both exported_at_ms and now_ms, so hydrated_active == exported_active.
+    let cap_bits_digest_matched = if pruned_grants == 0 {
+        true
+    } else {
+        let hydrated_active = active_cap_bits_sorted(&restored_grants, now_ms);
+        if let Err(err) = check_sorted_no_inflation(&exported_active, &hydrated_active) {
+            return fail_closed_report(err, prior_taints);
         }
-    }
-
-    // Check whether post-hydrate cap_bits_digest matches export digest (exact match
-    // whenever no active grant expired during the swap window).
-    let post_digest = compute_cap_bits_digest(&restored_grants, now_ms);
-    let cap_bits_digest_matched = ct_eq_32(&post_digest, &capsule.cap_bits_digest);
+        let post_digest = hash_sorted_cap_bits(&hydrated_active);
+        ct_eq_32(&post_digest, &capsule.cap_bits_digest)
+    };
 
     // Monotonic taint merge: seed with prior supervisor-pinned taint marks, then
     // merge capsule marks using `TaintMarkState::escalate`. A `Tainted` mark
     // NEVER lowers to `Clean` or `LocalWorkspace`.
-    let mut taint_map: BTreeMap<u64, PreservedTaintMark> = BTreeMap::new();
-    for prior in prior_taints {
-        taint_map
-            .entry(prior.session_id)
-            .and_modify(|existing| {
-                existing.taint = existing.taint.escalate(prior.taint);
-            })
-            .or_insert(*prior);
-    }
-    for incoming in &capsule.taint_marks {
-        taint_map
-            .entry(incoming.session_id)
-            .and_modify(|existing| {
-                let escalated = existing.taint.escalate(incoming.taint);
-                if escalated != existing.taint {
-                    existing.taint = escalated;
-                    existing.escalated_at_ms = incoming.escalated_at_ms;
-                }
-            })
-            .or_insert(*incoming);
-    }
-    let restored_taints: Vec<PreservedTaintMark> = taint_map.into_values().collect();
+    let restored_taints = merge_taint_marks(prior_taints, &capsule.taint_marks);
     let restored_taint_marks = restored_taints.len();
     let restored_grant_count = restored_grants.len();
 
@@ -916,19 +1054,9 @@ pub fn verify_zero_capability_inflation(
     hydrated_state: &CollarLiveState,
     hydrate_now_ms: u64,
 ) -> Result<(), HotswapError> {
-    let exported_map = active_cap_bits_map(exported_grants, exported_at_ms);
-    let hydrated_map = active_cap_bits_map(&hydrated_state.grants, hydrate_now_ms);
-    for (&pd_id, &hydrated_bits) in &hydrated_map {
-        let exported_bits = exported_map.get(&pd_id).copied().unwrap_or(0);
-        if (hydrated_bits & !exported_bits) != 0 {
-            return Err(HotswapError::CapabilityInflationDetected {
-                pd_id,
-                exported_bits,
-                hydrated_bits,
-            });
-        }
-    }
-    Ok(())
+    let exported = active_cap_bits_sorted(exported_grants, exported_at_ms);
+    let hydrated = active_cap_bits_sorted(&hydrated_state.grants, hydrate_now_ms);
+    check_sorted_no_inflation(&exported, &hydrated)
 }
 
 fn fail_closed_report(err: HotswapError, prior_taints: &[PreservedTaintMark]) -> HydrateReport {
@@ -964,6 +1092,10 @@ impl<'a> ByteCursor<'a> {
 
     const fn is_empty(&self) -> bool {
         self.pos >= self.buf.len()
+    }
+
+    const fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], HotswapError> {

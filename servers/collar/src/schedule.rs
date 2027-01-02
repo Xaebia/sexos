@@ -26,6 +26,16 @@ pub const DEFAULT_MAX_GRANTS_PER_WINDOW: usize = 16;
 /// Upper bound on distinct PDs retained in the rate-limit table.
 pub const MAX_TRACKED_PDS: usize = 64;
 
+/// Power-of-2 inline open-addressed hash table capacity (`>= 2 * MAX_TRACKED_PDS`).
+const PD_INDEX_CAP: usize = 128;
+const PD_INDEX_MASK: usize = PD_INDEX_CAP - 1;
+const SLOT_EMPTY: u8 = u8::MAX;
+
+#[inline]
+const fn hash_pd(pd: u32) -> usize {
+    (pd.wrapping_mul(0x9E37_79B1) >> 25) as usize
+}
+
 /// Time-of-day policy window expressed in minutes since midnight (`0..1440`).
 ///
 /// Half-open interval `[start_min, end_min)`:
@@ -109,6 +119,72 @@ impl GuardDenial {
 struct PdRateBucket {
     pd: u32,
     timestamps: Vec<u64>,
+    head: usize,
+    is_monotonic: bool,
+    last_ts: u64,
+}
+
+impl PdRateBucket {
+    fn new(pd: u32, first_ts: u64) -> Self {
+        let mut timestamps = Vec::with_capacity(8);
+        timestamps.push(first_ts);
+        Self {
+            pd,
+            timestamps,
+            head: 0,
+            is_monotonic: true,
+            last_ts: first_ts,
+        }
+    }
+
+    #[inline]
+    fn active_len(&self) -> usize {
+        self.timestamps.len().saturating_sub(self.head)
+    }
+
+    #[inline]
+    fn prune(&mut self, now: u64, window_secs: u64) {
+        if self.head >= self.timestamps.len() {
+            return;
+        }
+        if self.is_monotonic {
+            // Fast O(1) amortized head advance on monotonic timestamps.
+            while self.head < self.timestamps.len()
+                && now.saturating_sub(self.timestamps[self.head]) >= window_secs
+            {
+                self.head += 1;
+            }
+            if self.head == self.timestamps.len() {
+                self.timestamps.clear();
+                self.head = 0;
+                self.last_ts = 0;
+            } else if self.head >= 32 && self.head * 2 >= self.timestamps.len() {
+                self.timestamps.drain(..self.head);
+                self.head = 0;
+            }
+        } else {
+            if self.head > 0 {
+                self.timestamps.drain(..self.head);
+                self.head = 0;
+            }
+            self.timestamps
+                .retain(|&ts| now.saturating_sub(ts) < window_secs);
+            if self.timestamps.is_empty() {
+                self.is_monotonic = true;
+                self.last_ts = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, now: u64) {
+        if self.active_len() > 0 && now < self.last_ts {
+            self.is_monotonic = false;
+        } else {
+            self.last_ts = now;
+        }
+        self.timestamps.push(now);
+    }
 }
 
 /// Per-PD sliding-window rate limiter, optional time-of-day policy window, and
@@ -122,6 +198,8 @@ pub struct GrantGuard {
     last_lock_at: Option<u64>,
     lock_epoch: u64,
     pd_history: Vec<PdRateBucket>,
+    /// Inline 128-byte open-addressed hash table mapping `pd -> index in pd_history`.
+    pd_index: [u8; PD_INDEX_CAP],
 }
 
 impl Default for GrantGuard {
@@ -144,6 +222,46 @@ impl GrantGuard {
             last_lock_at: None,
             lock_epoch: 0,
             pd_history: Vec::new(),
+            pd_index: [SLOT_EMPTY; PD_INDEX_CAP],
+        }
+    }
+
+    #[inline]
+    fn find_bucket_idx(&self, caller_pd: u32) -> Option<usize> {
+        if self.pd_history.is_empty() {
+            return None;
+        }
+        let mut slot = hash_pd(caller_pd) & PD_INDEX_MASK;
+        loop {
+            let entry = self.pd_index[slot];
+            if entry == SLOT_EMPTY {
+                return None;
+            }
+            let idx = entry as usize;
+            if self.pd_history[idx].pd == caller_pd {
+                return Some(idx);
+            }
+            slot = (slot + 1) & PD_INDEX_MASK;
+        }
+    }
+
+    #[inline]
+    fn insert_index(&mut self, pd: u32, idx: usize) {
+        let mut slot = hash_pd(pd) & PD_INDEX_MASK;
+        while self.pd_index[slot] != SLOT_EMPTY {
+            slot = (slot + 1) & PD_INDEX_MASK;
+        }
+        self.pd_index[slot] = idx as u8;
+    }
+
+    fn rebuild_index(&mut self) {
+        self.pd_index = [SLOT_EMPTY; PD_INDEX_CAP];
+        for (idx, bucket) in self.pd_history.iter().enumerate() {
+            let mut slot = hash_pd(bucket.pd) & PD_INDEX_MASK;
+            while self.pd_index[slot] != SLOT_EMPTY {
+                slot = (slot + 1) & PD_INDEX_MASK;
+            }
+            self.pd_index[slot] = idx as u8;
         }
     }
 
@@ -204,6 +322,7 @@ impl GrantGuard {
 
     /// Evaluate session lock, time-of-day window, and per-PD sliding-window
     /// rate limit for `caller_pd` at `now`.
+    #[inline]
     pub fn check(&mut self, caller_pd: u32, now: u64) -> Result<(), GuardDenial> {
         if self.session_locked {
             return Err(GuardDenial::SessionLocked);
@@ -231,9 +350,10 @@ impl GrantGuard {
             return;
         }
         let window_secs = self.window_secs;
-        if let Some(bucket) = self.pd_history.iter_mut().find(|b| b.pd == caller_pd) {
-            prune_timestamps(&mut bucket.timestamps, now, window_secs);
-            bucket.timestamps.push(now);
+        if let Some(idx) = self.find_bucket_idx(caller_pd) {
+            let bucket = &mut self.pd_history[idx];
+            bucket.prune(now, window_secs);
+            bucket.push(now);
             return;
         }
 
@@ -241,46 +361,50 @@ impl GrantGuard {
         self.sweep_stale_buckets(now);
         if self.pd_history.len() >= MAX_TRACKED_PDS {
             self.pd_history.remove(0);
+            self.pd_history.push(PdRateBucket::new(caller_pd, now));
+            self.rebuild_index();
+        } else {
+            let idx = self.pd_history.len();
+            self.pd_history.push(PdRateBucket::new(caller_pd, now));
+            self.insert_index(caller_pd, idx);
         }
-        let mut timestamps = Vec::new();
-        timestamps.push(now);
-        self.pd_history.push(PdRateBucket {
-            pd: caller_pd,
-            timestamps,
-        });
     }
 
     /// Return the number of grants minted by `caller_pd` inside the active
     /// sliding window ending at `now`.
+    #[inline]
     pub fn recent_grant_count(&mut self, caller_pd: u32, now: u64) -> usize {
         if self.window_secs == 0 {
             return 0;
         }
-        let window_secs = self.window_secs;
-        let Some(bucket) = self.pd_history.iter_mut().find(|b| b.pd == caller_pd) else {
+        let Some(idx) = self.find_bucket_idx(caller_pd) else {
             return 0;
         };
-        prune_timestamps(&mut bucket.timestamps, now, window_secs);
-        bucket.timestamps.len()
+        let window_secs = self.window_secs;
+        let bucket = &mut self.pd_history[idx];
+        bucket.prune(now, window_secs);
+        bucket.active_len()
     }
 
     /// Clear rate-limit history for a specific PD.
     pub fn clear_pd(&mut self, caller_pd: u32) {
-        self.pd_history.retain(|b| b.pd != caller_pd);
+        if let Some(idx) = self.find_bucket_idx(caller_pd) {
+            self.pd_history.swap_remove(idx);
+            self.rebuild_index();
+        }
     }
 
     fn sweep_stale_buckets(&mut self, now: u64) {
         let window_secs = self.window_secs;
+        let before = self.pd_history.len();
         self.pd_history.retain_mut(|b| {
-            prune_timestamps(&mut b.timestamps, now, window_secs);
-            !b.timestamps.is_empty()
+            b.prune(now, window_secs);
+            b.active_len() > 0
         });
+        if self.pd_history.len() != before {
+            self.rebuild_index();
+        }
     }
-}
-
-#[inline]
-fn prune_timestamps(timestamps: &mut Vec<u64>, now: u64, window_secs: u64) {
-    timestamps.retain(|&ts| now.saturating_sub(ts) < window_secs);
 }
 
 #[cfg(test)]
