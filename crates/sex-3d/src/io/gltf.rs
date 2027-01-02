@@ -46,6 +46,7 @@ use crate::scene::{Camera, Light, LightKind, Material, Object, ObjectData, Paren
 mod skin;
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
@@ -173,7 +174,7 @@ struct View {
 struct Reader<'a> {
     fmt: Format,
     doc: &'a Value,
-    buffers: Vec<Vec<u8>>,
+    buffers: Vec<Cow<'a, [u8]>>,
     views: Vec<View>,
     zero_bytes_used: Cell<usize>,
     scene_vertices: Cell<usize>,
@@ -212,6 +213,38 @@ fn component_size(ct: u64) -> Option<usize> {
     }
 }
 
+/// Exact compile-time LUTs for normalized u8/i8 -> f32, bit-identical to
+/// `component(ct, b, true) as f32`.
+const NORM_U8_F32: [f32; 256] = {
+    let mut t = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = (i as f64 / 255.0) as f32;
+        i += 1;
+    }
+    t
+};
+
+const NORM_I8_F32: [f32; 256] = {
+    let mut t = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let v = (i as u8 as i8) as f64 / 127.0;
+        t[i] = (if v < -1.0 { -1.0 } else { v }) as f32;
+        i += 1;
+    }
+    t
+};
+
+#[inline]
+fn sparse_index(ict: u64, b: &[u8]) -> usize {
+    match ict {
+        5121 => b[0] as usize,
+        5123 => u16::from_le_bytes([b[0], b[1]]) as usize,
+        _ => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize,
+    }
+}
+
 /// One component as f64, applying glTF's normalized-integer rules.
 fn component(ct: u64, b: &[u8], normalized: bool) -> f64 {
     match ct {
@@ -235,6 +268,202 @@ fn component(ct: u64, b: &[u8], normalized: bool) -> f64 {
         5123 => u16::from_le_bytes([b[0], b[1]]) as f64 / if normalized { 65535.0 } else { 1.0 },
         5125 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
         _ => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+    }
+}
+
+#[inline]
+fn decode_f32_slice_tight(ct: u64, normalized: bool, src: &[u8], out: &mut Vec<f32>) {
+    match (ct, normalized) {
+        (5126, _) => {
+            out.extend(src.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+        }
+        (5121, true) => {
+            out.extend(src.iter().map(|&b| NORM_U8_F32[b as usize]));
+        }
+        (5121, false) => {
+            out.extend(src.iter().map(|&b| b as f32));
+        }
+        (5120, true) => {
+            out.extend(src.iter().map(|&b| NORM_I8_F32[b as usize]));
+        }
+        (5120, false) => {
+            out.extend(src.iter().map(|&b| (b as i8) as f32));
+        }
+        (5123, true) => {
+            const INV_U16: f64 = 1.0 / 65535.0;
+            out.extend(src.chunks_exact(2).map(|c| (u16::from_le_bytes([c[0], c[1]]) as f64 * INV_U16) as f32));
+        }
+        (5123, false) => {
+            out.extend(src.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as f32));
+        }
+        (5122, true) => {
+            const INV_I16: f64 = 1.0 / 32767.0;
+            out.extend(src.chunks_exact(2).map(|c| {
+                let v = i16::from_le_bytes([c[0], c[1]]) as f64 * INV_I16;
+                v.max(-1.0) as f32
+            }));
+        }
+        (5122, false) => {
+            out.extend(src.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32));
+        }
+        (5125, _) => {
+            out.extend(src.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32));
+        }
+        _ => {}
+    }
+}
+
+#[inline]
+fn decode_f32_slice_strided(ct: u64, normalized: bool, bytes: &[u8], off: usize, stride: usize, elem: usize, count: usize, out: &mut Vec<f32>) {
+    match (ct, normalized) {
+        (5126, _) => {
+            for e in 0..count {
+                let base = off + e * stride;
+                for c in bytes[base..base + elem].chunks_exact(4) {
+                    out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                }
+            }
+        }
+        (5121, true) => {
+            for e in 0..count {
+                let base = off + e * stride;
+                for &b in &bytes[base..base + elem] {
+                    out.push(NORM_U8_F32[b as usize]);
+                }
+            }
+        }
+        (5121, false) => {
+            for e in 0..count {
+                let base = off + e * stride;
+                for &b in &bytes[base..base + elem] {
+                    out.push(b as f32);
+                }
+            }
+        }
+        (5120, true) => {
+            for e in 0..count {
+                let base = off + e * stride;
+                for &b in &bytes[base..base + elem] {
+                    out.push(NORM_I8_F32[b as usize]);
+                }
+            }
+        }
+        (5120, false) => {
+            for e in 0..count {
+                let base = off + e * stride;
+                for &b in &bytes[base..base + elem] {
+                    out.push((b as i8) as f32);
+                }
+            }
+        }
+        (5123, true) => {
+            const INV_U16: f64 = 1.0 / 65535.0;
+            for e in 0..count {
+                let base = off + e * stride;
+                for c in bytes[base..base + elem].chunks_exact(2) {
+                    out.push((u16::from_le_bytes([c[0], c[1]]) as f64 * INV_U16) as f32);
+                }
+            }
+        }
+        (5123, false) => {
+            for e in 0..count {
+                let base = off + e * stride;
+                for c in bytes[base..base + elem].chunks_exact(2) {
+                    out.push(u16::from_le_bytes([c[0], c[1]]) as f32);
+                }
+            }
+        }
+        (5122, true) => {
+            const INV_I16: f64 = 1.0 / 32767.0;
+            for e in 0..count {
+                let base = off + e * stride;
+                for c in bytes[base..base + elem].chunks_exact(2) {
+                    let v = i16::from_le_bytes([c[0], c[1]]) as f64 * INV_I16;
+                    out.push(v.max(-1.0) as f32);
+                }
+            }
+        }
+        (5122, false) => {
+            for e in 0..count {
+                let base = off + e * stride;
+                for c in bytes[base..base + elem].chunks_exact(2) {
+                    out.push(i16::from_le_bytes([c[0], c[1]]) as f32);
+                }
+            }
+        }
+        (5125, _) => {
+            for e in 0..count {
+                let base = off + e * stride;
+                for c in bytes[base..base + elem].chunks_exact(4) {
+                    out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[inline]
+fn decode_u32_slice_tight(ct: u64, normalized: bool, csize: usize, src: &[u8], out: &mut Vec<u32>) {
+    if !normalized {
+        match ct {
+            5121 => {
+                out.extend(src.iter().map(|&b| b as u32));
+                return;
+            }
+            5123 => {
+                out.extend(src.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as u32));
+                return;
+            }
+            5125 => {
+                out.extend(src.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+                return;
+            }
+            _ => {}
+        }
+    }
+    out.extend(src.chunks_exact(csize).map(|c| component(ct, c, normalized) as u32));
+}
+
+#[inline]
+fn decode_u32_slice_strided(ct: u64, normalized: bool, csize: usize, bytes: &[u8], off: usize, stride: usize, elem: usize, count: usize, out: &mut Vec<u32>) {
+    if !normalized {
+        match ct {
+            5121 => {
+                for e in 0..count {
+                    let base = off + e * stride;
+                    for &b in &bytes[base..base + elem] {
+                        out.push(b as u32);
+                    }
+                }
+                return;
+            }
+            5123 => {
+                for e in 0..count {
+                    let base = off + e * stride;
+                    for c in bytes[base..base + elem].chunks_exact(2) {
+                        out.push(u16::from_le_bytes([c[0], c[1]]) as u32);
+                    }
+                }
+                return;
+            }
+            5125 => {
+                for e in 0..count {
+                    let base = off + e * stride;
+                    for c in bytes[base..base + elem].chunks_exact(4) {
+                        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+    for e in 0..count {
+        let base = off + e * stride;
+        for c in bytes[base..base + elem].chunks_exact(csize) {
+            out.push(component(ct, c, normalized) as u32);
+        }
     }
 }
 
@@ -362,38 +591,37 @@ impl<'a> Reader<'a> {
         Ok(AccessorPlan { ct, csize, n, count, normalized, elem, total_vals, source, sparse })
     }
 
-    fn decode_plan<T: Copy + Default>(&self, i: usize, plan: AccessorPlan<'_>, conv: fn(f64) -> T) -> Result<(usize, Vec<T>), IoError> {
+    fn read_u32(&self, i: usize, want: Option<(usize, &str)>) -> Result<(usize, Vec<u32>), IoError> {
+        let plan = self.validate_accessor::<u32>(i, want)?;
         if plan.total_vals == 0 {
             return Ok((plan.n, Vec::new()));
         }
-        let mut out = vec![T::default(); plan.total_vals];
-        if let Some((bytes, off, stride)) = plan.source {
-            for (e, o) in out.chunks_exact_mut(plan.n).enumerate() {
-                let base = off + e * stride;
-                for (c, slot) in o.iter_mut().enumerate() {
-                    *slot = conv(component(plan.ct, &bytes[base + c * plan.csize..], plan.normalized));
-                }
+        let mut out = if let Some((bytes, off, stride)) = plan.source {
+            let mut v = Vec::with_capacity(plan.total_vals);
+            if stride == plan.elem {
+                let end = off + plan.total_vals * plan.csize;
+                decode_u32_slice_tight(plan.ct, plan.normalized, plan.csize, &bytes[off..end], &mut v);
+            } else {
+                decode_u32_slice_strided(plan.ct, plan.normalized, plan.csize, bytes, off, stride, plan.elem, plan.count, &mut v);
             }
-        }
+            v
+        } else {
+            vec![0u32; plan.total_vals]
+        };
         if let Some(sp) = plan.sparse {
             for s in 0..sp.scount {
-                let target = component(sp.ict, &sp.ib[sp.ioff + s * sp.isize..], false) as usize;
+                let target = sparse_index(sp.ict, &sp.ib[sp.ioff + s * sp.isize..]);
                 if target >= plan.count {
                     return Err(self.err(format!("accessor {i}: sparse index {target} out of range ({} elements)", plan.count)));
                 }
-                for c in 0..plan.n {
-                    out[target * plan.n + c] = conv(component(plan.ct, &sp.vb[sp.voff + s * plan.elem + c * plan.csize..], plan.normalized));
+                let vbase = sp.voff + s * plan.elem;
+                let dst = &mut out[target * plan.n..target * plan.n + plan.n];
+                for (c, slot) in dst.iter_mut().enumerate() {
+                    *slot = component(plan.ct, &sp.vb[vbase + c * plan.csize..], plan.normalized) as u32;
                 }
             }
         }
         Ok((plan.n, out))
-    }
-
-    /// Read accessor `i` as `count * components` values converted by `conv`.
-    /// Returns (components per element, values).
-    fn read<T: Copy + Default>(&self, i: usize, conv: fn(f64) -> T) -> Result<(usize, Vec<T>), IoError> {
-        let plan = self.validate_accessor::<T>(i, None)?;
-        self.decode_plan(i, plan, conv)
     }
 
     fn read_f32(&self, i: usize, want: usize, what: &str) -> Result<Vec<f32>, IoError> {
@@ -401,31 +629,42 @@ impl<'a> Reader<'a> {
         if plan.total_vals == 0 {
             return Ok(Vec::new());
         }
-        // Fast path for tightly packed IEEE-754 float32 accessors without sparse overrides.
-        if plan.ct == 5126 && plan.sparse.is_none() {
-            if let Some((bytes, off, stride)) = plan.source {
-                if stride == plan.elem {
-                    let end = off + plan.total_vals * 4;
-                    let mut out = Vec::with_capacity(plan.total_vals);
-                    for c in bytes[off..end].chunks_exact(4) {
-                        out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
-                    }
-                    return Ok(out);
+        let mut out = if let Some((bytes, off, stride)) = plan.source {
+            let mut v = Vec::with_capacity(plan.total_vals);
+            if stride == plan.elem {
+                let end = off + plan.total_vals * plan.csize;
+                decode_f32_slice_tight(plan.ct, plan.normalized, &bytes[off..end], &mut v);
+            } else {
+                decode_f32_slice_strided(plan.ct, plan.normalized, bytes, off, stride, plan.elem, plan.count, &mut v);
+            }
+            v
+        } else {
+            vec![0.0f32; plan.total_vals]
+        };
+        if let Some(sp) = plan.sparse {
+            for s in 0..sp.scount {
+                let target = sparse_index(sp.ict, &sp.ib[sp.ioff + s * sp.isize..]);
+                if target >= plan.count {
+                    return Err(self.err(format!("accessor {i}: sparse index {target} out of range ({} elements)", plan.count)));
+                }
+                let vbase = sp.voff + s * plan.elem;
+                let dst = &mut out[target * plan.n..target * plan.n + plan.n];
+                for (c, slot) in dst.iter_mut().enumerate() {
+                    *slot = component(plan.ct, &sp.vb[vbase + c * plan.csize..], plan.normalized) as f32;
                 }
             }
         }
-        let (_, v) = self.decode_plan(i, plan, |x| x as f32)?;
-        Ok(v)
+        Ok(out)
     }
 
     /// Bytes of image `i` (data URI, external file or buffer view).
-    fn image_bytes(&self, i: usize, resolver: Resolver) -> Option<Vec<u8>> {
+    fn image_bytes(&self, i: usize, resolver: Resolver) -> Option<Cow<'_, [u8]>> {
         let img = self.doc.get("images")?.get(i)?;
         if let Some(uri) = img.get("uri").and_then(Value::as_str) {
-            return load_uri(uri, resolver);
+            return load_uri(uri, resolver).map(Cow::Owned);
         }
         let (b, _) = self.view(idx(img, "bufferView")?).ok()?;
-        Some(b.to_vec())
+        Some(Cow::Borrowed(b))
     }
 }
 
@@ -490,18 +729,18 @@ pub fn import_into(scene: &mut Scene, bytes: &[u8], resolver: Resolver) -> Resul
         }
     }
 
-    // Buffers and views.
-    let mut buffers = Vec::new();
+    // Buffers and views (GLB buffer 0 is borrowed zero-copy).
+    let mut buffers: Vec<Cow<'_, [u8]>> = Vec::new();
     for (i, b) in arr(&doc, "buffers").iter().enumerate() {
-        let data = match b.get("uri").and_then(Value::as_str) {
-            Some(uri) => load_uri(uri, resolver).ok_or_else(|| {
+        let data: Cow<'_, [u8]> = match b.get("uri").and_then(Value::as_str) {
+            Some(uri) => Cow::Owned(load_uri(uri, resolver).ok_or_else(|| {
                 if uri.starts_with("data:") {
                     IoError::parse(fmt, None, format!("buffer {i}: invalid data URI"))
                 } else {
                     IoError::MissingFile { format: fmt, path: uri.to_string() }
                 }
-            })?,
-            None if i == 0 => bin.ok_or_else(|| IoError::parse(fmt, None, "buffer 0 has no uri and there is no GLB BIN chunk"))?.to_vec(),
+            })?),
+            None if i == 0 => Cow::Borrowed(bin.ok_or_else(|| IoError::parse(fmt, None, "buffer 0 has no uri and there is no GLB BIN chunk"))?),
             None => return Err(IoError::parse(fmt, None, format!("buffer {i} has no uri"))),
         };
         let len = idx(b, "byteLength").unwrap_or(data.len());
@@ -894,7 +1133,7 @@ fn read_mesh(r: &Reader, mi: usize, gm: &Value) -> Result<(Mesh, Vec<Option<usiz
             return Err(r.err(format!("mesh {mi} primitive {pi}: attribute counts differ from POSITION")));
         }
         let indices: Vec<u32> = match idx(prim, "indices") {
-            Some(a) => r.read(a, |x| x as u32)?.1,
+            Some(a) => r.read_u32(a, None)?.1,
             None => (0..count as u32).collect(),
         };
         r.charge_indices(indices.len())?;
@@ -912,24 +1151,32 @@ fn read_mesh(r: &Reader, mi: usize, gm: &Value) -> Result<(Mesh, Vec<Option<usiz
         let base = u32::try_from(mesh.positions.len()).map_err(|_| r.err(format!("mesh {mi}: too many vertices")))?;
         // Skin weights: JOINTS_n / WEIGHTS_n become vertex groups named
         // `Joint<k>` until a skin names them. Allocate only when skin data exists.
+        const JOINT_KEYS: [&str; 4] = ["JOINTS_0", "JOINTS_1", "JOINTS_2", "JOINTS_3"];
+        const WEIGHT_KEYS: [&str; 4] = ["WEIGHTS_0", "WEIGHTS_1", "WEIGHTS_2", "WEIGHTS_3"];
         let mut skin: Option<Vec<Vec<(u32, f32)>>> = None;
-        let mut sets = 0;
-        while let (Some(ja), Some(wa)) = (idx(attrs, &format!("JOINTS_{sets}")), idx(attrs, &format!("WEIGHTS_{sets}"))) {
-            let (nc, js) = r.read(ja, |x| x as u32)?;
+        let mut sets = 0usize;
+        loop {
+            let (ja, wa) = if sets < JOINT_KEYS.len() {
+                (idx(attrs, JOINT_KEYS[sets]), idx(attrs, WEIGHT_KEYS[sets]))
+            } else {
+                (idx(attrs, &format!("JOINTS_{sets}")), idx(attrs, &format!("WEIGHTS_{sets}")))
+            };
+            let (Some(ja), Some(wa)) = (ja, wa) else { break };
+            let (nc, js) = r.read_u32(ja, None)?;
             let ws = r.read_f32(wa, 4, "WEIGHTS")?;
             if nc != 4 || js.len() != count * 4 || ws.len() != count * 4 {
                 return Err(r.err(format!("mesh {mi} primitive {pi}: JOINTS_{sets}/WEIGHTS_{sets} must be VEC4 with one entry per vertex")));
             }
             let sk = skin.get_or_insert_with(|| vec![Vec::new(); count]);
-            for (v, vw) in sk.iter_mut().enumerate() {
-                for k in v * 4..v * 4 + 4 {
-                    if ws[k] > 0.0 {
-                        if js[k] as usize >= MAX_JOINTS {
-                            return Err(r.err(format!("mesh {mi} primitive {pi}: joint index {} exceeds limit ({MAX_JOINTS})", js[k])));
+            for (vw, (jc, wc)) in sk.iter_mut().zip(js.chunks_exact(4).zip(ws.chunks_exact(4))) {
+                for k in 0..4 {
+                    if wc[k] > 0.0 {
+                        if jc[k] as usize >= MAX_JOINTS {
+                            return Err(r.err(format!("mesh {mi} primitive {pi}: joint index {} exceeds limit ({MAX_JOINTS})", jc[k])));
                         }
-                        match vw.iter_mut().find(|e| e.0 == js[k]) {
-                            Some(e) => e.1 += ws[k],
-                            None => vw.push((js[k], ws[k])),
+                        match vw.iter_mut().find(|e| e.0 == jc[k]) {
+                            Some(e) => e.1 += wc[k],
+                            None => vw.push((jc[k], wc[k])),
                         }
                     }
                 }
@@ -944,50 +1191,102 @@ fn read_mesh(r: &Reader, mi: usize, gm: &Value) -> Result<(Mesh, Vec<Option<usiz
             mesh.weights.resize(base as usize, Vec::new());
             mesh.weights.extend(skin);
         }
-        let p = |i: u32| Vec3::new(pos[i as usize * 3], pos[i as usize * 3 + 1], pos[i as usize * 3 + 2]);
         mesh.positions.reserve(count);
-        mesh.positions.extend((0..count as u32).map(|i| y_up_to_z_up(p(i))));
+        for c in pos.chunks_exact(3) {
+            mesh.positions.push(y_up_to_z_up(Vec3::new(c[0], c[1], c[2])));
+        }
+        // Pre-normalize vertex normals once per vertex instead of per face corner.
+        let norm_vecs: Option<Vec<Vec3>> = normals.as_ref().map(|nr| {
+            let mut v = Vec::with_capacity(count);
+            for c in nr.chunks_exact(3) {
+                v.push(Vec3::new(c[0], c[1], c[2]).normalize());
+            }
+            v
+        });
+        let p = |i: u32| {
+            let b = i as usize * 3;
+            Vec3::new(pos[b], pos[b + 1], pos[b + 2])
+        };
 
         let n = indices.len();
         let mode = idx(prim, "mode").unwrap_or(4);
-        let mut tris: Vec<[u32; 3]> = Vec::with_capacity(match mode {
+        let tri_cap = match mode {
             4 => n / 3,
             5 | 6 => n.saturating_sub(2),
             _ => 0,
-        });
-        let mut lines: Vec<[u32; 2]> = Vec::new();
+        };
+        mesh.faces.reserve(tri_cap);
+        let uv_slice = uvs.as_deref();
+        let norm_slice = norm_vecs.as_deref();
+        let mut push_tri = |i0: u32, i1: u32, i2: u32| {
+            if i0 == i1 || i1 == i2 || i0 == i2 {
+                return; // degenerate (strip restarts)
+            }
+            let uvs_vec = match uv_slice {
+                Some(uv) => {
+                    let (a, b, c) = (i0 as usize * 2, i1 as usize * 2, i2 as usize * 2);
+                    vec![
+                        Vec2::new(uv[a], 1.0 - uv[a + 1]),
+                        Vec2::new(uv[b], 1.0 - uv[b + 1]),
+                        Vec2::new(uv[c], 1.0 - uv[c + 1]),
+                    ]
+                }
+                None => Vec::new(),
+            };
+            let smooth = match norm_slice {
+                Some(nr) => {
+                    let a = p(i0);
+                    let b = p(i1);
+                    let c = p(i2);
+                    let flat = (b - a).cross(c - a).normalize();
+                    flat != Vec3::ZERO
+                        && (nr[i0 as usize].dot(flat) < 0.9999
+                            || nr[i1 as usize].dot(flat) < 0.9999
+                            || nr[i2 as usize].dot(flat) < 0.9999)
+                }
+                None => false,
+            };
+            mesh.faces.push(Face {
+                verts: vec![base + i0, base + i1, base + i2],
+                uvs: uvs_vec,
+                material: slot,
+                smooth,
+            });
+        };
         match mode {
-            4 => tris.extend(indices.chunks_exact(3).map(|c| [c[0], c[1], c[2]])),
-            5 => tris.extend((0..n.saturating_sub(2)).map(|i| if i % 2 == 0 { [indices[i], indices[i + 1], indices[i + 2]] } else { [indices[i], indices[i + 2], indices[i + 1]] })),
-            6 => tris.extend((1..n.saturating_sub(1)).map(|i| [indices[0], indices[i], indices[i + 1]])),
-            1 => lines.extend(indices.chunks_exact(2).map(|c| [c[0], c[1]])),
-            3 => lines.extend(indices.windows(2).map(|c| [c[0], c[1]])),
+            4 => {
+                for c in indices.chunks_exact(3) {
+                    push_tri(c[0], c[1], c[2]);
+                }
+            }
+            5 => {
+                for i in 0..n.saturating_sub(2) {
+                    if i % 2 == 0 {
+                        push_tri(indices[i], indices[i + 1], indices[i + 2]);
+                    } else {
+                        push_tri(indices[i], indices[i + 2], indices[i + 1]);
+                    }
+                }
+            }
+            6 => {
+                for i in 1..n.saturating_sub(1) {
+                    push_tri(indices[0], indices[i], indices[i + 1]);
+                }
+            }
+            1 => {
+                mesh.loose_edges.extend(indices.chunks_exact(2).filter(|c| c[0] != c[1]).map(|c| [base + c[0], base + c[1]]));
+            }
+            3 => {
+                mesh.loose_edges.extend(indices.windows(2).filter(|c| c[0] != c[1]).map(|c| [base + c[0], base + c[1]]));
+            }
             2 => {
-                lines.extend(indices.windows(2).map(|c| [c[0], c[1]]));
-                if n > 2 {
-                    lines.push([indices[n - 1], indices[0]]);
+                mesh.loose_edges.extend(indices.windows(2).filter(|c| c[0] != c[1]).map(|c| [base + c[0], base + c[1]]));
+                if n > 2 && indices[n - 1] != indices[0] {
+                    mesh.loose_edges.push([base + indices[n - 1], base + indices[0]]);
                 }
             }
             _ => {} // points carry no faces or edges
         }
-        mesh.faces.reserve(tris.len());
-        for t in tris {
-            if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
-                continue; // degenerate (strip restarts)
-            }
-            let mut face = Face { verts: t.map(|i| base + i).to_vec(), material: slot, ..Default::default() };
-            if let Some(uv) = &uvs {
-                face.uvs = t.iter().map(|&i| Vec2::new(uv[i as usize * 2], 1.0 - uv[i as usize * 2 + 1])).collect();
-            }
-            if let Some(nr) = &normals {
-                let [a, b, c] = t.map(p);
-                let flat = (b - a).cross(c - a).normalize();
-                let corner = |i: u32| Vec3::new(nr[i as usize * 3], nr[i as usize * 3 + 1], nr[i as usize * 3 + 2]).normalize();
-                face.smooth = flat != Vec3::ZERO && t.iter().any(|&i| corner(i).dot(flat) < 0.9999);
-            }
-            mesh.faces.push(face);
-        }
-        mesh.loose_edges.extend(lines.into_iter().filter(|l| l[0] != l[1]).map(|l| [base + l[0], base + l[1]]));
     }
     weld_exact(&mut mesh);
     // Edges that a face now covers are not loose.
@@ -1015,23 +1314,33 @@ struct Bin {
 }
 
 impl Bin {
-    fn view(&mut self, bytes: &[u8], target: Option<u32>) -> usize {
+    fn begin_view(&mut self, byte_len: usize, target: Option<u32>) -> usize {
         while self.data.len() % 4 != 0 {
             self.data.push(0);
         }
-        let mut v = json!({ "buffer": 0, "byteOffset": self.data.len(), "byteLength": bytes.len() });
+        let mut v = json!({ "buffer": 0, "byteOffset": self.data.len(), "byteLength": byte_len });
         if let Some(t) = target {
             v["target"] = json!(t);
         }
-        self.data.extend_from_slice(bytes);
+        self.data.reserve(byte_len);
         self.views.push(v);
         self.views.len() - 1
     }
 
+    fn view(&mut self, bytes: &[u8], target: Option<u32>) -> usize {
+        let idx = self.begin_view(bytes.len(), target);
+        self.data.extend_from_slice(bytes);
+        idx
+    }
+
     /// Float accessor of `n`-component elements; positions also get min/max.
     fn floats(&mut self, values: &[f32], n: usize, with_bounds: bool) -> usize {
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let view = self.view(&bytes, Some(34962));
+        let view = self.begin_view(values.len() * 4, Some(34962));
+        let start = self.data.len();
+        self.data.resize(start + values.len() * 4, 0);
+        for (dst, &v) in self.data[start..].chunks_exact_mut(4).zip(values) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
         let ty = ["SCALAR", "VEC2", "VEC3", "VEC4"][n - 1];
         let mut a = json!({ "bufferView": view, "componentType": 5126, "count": values.len() / n, "type": ty });
         if with_bounds {
@@ -1051,23 +1360,35 @@ impl Bin {
 
     /// Unsigned short VEC4 accessor (JOINTS_0).
     fn joints(&mut self, values: &[u16]) -> usize {
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let view = self.view(&bytes, Some(34962));
+        let view = self.begin_view(values.len() * 2, Some(34962));
+        let start = self.data.len();
+        self.data.resize(start + values.len() * 2, 0);
+        for (dst, &v) in self.data[start..].chunks_exact_mut(2).zip(values) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
         self.accessors.push(json!({ "bufferView": view, "componentType": 5123, "count": values.len() / 4, "type": "VEC4" }));
         self.accessors.len() - 1
     }
 
     /// MAT4 accessor (inverse bind matrices).
     fn mat4s(&mut self, values: &[Mat4]) -> usize {
-        let bytes: Vec<u8> = values.iter().flat_map(|m| m.to_cols_array()).flat_map(f32::to_le_bytes).collect();
-        let view = self.view(&bytes, None);
+        let view = self.begin_view(values.len() * 64, None);
+        for m in values {
+            for v in m.to_cols_array() {
+                self.data.extend_from_slice(&v.to_le_bytes());
+            }
+        }
         self.accessors.push(json!({ "bufferView": view, "componentType": 5126, "count": values.len(), "type": "MAT4" }));
         self.accessors.len() - 1
     }
 
     fn indices(&mut self, idx: &[u32]) -> usize {
-        let bytes: Vec<u8> = idx.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let view = self.view(&bytes, Some(34963));
+        let view = self.begin_view(idx.len() * 4, Some(34963));
+        let start = self.data.len();
+        self.data.resize(start + idx.len() * 4, 0);
+        for (dst, &v) in self.data[start..].chunks_exact_mut(4).zip(idx) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
         self.accessors.push(json!({ "bufferView": view, "componentType": 5125, "count": idx.len(), "type": "SCALAR" }));
         self.accessors.len() - 1
     }
@@ -1096,6 +1417,17 @@ fn mesh_primitives(bin: &mut Bin, m: &Mesh, slots: &[usize], skin: Option<&SkinW
     let fnormals: Vec<Vec3> = (0..m.faces.len()).map(|f| m.face_normal(f)).collect();
     let nslots = slots.len().max(1);
     let mut prims: Vec<PrimBuild> = (0..nslots).map(|_| PrimBuild::default()).collect();
+    if nslots == 1 {
+        let pb = &mut prims[0];
+        let nv = m.positions.len();
+        pb.map.reserve(nv);
+        pb.positions.reserve(nv * 3);
+        pb.normals.reserve(nv * 3);
+        if with_uv {
+            pb.uvs.reserve(nv * 2);
+        }
+        pb.indices.reserve(m.faces.len() * 6);
+    }
     for t in m.triangulate() {
         let f = &m.faces[t.face as usize];
         let slot = (f.material as usize).min(nslots - 1);
@@ -1111,7 +1443,9 @@ fn mesh_primitives(bin: &mut Bin, m: &Mesh, slots: &[usize], skin: Option<&SkinW
                 let p = z_up_to_y_up(m.positions[v as usize]);
                 pb.positions.extend_from_slice(&[p.x, p.y, p.z]);
                 pb.normals.extend_from_slice(&[n.x, n.y, n.z]);
-                pb.uvs.extend_from_slice(&[uv.x, uv.y]);
+                if with_uv {
+                    pb.uvs.extend_from_slice(&[uv.x, uv.y]);
+                }
                 if let Some(sw) = skin {
                     pb.joints.extend_from_slice(&sw[v as usize].0);
                     pb.weights.extend_from_slice(&sw[v as usize].1);
