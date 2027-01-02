@@ -118,6 +118,16 @@ pub fn fnv1a_64_pixels(pixels: &[u32]) -> u64 {
 }
 
 #[inline]
+fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash = (hash ^ (b as u64)).wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+#[inline]
 fn fnv1a_64_update_pixels(mut hash: u64, pixels: &[u32]) -> u64 {
     const FNV_PRIME: u64 = 0x0100_0000_01b3;
     for &p in pixels {
@@ -457,7 +467,7 @@ impl DirtyTileBitmask {
     /// Creates a clean bitmask covering `tiles_x * tiles_y` tiles.
     pub fn new(tiles_x: usize, tiles_y: usize) -> Self {
         let total = tiles_x.saturating_mul(tiles_y);
-        let word_count = (total + 63) / 64;
+        let word_count = total.div_ceil(64);
         Self {
             tiles_x,
             tiles_y,
@@ -484,7 +494,7 @@ impl DirtyTileBitmask {
 
     #[inline]
     pub fn total_tiles(&self) -> usize {
-        self.tiles_x * self.tiles_y
+        self.tiles_x.saturating_mul(self.tiles_y)
     }
 
     /// Raw 64-bit bitmask words for zero-copy hardware/compositor inspection.
@@ -574,17 +584,34 @@ impl DirtyTileBitmask {
 
     /// Marks all tiles intersecting pixel-space `rect`, clamped to `(canvas_w, canvas_h)`.
     pub fn mark_rect(&mut self, rect: Rect, canvas_w: usize, canvas_h: usize) {
+        if self.tiles_x == 0 || self.tiles_y == 0 {
+            return;
+        }
         let clamped = match rect.clamp_to_bounds(canvas_w, canvas_h) {
             Some(r) => r,
             None => return,
         };
-        let x0 = (clamped.x as usize) / TILE_DIM;
-        let y0 = (clamped.y as usize) / TILE_DIM;
-        let x1 = ((clamped.x as usize + clamped.width - 1) / TILE_DIM).min(self.tiles_x.saturating_sub(1));
-        let y1 = ((clamped.y as usize + clamped.height - 1) / TILE_DIM).min(self.tiles_y.saturating_sub(1));
+        let x0 = ((clamped.x as usize) / TILE_DIM).min(self.tiles_x - 1);
+        let y0 = ((clamped.y as usize) / TILE_DIM).min(self.tiles_y - 1);
+        let x1 = ((clamped.x as usize + clamped.width - 1) / TILE_DIM).min(self.tiles_x - 1);
+        let y1 = ((clamped.y as usize + clamped.height - 1) / TILE_DIM).min(self.tiles_y - 1);
         for ty in y0..=y1 {
-            for tx in x0..=x1 {
-                self.mark_tile(tx, ty);
+            let row_base = ty * self.tiles_x;
+            let mut start = row_base + x0;
+            let end = row_base + x1;
+            while start <= end {
+                let word_idx = start >> 6;
+                let bit_lo = start & 63;
+                let word_end = (word_idx << 6) + 63;
+                let stop = end.min(word_end);
+                let count = stop - start + 1;
+                let mask = if count == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << count) - 1) << bit_lo
+                };
+                self.words[word_idx] |= mask;
+                start = stop + 1;
             }
         }
     }
@@ -623,26 +650,71 @@ impl DirtyTileBitmask {
 
     /// Computes the minimal pixel-space bounding rectangle enclosing all dirty tiles.
     pub fn dirty_bounding_rect(&self, canvas_w: usize, canvas_h: usize) -> Option<Rect> {
-        if !self.any_dirty() || canvas_w == 0 || canvas_h == 0 {
+        let tiles_x = self.tiles_x;
+        let tiles_y = self.tiles_y;
+        if tiles_x == 0 || tiles_y == 0 || canvas_w == 0 || canvas_h == 0 {
             return None;
         }
-        let mut min_tx = usize::MAX;
-        let mut min_ty = usize::MAX;
+        let total = self.total_tiles();
+        let first_w = self.words.iter().position(|&w| w != 0)?;
+        let last_w = self.words.iter().rposition(|&w| w != 0)?;
+
+        let first_idx = first_w * 64 + self.words[first_w].trailing_zeros() as usize;
+        if first_idx >= total {
+            return None;
+        }
+        let last_idx = (last_w * 64 + (63 - self.words[last_w].leading_zeros() as usize)).min(total - 1);
+        let min_ty = first_idx / tiles_x;
+        let max_ty = last_idx / tiles_x;
+
+        let mut min_tx = tiles_x - 1;
         let mut max_tx = 0usize;
-        let mut max_ty = 0usize;
-        for (_, tx, ty) in self.iter_dirty() {
-            min_tx = min_tx.min(tx);
-            min_ty = min_ty.min(ty);
-            max_tx = max_tx.max(tx);
-            max_ty = max_ty.max(ty);
+
+        for (offset, &raw_word) in self.words[first_w..=last_w].iter().enumerate() {
+            let mut w = raw_word;
+            if w == 0 {
+                continue;
+            }
+            let base = (first_w + offset) * 64;
+            let lo_idx = base + w.trailing_zeros() as usize;
+            if lo_idx >= total {
+                break;
+            }
+            let hi_idx = (base + (63 - w.leading_zeros() as usize)).min(total - 1);
+            let lo_ty = lo_idx / tiles_x;
+            let hi_ty = hi_idx / tiles_x;
+            if lo_ty == hi_ty {
+                min_tx = min_tx.min(lo_idx - lo_ty * tiles_x);
+                max_tx = max_tx.max(hi_idx - hi_ty * tiles_x);
+            } else {
+                // Word spans a row boundary: inspect set bits in this word.
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let idx = base + bit;
+                    if idx >= total {
+                        break;
+                    }
+                    let tx = idx % tiles_x;
+                    min_tx = min_tx.min(tx);
+                    max_tx = max_tx.max(tx);
+                    if min_tx == 0 && max_tx == tiles_x - 1 {
+                        break;
+                    }
+                }
+            }
+            if min_tx == 0 && max_tx == tiles_x - 1 {
+                break;
+            }
         }
-        if min_tx == usize::MAX {
+
+        let x = min_tx.checked_mul(TILE_DIM)?;
+        let y = min_ty.checked_mul(TILE_DIM)?;
+        let right = (max_tx.saturating_add(1).saturating_mul(TILE_DIM)).min(canvas_w);
+        let bottom = (max_ty.saturating_add(1).saturating_mul(TILE_DIM)).min(canvas_h);
+        if x >= right || y >= bottom {
             return None;
         }
-        let x = min_tx * TILE_DIM;
-        let y = min_ty * TILE_DIM;
-        let right = ((max_tx + 1) * TILE_DIM).min(canvas_w);
-        let bottom = ((max_ty + 1) * TILE_DIM).min(canvas_h);
         Some(Rect::new(x as i32, y as i32, right - x, bottom - y))
     }
 }
@@ -790,6 +862,7 @@ impl SealedScanoutSnapshot {
     pub fn revoke(&mut self) {
         self.state = ScanoutState::Revoked;
         self.header.flags |= SCANOUT_FLAG_REVOKED;
+        self.header.header_crc32 = self.header.compute_crc32();
     }
 
     /// Returns `Ok(())` only if revoked and all reader leases have been released.
@@ -1004,14 +1077,20 @@ impl CowSaveDelta {
     ///   - valid `width * height` `u32` pixels in little-endian order
     /// - Trailing `[len-4..len]` IEEE 802.3 CRC-32 over all preceding bytes.
     pub fn encode(&self) -> Vec<u8> {
-        let pixel_payload_bytes: usize = self
-            .entries
-            .iter()
-            .map(|e| (e.width as usize) * (e.height as usize) * 4)
-            .sum();
-        let header_bytes = 40;
-        let entry_hdr_bytes = self.entries.len() * 24;
-        let mut out = Vec::with_capacity(header_bytes + entry_hdr_bytes + pixel_payload_bytes + 4);
+        let pixel_payload_bytes: usize = self.entries.iter().fold(0usize, |acc, e| {
+            let entry_bytes = (e.width as usize)
+                .saturating_mul(e.height as usize)
+                .saturating_mul(4);
+            acc.saturating_add(entry_bytes)
+        });
+        let header_bytes = 40usize;
+        let entry_hdr_bytes = self.entries.len().saturating_mul(24);
+        let mut out = Vec::with_capacity(
+            header_bytes
+                .saturating_add(entry_hdr_bytes)
+                .saturating_add(pixel_payload_bytes)
+                .saturating_add(4),
+        );
 
         out.extend_from_slice(&BATIK_DELTA_MAGIC.to_le_bytes());
         out.extend_from_slice(&BATIK_ARENA_VERSION.to_le_bytes());
@@ -1022,6 +1101,9 @@ impl CowSaveDelta {
         out.extend_from_slice(&self.tile_dim.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+
+        const CHUNK_U32: usize = 512;
+        let mut buf = [0u8; CHUNK_U32 * 4];
 
         for e in &self.entries {
             out.extend_from_slice(&e.tile_index.to_le_bytes());
@@ -1034,10 +1116,40 @@ impl CowSaveDelta {
 
             let w = e.width as usize;
             let h = e.height as usize;
-            for ly in 0..h {
-                let row_start = ly * TILE_DIM;
-                for lx in 0..w {
-                    out.extend_from_slice(&e.tile.pixels[row_start + lx].to_le_bytes());
+            let pixels = &e.tile.pixels;
+            if w == TILE_DIM && h * TILE_DIM <= pixels.len() {
+                let mut chunks = pixels[..h * TILE_DIM].chunks_exact(CHUNK_U32);
+                for chunk in &mut chunks {
+                    for (dst, &p) in buf.chunks_exact_mut(4).zip(chunk.iter()) {
+                        dst.copy_from_slice(&p.to_le_bytes());
+                    }
+                    out.extend_from_slice(&buf);
+                }
+                let rem = chunks.remainder();
+                if !rem.is_empty() {
+                    let rem_bytes = rem.len() * 4;
+                    for (dst, &p) in buf[..rem_bytes].chunks_exact_mut(4).zip(rem.iter()) {
+                        dst.copy_from_slice(&p.to_le_bytes());
+                    }
+                    out.extend_from_slice(&buf[..rem_bytes]);
+                }
+            } else {
+                let mut filled = 0usize;
+                let row_bytes = w * 4;
+                for ly in 0..h {
+                    let row_start = ly * TILE_DIM;
+                    let row = &pixels[row_start..row_start + w];
+                    if filled + row_bytes > buf.len() {
+                        out.extend_from_slice(&buf[..filled]);
+                        filled = 0;
+                    }
+                    for (dst, &p) in buf[filled..filled + row_bytes].chunks_exact_mut(4).zip(row.iter()) {
+                        dst.copy_from_slice(&p.to_le_bytes());
+                    }
+                    filled += row_bytes;
+                }
+                if filled > 0 {
+                    out.extend_from_slice(&buf[..filled]);
                 }
             }
         }
@@ -1078,10 +1190,14 @@ impl CowSaveDelta {
         if tile_dim as usize != TILE_DIM || canvas_width == 0 || canvas_height == 0 {
             return Err(ArenaError::CorruptDelta("invalid delta geometry"));
         }
-        let tiles_x = ((canvas_width as usize) + TILE_DIM - 1) / TILE_DIM;
-        let tiles_y = ((canvas_height as usize) + TILE_DIM - 1) / TILE_DIM;
+        let cw = canvas_width as usize;
+        let ch = canvas_height as usize;
+        let tiles_x = cw.div_ceil(TILE_DIM);
+        let tiles_y = ch.div_ceil(TILE_DIM);
         let max_tiles = tiles_x.saturating_mul(tiles_y);
-        if entry_count > max_tiles {
+        // Each encoded entry requires at least 24B header + 4B (1x1 pixel).
+        let max_entries_in_frame = (body_len - 40) / 28;
+        if entry_count > max_tiles || entry_count > max_entries_in_frame {
             return Err(ArenaError::CorruptDelta("entry count exceeds tile grid"));
         }
 
@@ -1089,7 +1205,7 @@ impl CowSaveDelta {
         let mut entries = Vec::with_capacity(entry_count);
 
         for _ in 0..entry_count {
-            if cursor + 24 > body_len {
+            if body_len.saturating_sub(cursor) < 24 {
                 return Err(ArenaError::CorruptDelta("truncated tile entry header"));
             }
             let tile_index = read_u32_le(bytes, cursor)?;
@@ -1101,45 +1217,64 @@ impl CowSaveDelta {
             let tile_crc32 = read_u32_le(bytes, cursor + 20)?;
             cursor += 24;
 
-            if width == 0
-                || height == 0
-                || (width as usize) > TILE_DIM
-                || (height as usize) > TILE_DIM
-                || (tile_x as usize) >= tiles_x
-                || (tile_y as usize) >= tiles_y
-                || (tile_index as usize) != (tile_y as usize) * tiles_x + (tile_x as usize)
-            {
+            let tx = tile_x as usize;
+            let ty = tile_y as usize;
+            if tx >= tiles_x || ty >= tiles_y {
+                return Err(ArenaError::CorruptDelta("invalid tile entry coordinates"));
+            }
+            let expected_index = ty.checked_mul(tiles_x).and_then(|v| v.checked_add(tx));
+            if Some(tile_index as usize) != expected_index {
+                return Err(ArenaError::CorruptDelta("invalid tile entry coordinates"));
+            }
+            let expected_w = (cw - tx * TILE_DIM).min(TILE_DIM);
+            let expected_h = (ch - ty * TILE_DIM).min(TILE_DIM);
+            if width as usize != expected_w || height as usize != expected_h {
                 return Err(ArenaError::CorruptDelta("invalid tile entry coordinates"));
             }
 
-            let pixel_count = (width as usize) * (height as usize);
-            let payload_bytes = pixel_count * 4;
-            if cursor + payload_bytes > body_len {
+            let pixel_count = expected_w
+                .checked_mul(expected_h)
+                .ok_or(ArenaError::CorruptDelta("tile payload overflow"))?;
+            let payload_bytes = pixel_count
+                .checked_mul(4)
+                .ok_or(ArenaError::CorruptDelta("tile payload overflow"))?;
+            let payload_end = cursor
+                .checked_add(payload_bytes)
+                .ok_or(ArenaError::CorruptDelta("truncated tile entry payload"))?;
+            if payload_end > body_len {
                 return Err(ArenaError::CorruptDelta("truncated tile entry payload"));
             }
+            let payload = &bytes[cursor..payload_end];
+            cursor = payload_end;
 
-            let mut tile_data = TileData::zeroed();
-            for ly in 0..(height as usize) {
-                let row_start = ly * TILE_DIM;
-                for lx in 0..(width as usize) {
-                    let px = read_u32_le(bytes, cursor)?;
-                    cursor += 4;
-                    tile_data.pixels[row_start + lx] = px;
-                }
-            }
-
-            let actual_tile_crc =
-                compute_valid_tile_crc32(&tile_data.pixels, width as usize, height as usize);
+            let actual_tile_crc = crc32_ieee(payload);
             if actual_tile_crc != tile_crc32 {
                 return Err(ArenaError::CrcMismatch {
                     expected: tile_crc32,
                     actual: actual_tile_crc,
                 });
             }
-            let actual_hash =
-                compute_valid_tile_hash(&tile_data.pixels, width as usize, height as usize);
+            let actual_hash = fnv1a_64_bytes(payload);
             if actual_hash != content_hash {
                 return Err(ArenaError::CorruptDelta("tile content hash mismatch"));
+            }
+
+            let mut tile_data = TileData::zeroed();
+            if expected_w == TILE_DIM {
+                let dst_slice = &mut tile_data.pixels[..expected_h * TILE_DIM];
+                for (dst, chunk) in dst_slice.iter_mut().zip(payload.chunks_exact(4)) {
+                    *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                }
+            } else {
+                let row_bytes = expected_w * 4;
+                for ly in 0..expected_h {
+                    let row_start = ly * TILE_DIM;
+                    let src_row = &payload[ly * row_bytes..(ly + 1) * row_bytes];
+                    let dst_row = &mut tile_data.pixels[row_start..row_start + expected_w];
+                    for (dst, chunk) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                        *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    }
+                }
             }
 
             entries.push(TileSaveEntry {
@@ -1224,8 +1359,15 @@ impl CowSaveJournal {
     pub fn rollback_last(&mut self) -> Option<Vec<u8>> {
         let popped = self.frames.pop()?;
         if let Some(prev) = self.frames.last() {
-            if let Ok(decoded) = CowSaveDelta::decode(prev) {
-                self.last_epoch = decoded.target_epoch;
+            // `frames` is private and only populated with verified `CowSaveDelta::encode` output,
+            // so reading `target_epoch` directly at offset 16..24 avoids re-decoding the entire frame.
+            if prev.len() >= 44
+                && read_u32_le(prev, 0).ok() == Some(BATIK_DELTA_MAGIC)
+                && read_u32_le(prev, 4).ok() == Some(BATIK_ARENA_VERSION)
+            {
+                if let Ok(target_epoch) = read_u64_le(prev, 16) {
+                    self.last_epoch = target_epoch;
+                }
             }
         } else {
             self.last_epoch = 0;
@@ -1277,9 +1419,11 @@ pub struct CanvasTileArena {
     dirty_mask: DirtyTileBitmask,
     scanout_dirty_mask: DirtyTileBitmask,
 
-    // Incremental CoW undo/redo state
-    undo_checkpoint: Option<Vec<Arc<TileData>>>,
-    undo_checkpoint_gens: Vec<u64>,
+    // Incremental CoW undo/redo state (lazy per-tile checkpoint log)
+    undo_active: bool,
+    undo_stamp: u32,
+    undo_seen: Vec<u32>,
+    undo_saved: Vec<(usize, Arc<TileData>, u64)>,
     undo_stack: VecDeque<TileUndoDelta>,
     redo_stack: VecDeque<TileUndoDelta>,
     undo_bytes: usize,
@@ -1288,6 +1432,7 @@ pub struct CanvasTileArena {
     // Incremental CoW save delta baseline
     saved_epoch: u64,
     saved_tiles: Vec<Arc<TileData>>,
+    save_dirty_mask: DirtyTileBitmask,
 
     // Double-buffered RO-sealed PKU scanout snapshots
     front_scanout: Option<SealedScanoutSnapshot>,
@@ -1301,10 +1446,19 @@ impl CanvasTileArena {
         if width == 0 || height == 0 {
             return Err(ArenaError::InvalidDimensions);
         }
+        if width > u32::MAX as usize || height > u32::MAX as usize {
+            return Err(ArenaError::TooLarge);
+        }
         let _total_pixels = width.checked_mul(height).ok_or(ArenaError::TooLarge)?;
-        let tiles_x = (width + TILE_DIM - 1) / TILE_DIM;
-        let tiles_y = (height + TILE_DIM - 1) / TILE_DIM;
+        let tiles_x = width.div_ceil(TILE_DIM);
+        let tiles_y = height.div_ceil(TILE_DIM);
+        if tiles_x > u16::MAX as usize || tiles_y > u16::MAX as usize {
+            return Err(ArenaError::TooLarge);
+        }
         let total_tiles = tiles_x.checked_mul(tiles_y).ok_or(ArenaError::TooLarge)?;
+        if total_tiles > u32::MAX as usize {
+            return Err(ArenaError::TooLarge);
+        }
 
         let shared_tile = Arc::new(TileData::solid(fill_color));
         let mut tiles = Vec::new();
@@ -1372,6 +1526,7 @@ impl CanvasTileArena {
         }
 
         let saved_tiles = tiles.clone();
+        let save_dirty_mask = DirtyTileBitmask::new(tiles_x, tiles_y);
         let dirty_mask = DirtyTileBitmask::new(tiles_x, tiles_y);
         let scanout_dirty_mask = DirtyTileBitmask::all_dirty(tiles_x, tiles_y);
 
@@ -1388,14 +1543,17 @@ impl CanvasTileArena {
             descriptors,
             dirty_mask,
             scanout_dirty_mask,
-            undo_checkpoint: None,
-            undo_checkpoint_gens: Vec::new(),
+            undo_active: false,
+            undo_stamp: 0,
+            undo_seen: Vec::new(),
+            undo_saved: Vec::new(),
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
             undo_bytes: 0,
             max_undo_bytes: DEFAULT_COW_UNDO_BYTES,
             saved_epoch: 1,
             saved_tiles,
+            save_dirty_mask,
             front_scanout: None,
             retired_scanouts: Vec::new(),
         })
@@ -1517,8 +1675,10 @@ impl CanvasTileArena {
             return Err(ArenaError::TileOutOfBounds { tx, ty });
         }
         let idx = ty * self.tiles_x + tx;
+        self.record_undo_tile(idx);
         self.dirty_mask.mark_index(idx);
         self.scanout_dirty_mask.mark_index(idx);
+        self.save_dirty_mask.mark_index(idx);
         let tile = Arc::make_mut(&mut self.tiles[idx]);
         Ok(tile.pixels_mut())
     }
@@ -1579,6 +1739,8 @@ impl CanvasTileArena {
                 let iy1 = (clamped.y as usize + clamped.height).min(tile_py + th);
 
                 let idx = ty * self.tiles_x + tx;
+                self.record_undo_tile(idx);
+                self.save_dirty_mask.mark_index(idx);
                 let tile = Arc::make_mut(&mut self.tiles[idx]);
                 for y in iy0..iy1 {
                     let src_row = (y - clamped.y as usize) * src_stride + (ix0 - clamped.x as usize);
@@ -1618,6 +1780,8 @@ impl CanvasTileArena {
             let th = (self.height - py).min(TILE_DIM);
             let tile_rect = Rect::new(px as i32, py as i32, tw, th);
 
+            self.record_undo_tile(idx);
+            self.save_dirty_mask.mark_index(idx);
             let tile = Arc::make_mut(&mut self.tiles[idx]);
             render_tile_fn(tile_rect, tile.pixels_mut(), TILE_DIM);
 
@@ -1660,6 +1824,9 @@ impl CanvasTileArena {
         mask: &DirtyTileBitmask,
         out: &mut [u32],
     ) -> Result<usize, ArenaError> {
+        if mask.tiles_x() != self.tiles_x || mask.tiles_y() != self.tiles_y {
+            return Err(ArenaError::DimensionMismatch);
+        }
         let total = self.width.checked_mul(self.height).ok_or(ArenaError::TooLarge)?;
         if out.len() < total {
             return Err(ArenaError::InvalidDimensions);
@@ -1702,21 +1869,22 @@ impl CanvasTileArena {
         let dirty_count = dirty_since_prev.dirty_count().min(u16::MAX as usize) as u16;
         self.scanout_dirty_mask.clear_all();
 
-        let mut descriptors = Vec::with_capacity(self.descriptors.len());
-        let mut tiles = Vec::with_capacity(self.tiles.len());
-
-        for (idx, desc) in self.descriptors.iter().enumerate() {
-            let mut d = *desc;
+        let mut descriptors = self.descriptors.clone();
+        let clear_dirty_mask = !TILE_FLAG_DIRTY;
+        let set_sealed_mask = TILE_FLAG_RO_SEALED | TILE_FLAG_COW_SHARED;
+        for d in &mut descriptors {
             d.pku_key = key;
-            d.flags |= TILE_FLAG_RO_SEALED | TILE_FLAG_COW_SHARED;
-            if dirty_since_prev.is_index_dirty(idx) {
-                d.flags |= TILE_FLAG_DIRTY;
-            } else {
-                d.flags &= !TILE_FLAG_DIRTY;
-            }
-            descriptors.push(d);
-            tiles.push(Arc::clone(&self.tiles[idx]));
+            d.flags = (d.flags & clear_dirty_mask) | set_sealed_mask;
         }
+        if dirty_count > 0 {
+            for (idx, _, _) in dirty_since_prev.iter_dirty() {
+                if let Some(d) = descriptors.get_mut(idx) {
+                    d.flags |= TILE_FLAG_DIRTY;
+                }
+            }
+        }
+        let mut tiles = Vec::with_capacity(self.tiles.len());
+        tiles.extend(self.tiles.iter().map(Arc::clone));
 
         let descriptors_vaddr = descriptors.as_ptr() as usize as u64;
         let mut flags = SCANOUT_FLAG_RO_SEALED;
@@ -1799,31 +1967,64 @@ impl CanvasTileArena {
     // Incremental CoW Undo / Redo Deltas
     // -----------------------------------------------------------------------
 
-    /// Captures a zero-copy CoW checkpoint of current `Arc<TileData>` handles before an edit.
+    /// Captures a zero-copy CoW checkpoint before an edit in O(1) time.
+    ///
+    /// Original `Arc<TileData>` handles are saved lazily only for tiles actually
+    /// mutated before [`Self::commit_undo_delta`], avoiding full-grid clones on 4K+ canvases.
     pub fn begin_undo_checkpoint(&mut self) {
-        self.undo_checkpoint = Some(self.tiles.clone());
-        self.undo_checkpoint_gens = self.descriptors.iter().map(|d| d.generation).collect();
+        if self.undo_seen.len() != self.tiles.len() {
+            self.undo_seen.resize(self.tiles.len(), 0);
+            self.undo_stamp = 0;
+        }
+        self.undo_stamp = self.undo_stamp.wrapping_add(1);
+        if self.undo_stamp == 0 {
+            self.undo_seen.fill(0);
+            self.undo_stamp = 1;
+        }
+        self.undo_saved.clear();
+        self.undo_active = true;
+    }
+
+    #[inline]
+    fn record_undo_tile(&mut self, idx: usize) {
+        if !self.undo_active {
+            return;
+        }
+        if self.undo_seen[idx] != self.undo_stamp {
+            self.undo_seen[idx] = self.undo_stamp;
+            self.undo_saved.push((
+                idx,
+                Arc::clone(&self.tiles[idx]),
+                self.descriptors[idx].generation,
+            ));
+        }
     }
 
     /// Commits an incremental [`TileUndoDelta`] recording ONLY tiles whose `Arc<TileData>`
     /// pointer changed since [`Self::begin_undo_checkpoint`].
     /// Returns the number of changed tiles (or `0` if nothing changed).
     pub fn commit_undo_delta(&mut self, label: &str) -> usize {
-        let Some(prev_tiles) = self.undo_checkpoint.take() else {
+        if !self.undo_active {
             return 0;
-        };
-        let prev_gens = core::mem::take(&mut self.undo_checkpoint_gens);
+        }
+        self.undo_active = false;
+        if self.undo_saved.is_empty() {
+            return 0;
+        }
 
-        let mut entries = Vec::new();
+        let mut saved = core::mem::take(&mut self.undo_saved);
+        saved.sort_unstable_by_key(|&(idx, _, _)| idx);
+
+        let mut entries = Vec::with_capacity(saved.len());
         let mut changed_mask = DirtyTileBitmask::new(self.tiles_x, self.tiles_y);
 
-        for (idx, (old_tile, new_tile)) in prev_tiles.iter().zip(self.tiles.iter()).enumerate() {
-            if !Arc::ptr_eq(old_tile, new_tile) {
-                let old_generation = prev_gens.get(idx).copied().unwrap_or(1);
+        for (idx, old_tile, old_generation) in saved.drain(..) {
+            let new_tile = &self.tiles[idx];
+            if !Arc::ptr_eq(&old_tile, new_tile) {
                 let new_generation = self.descriptors[idx].generation;
                 entries.push(TileCowEntry {
                     tile_index: idx as u32,
-                    old_tile: Arc::clone(old_tile),
+                    old_tile,
                     new_tile: Arc::clone(new_tile),
                     old_generation,
                     new_generation,
@@ -1831,6 +2032,7 @@ impl CanvasTileArena {
                 changed_mask.mark_index(idx);
             }
         }
+        self.undo_saved = saved;
 
         if entries.is_empty() {
             return 0;
@@ -1851,7 +2053,7 @@ impl CanvasTileArena {
             dirty_rect,
             entries,
         };
-        self.undo_bytes += delta.byte_size();
+        self.undo_bytes = self.undo_bytes.saturating_add(delta.byte_size());
         self.undo_stack.push_back(delta);
         self.evict_undo_over_budget();
         count
@@ -1866,10 +2068,12 @@ impl CanvasTileArena {
         for entry in &delta.entries {
             let idx = entry.tile_index as usize;
             if idx < self.tiles.len() {
+                self.record_undo_tile(idx);
                 self.tiles[idx] = Arc::clone(&entry.old_tile);
                 self.epoch = self.epoch.wrapping_add(1).max(1);
                 self.refresh_descriptor_with_gen(idx, entry.old_generation);
                 self.scanout_dirty_mask.mark_index(idx);
+                self.save_dirty_mask.mark_index(idx);
                 restored.mark_index(idx);
             }
         }
@@ -1886,10 +2090,12 @@ impl CanvasTileArena {
         for entry in &delta.entries {
             let idx = entry.tile_index as usize;
             if idx < self.tiles.len() {
+                self.record_undo_tile(idx);
                 self.tiles[idx] = Arc::clone(&entry.new_tile);
                 self.epoch = self.epoch.wrapping_add(1).max(1);
                 self.refresh_descriptor_with_gen(idx, entry.new_generation);
                 self.scanout_dirty_mask.mark_index(idx);
+                self.save_dirty_mask.mark_index(idx);
                 restored.mark_index(idx);
             }
         }
@@ -1939,35 +2145,40 @@ impl CanvasTileArena {
     pub fn reset_save_baseline(&mut self) {
         self.saved_epoch = self.epoch;
         self.saved_tiles = self.tiles.clone();
+        self.save_dirty_mask.clear_all();
     }
 
     /// Builds an incremental [`CowSaveDelta`] containing ONLY tiles whose content
     /// changed since the previous save checkpoint, and advances the saved baseline.
     pub fn commit_save_delta(&mut self) -> CowSaveDelta {
         let mut entries = Vec::new();
-        for (idx, desc) in self.descriptors.iter().enumerate() {
-            let cur = &self.tiles[idx];
-            let prev = &self.saved_tiles[idx];
-            if Arc::ptr_eq(cur, prev) || cur.pixels() == prev.pixels() {
-                continue;
+        if self.save_dirty_mask.any_dirty() {
+            for (idx, _, _) in self.save_dirty_mask.iter_dirty() {
+                let cur = &self.tiles[idx];
+                let prev = &self.saved_tiles[idx];
+                if Arc::ptr_eq(cur, prev) || cur.pixels() == prev.pixels() {
+                    continue;
+                }
+                let desc = &self.descriptors[idx];
+                entries.push(TileSaveEntry {
+                    tile_index: desc.tile_index,
+                    tile_x: desc.tile_x,
+                    tile_y: desc.tile_y,
+                    width: desc.width,
+                    height: desc.height,
+                    content_hash: desc.content_hash,
+                    tile_crc32: desc.crc32,
+                    tile: Arc::clone(cur),
+                });
             }
-            entries.push(TileSaveEntry {
-                tile_index: desc.tile_index,
-                tile_x: desc.tile_x,
-                tile_y: desc.tile_y,
-                width: desc.width,
-                height: desc.height,
-                content_hash: desc.content_hash,
-                tile_crc32: desc.crc32,
-                tile: Arc::clone(cur),
-            });
+            self.save_dirty_mask.clear_all();
         }
 
         let base_epoch = self.saved_epoch;
         let target_epoch = if entries.is_empty() {
             base_epoch
         } else {
-            self.epoch = self.epoch.wrapping_add(1).max(self.saved_epoch + 1);
+            self.epoch = self.epoch.wrapping_add(1).max(self.saved_epoch.saturating_add(1));
             self.epoch
         };
 
@@ -2028,17 +2239,31 @@ impl CanvasTileArena {
             });
         }
 
+        // Validate all entries up front so errors leave the arena unchanged (atomic).
+        for entry in &delta.entries {
+            let tx = entry.tile_x as usize;
+            let ty = entry.tile_y as usize;
+            let idx = entry.tile_index as usize;
+            if tx >= self.tiles_x
+                || ty >= self.tiles_y
+                || idx != ty * self.tiles_x + tx
+                || idx >= self.tiles.len()
+            {
+                return Err(ArenaError::TileOutOfBounds { tx, ty });
+            }
+            let desc = &self.descriptors[idx];
+            if entry.width != desc.width || entry.height != desc.height {
+                return Err(ArenaError::CorruptDelta("tile entry dimensions mismatch arena"));
+            }
+        }
+
         let mut changed = DirtyTileBitmask::new(self.tiles_x, self.tiles_y);
         for entry in &delta.entries {
             let idx = entry.tile_index as usize;
-            if idx >= self.tiles.len() {
-                return Err(ArenaError::TileOutOfBounds {
-                    tx: entry.tile_x as usize,
-                    ty: entry.tile_y as usize,
-                });
-            }
+            self.record_undo_tile(idx);
             self.tiles[idx] = Arc::clone(&entry.tile);
             self.saved_tiles[idx] = Arc::clone(&entry.tile);
+            self.save_dirty_mask.clear_index(idx);
             self.refresh_descriptor(idx, false);
             self.scanout_dirty_mask.mark_index(idx);
             changed.mark_index(idx);
@@ -2092,10 +2317,33 @@ fn compute_valid_tile_crc32(pixels: &[u32], width: usize, height: usize) -> u32 
     if width == TILE_DIM && height * TILE_DIM <= pixels.len() {
         return crc32_pixels_le(&pixels[..height * TILE_DIM]);
     }
+    const CHUNK_U32: usize = 512; // 2 KiB engages crc32fast's 3-way hardware CRC loop
     let mut hasher = crc32fast::Hasher::new();
+    let mut buf = [0u8; CHUNK_U32 * 4];
+    let mut filled = 0usize;
+    let row_bytes = width * 4;
     for ly in 0..height {
         let row_start = ly * TILE_DIM;
-        crc32_update_pixels_le(&mut hasher, &pixels[row_start..row_start + width]);
+        let row = &pixels[row_start..row_start + width];
+        if row_bytes > buf.len() {
+            if filled > 0 {
+                hasher.update(&buf[..filled]);
+                filled = 0;
+            }
+            crc32_update_pixels_le(&mut hasher, row);
+            continue;
+        }
+        if filled + row_bytes > buf.len() {
+            hasher.update(&buf[..filled]);
+            filled = 0;
+        }
+        for (dst, &p) in buf[filled..filled + row_bytes].chunks_exact_mut(4).zip(row.iter()) {
+            dst.copy_from_slice(&p.to_le_bytes());
+        }
+        filled += row_bytes;
+    }
+    if filled > 0 {
+        hasher.update(&buf[..filled]);
     }
     hasher.finalize()
 }
@@ -2114,16 +2362,30 @@ fn compute_valid_tile_hash(pixels: &[u32], width: usize, height: usize) -> u64 {
 
 fn is_tile_opaque(pixels: &[u32], width: usize, height: usize) -> bool {
     if width == TILE_DIM && height * TILE_DIM <= pixels.len() {
-        return pixels[..height * TILE_DIM]
-            .iter()
-            .all(|&p| (p >> 24) == 0xFF);
+        let valid = &pixels[..height * TILE_DIM];
+        let mut chunks = valid.chunks_exact(64);
+        for chunk in &mut chunks {
+            let mut acc = u32::MAX;
+            for &p in chunk {
+                acc &= p;
+            }
+            if (acc >> 24) != 0xFF {
+                return false;
+            }
+        }
+        let mut acc = u32::MAX;
+        for &p in chunks.remainder() {
+            acc &= p;
+        }
+        return (acc >> 24) == 0xFF;
     }
     for ly in 0..height {
         let row_start = ly * TILE_DIM;
-        if !pixels[row_start..row_start + width]
-            .iter()
-            .all(|&p| (p >> 24) == 0xFF)
-        {
+        let mut acc = u32::MAX;
+        for &p in &pixels[row_start..row_start + width] {
+            acc &= p;
+        }
+        if (acc >> 24) != 0xFF {
             return false;
         }
     }
