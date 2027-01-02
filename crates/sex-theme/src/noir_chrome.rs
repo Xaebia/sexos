@@ -10,8 +10,6 @@
 //! can switch to these where they fit (metrics match Linen's sidebar: 28 px rows,
 //! 16 px icons, 16 px indent, Geist Medium 13 px).
 
-use alloc::collections::btree_map::Entry;
-use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -32,10 +30,21 @@ pub struct Rect { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
 impl Rect {
     pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Rect { Rect { x, y, w, h } }
     pub const EMPTY: Rect = Rect { x: 0, y: 0, w: 0, h: 0 };
-    pub fn contains(&self, x: i32, y: i32) -> bool { x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h }
-    pub fn right(&self) -> i32 { self.x + self.w }
-    pub fn bottom(&self) -> i32 { self.y + self.h }
-    pub fn inset(&self, dx: i32, dy: i32) -> Rect { Rect { x: self.x + dx, y: self.y + dy, w: (self.w - 2 * dx).max(0), h: (self.h - 2 * dy).max(0) } }
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        self.w > 0
+            && self.h > 0
+            && (x as i64) >= (self.x as i64)
+            && (y as i64) >= (self.y as i64)
+            && (x as i64) < (self.x as i64) + (self.w as i64)
+            && (y as i64) < (self.y as i64) + (self.h as i64)
+    }
+    pub fn right(&self) -> i32 { self.x.saturating_add(self.w) }
+    pub fn bottom(&self) -> i32 { self.y.saturating_add(self.h) }
+    pub fn inset(&self, dx: i32, dy: i32) -> Rect {
+        let w = ((self.w as i64) - 2 * (dx as i64)).clamp(0, i32::MAX as i64) as i32;
+        let h = ((self.h as i64) - 2 * (dy as i64)).clamp(0, i32::MAX as i64) as i32;
+        Rect { x: self.x.saturating_add(dx), y: self.y.saturating_add(dy), w, h }
+    }
     pub fn is_empty(&self) -> bool { self.w <= 0 || self.h <= 0 }
 }
 
@@ -43,22 +52,29 @@ impl Rect {
 pub struct Canvas<'a> { pub px: &'a mut [u32], pub w: usize, pub h: usize }
 
 impl<'a> Canvas<'a> {
-    pub fn new(px: &'a mut [u32], w: usize, h: usize) -> Option<Canvas<'a>> { (px.len() >= w * h).then_some(Canvas { px, w, h }) }
+    pub fn new(px: &'a mut [u32], w: usize, h: usize) -> Option<Canvas<'a>> {
+        w.checked_mul(h).filter(|&n| px.len() >= n).map(|_| Canvas { px, w, h })
+    }
+    #[inline]
+    fn clip(&self, r: Rect) -> Option<(usize, usize, usize, usize)> {
+        if r.w <= 0 || r.h <= 0 || self.w == 0 || self.h == 0 {
+            return None;
+        }
+        let max_w = self.w.min(i64::MAX as usize) as i64;
+        let max_h = self.h.min(i64::MAX as usize) as i64;
+        let x0 = (r.x as i64).clamp(0, max_w) as usize;
+        let x1 = ((r.x as i64) + (r.w as i64)).clamp(0, max_w) as usize;
+        let y0 = (r.y as i64).clamp(0, max_h) as usize;
+        let y1 = ((r.y as i64) + (r.h as i64)).clamp(0, max_h) as usize;
+        (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
+    }
     pub fn fill(&mut self, r: Rect, c: u32) {
-        let x0 = r.x.clamp(0, self.w as i32) as usize;
-        let x1 = r.right().clamp(0, self.w as i32) as usize;
-        let y0 = r.y.clamp(0, self.h as i32) as usize;
-        let y1 = r.bottom().clamp(0, self.h as i32) as usize;
-        if x0 >= x1 { return; }
+        let Some((x0, y0, x1, y1)) = self.clip(r) else { return };
         for y in y0..y1 { self.px[y * self.w + x0..y * self.w + x1].fill(c); }
     }
     /// `c` at `alpha` (of 255) over what is there.
     pub fn tint(&mut self, r: Rect, c: u32, alpha: u8) {
-        let x0 = r.x.clamp(0, self.w as i32) as usize;
-        let x1 = r.right().clamp(0, self.w as i32) as usize;
-        let y0 = r.y.clamp(0, self.h as i32) as usize;
-        let y1 = r.bottom().clamp(0, self.h as i32) as usize;
-        if x0 >= x1 || y0 >= y1 { return; }
+        let Some((x0, y0, x1, y1)) = self.clip(r) else { return };
         if alpha == 0 {
             for y in y0..y1 {
                 for p in &mut self.px[y * self.w + x0..y * self.w + x1] { *p &= 0x00FF_FFFF; }
@@ -92,11 +108,104 @@ impl Face {
 
 const MAX_GLYPH: usize = 48;
 
+/// SplitMix64 avalanche mixer for O(1) open-addressed cache probing.
+#[inline]
+const fn mix_hash64(mut k: u64) -> usize {
+    k = (k ^ (k >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    k = (k ^ (k >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (k ^ (k >> 31)) as usize
+}
+
+/// Compact `#![no_std]` + `alloc` open-addressed hash cache (O(1) lookup, zero `unsafe`).
+struct FlatCache<K, V> {
+    slots: Vec<Option<(K, V)>>,
+    len: usize,
+    max_entries: usize,
+}
+
+impl<K: Copy + Eq, V> FlatCache<K, V> {
+    fn new(max_entries: usize) -> Self {
+        Self { slots: Vec::new(), len: 0, max_entries }
+    }
+
+    #[inline]
+    fn find(&self, key: K, hash: usize) -> Option<usize> {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut idx = hash & mask;
+        loop {
+            match &self.slots[idx] {
+                Some((k, _)) if *k == key => return Some(idx),
+                None => return None,
+                Some(_) => idx = (idx + 1) & mask,
+            }
+        }
+    }
+
+    fn grow(&mut self, hash_fn: fn(K) -> usize) {
+        let new_cap = (self.slots.len() * 2).max(64);
+        let mut next: Vec<Option<(K, V)>> = Vec::with_capacity(new_cap);
+        next.resize_with(new_cap, || None);
+        let mask = new_cap - 1;
+        for entry in self.slots.drain(..) {
+            if let Some((k, v)) = entry {
+                let mut idx = hash_fn(k) & mask;
+                while next[idx].is_some() {
+                    idx = (idx + 1) & mask;
+                }
+                next[idx] = Some((k, v));
+            }
+        }
+        self.slots = next;
+    }
+
+    fn insert(&mut self, key: K, val: V, hash_fn: fn(K) -> usize) -> usize {
+        if self.len > self.max_entries {
+            for s in &mut self.slots {
+                *s = None;
+            }
+            self.len = 0;
+        }
+        if (self.len + 1) * 2 > self.slots.len() {
+            self.grow(hash_fn);
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = hash_fn(key) & mask;
+        loop {
+            match &self.slots[idx] {
+                Some((k, _)) if *k == key => {
+                    self.slots[idx] = Some((key, val));
+                    return idx;
+                }
+                None => {
+                    self.slots[idx] = Some((key, val));
+                    self.len += 1;
+                    return idx;
+                }
+                Some(_) => idx = (idx + 1) & mask,
+            }
+        }
+    }
+}
+
+#[inline]
+fn hash_glyph_key(k: u64) -> usize {
+    mix_hash64(k)
+}
+
+#[inline]
+fn hash_icon_key(k: (u64, usize, u32)) -> usize {
+    mix_hash64(k.0 ^ (k.1 as u64).rotate_left(17) ^ ((k.2 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+}
+
 /// Text and icons, with every glyph and icon rasterised once and kept.
 pub struct Ink {
     fonts: [Option<Font<'static>>; 4],
-    glyphs: BTreeMap<u64, Vec<u8>>,
-    icons: BTreeMap<(u64, u32), Vec<u32>>,
+    glyphs: FlatCache<u64, Vec<u8>>,
+    icons: FlatCache<(u64, usize, u32), Vec<u32>>,
     acc: Vec<i32>,
 }
 
@@ -107,8 +216,8 @@ impl Ink {
         let f = |w| sex_font::resolve_font(false, w, false);
         Ink {
             fonts: [f(Weight::Regular), f(Weight::Medium), f(Weight::SemiBold), sex_font::resolve_font(true, Weight::Regular, false)],
-            glyphs: BTreeMap::new(),
-            icons: BTreeMap::new(),
+            glyphs: FlatCache::new(6000),
+            icons: FlatCache::new(512),
             acc: vec![0; scratch_len(MAX_GLYPH, MAX_GLYPH)],
         }
     }
@@ -140,62 +249,62 @@ impl Ink {
     /// Draws `text` with its top-left at (x, y), clipped to `max_w`; returns where it ended.
     #[allow(clippy::too_many_arguments)]
     pub fn text(&mut self, c: &mut Canvas, x: i32, y: i32, max_w: i32, px: i32, face: Face, color: u32, text: &str) -> i32 {
-        if max_w <= 2 || text.is_empty() { return x; }
+        if max_w <= 2 || text.is_empty() || c.w == 0 || c.h == 0 { return x; }
         let fi = face.index();
         let Some(font) = self.fonts[fi].as_ref().or(self.fonts[0].as_ref()) else { return x };
         let px_size = px.clamp(6, 40) as usize;
         let size = (px_size * 64) as u32;
         let asc = font.ascender(size);
         let line_h = self.line_height(face, px) as usize;
-        let limit = (x + max_w).min(c.w as i32);
+        let cw64 = c.w.min(i32::MAX as usize) as i64;
+        let ch64 = c.h.min(i32::MAX as usize) as i64;
+        let limit = ((x as i64) + (max_w as i64)).min(cw64);
         let pad = 2usize;
         let render = Render::ui_for(color);
         let k = contrast_for(color);
-        let mut pen = x * FX;
+        let mut pen = (x as i64) * (FX as i64);
         let mut prev = None;
         let font = self.fonts[fi].as_ref().or(self.fonts[0].as_ref()).unwrap();
         let bold = face == Face::SemiBold;
+        let y64 = y as i64;
+        let r0 = (-y64).clamp(0, line_h as i64) as usize;
+        let r1 = (ch64 - y64).clamp(0, line_h as i64) as usize;
+        let min_px = (x as i64).max(0);
         for ch in text.chars() {
-            if pen / FX >= limit - 1 { break; }
-            let Some((f, id, n)) = sex_font::stack::pick(font, ch, bold) else { pen += (px / 2) * FX; prev = None; continue };
-            if let Some((pn, p)) = prev { if pn == n { pen += f.kerning(p, id, size); } }
-            let adv = f.advance(id, size);
-            if (pen + adv) / FX > limit + 1 && pen > x * FX { break; }
+            if pen / (FX as i64) >= limit - 1 { break; }
+            let Some((f, id, n)) = sex_font::stack::pick(font, ch, bold) else { pen += ((px / 2) as i64) * (FX as i64); prev = None; continue };
+            if let Some((pn, p)) = prev { if pn == n { pen += f.kerning(p, id, size) as i64; } }
+            let adv = f.advance(id, size) as i64;
+            if (pen + adv) / (FX as i64) > limit + 1 && pen > (x as i64) * (FX as i64) { break; }
             if ch != ' ' {
-                let gx0 = (pen / FX) - pad as i32;
-                let gw = ((adv / FX).max(1) as usize + 2 * pad + 2).min(MAX_GLYPH);
-                let frac = (pen - (pen / FX) * FX).clamp(0, FX - 1);
+                let gx0 = (pen / (FX as i64)) - pad as i64;
+                let gw = ((adv / (FX as i64)).max(1) as usize + 2 * pad + 2).min(MAX_GLYPH);
+                let frac = (pen - (pen / (FX as i64)) * (FX as i64)).clamp(0, (FX - 1) as i64) as i32;
                 let phase = ((frac * 4) / FX).clamp(0, 3) as u64;
                 let sub = (phase as i32 * FX / 4) + pad as i32 * FX;
                 let key = (fi as u64) << 60 | (render.darken as u64) << 59 | (ch as u64 & 0x1f_ffff) << 32 | (px_size as u64) << 16 | phase << 8 | gw as u64;
-                if self.glyphs.len() > 6000 && !self.glyphs.contains_key(&key) {
-                    self.glyphs.clear();
-                }
-                let cov = match self.glyphs.entry(key) {
-                    Entry::Occupied(e) => e.into_mut(),
-                    Entry::Vacant(e) => {
-                        let mut out = vec![0u8; gw * line_h];
-                        self.acc.fill(0);
-                        if !f.draw_rendered(id, size, sub, asc + FX, gw, line_h, &mut self.acc, &mut out, Synthetic::NONE, render) {
-                            out.fill(0);
-                        }
-                        e.insert(out)
+                let slot = if let Some(idx) = self.glyphs.find(key, hash_glyph_key(key)) {
+                    idx
+                } else {
+                    let mut out = vec![0u8; gw * line_h];
+                    self.acc.fill(0);
+                    if !f.draw_rendered(id, size, sub, asc + FX, gw, line_h, &mut self.acc, &mut out, Synthetic::NONE, render) {
+                        out.fill(0);
                     }
+                    self.glyphs.insert(key, out, hash_glyph_key)
                 };
-                let r0 = (-y).max(0) as usize;
-                let r1 = (c.h as i32 - y).clamp(0, line_h as i32) as usize;
-                let min_px = x.max(0);
-                let c0 = (min_px - gx0).max(0) as usize;
-                let c1 = (limit - gx0).clamp(0, gw as i32) as usize;
+                let cov = &self.glyphs.slots[slot].as_ref().unwrap().1;
+                let c0 = (min_px - gx0).clamp(0, gw as i64) as usize;
+                let c1 = (limit - gx0).clamp(0, gw as i64) as usize;
                 if r0 < r1 && c0 < c1 {
+                    let dst_x0 = (gx0 + c0 as i64) as usize;
+                    let span_w = c1 - c0;
                     for row in r0..r1 {
-                        let off = (y + row as i32) as usize * c.w;
-                        let grow = row * gw;
-                        for col in c0..c1 {
-                            let a = cov[grow + col];
+                        let off = (y64 + row as i64) as usize * c.w + dst_x0;
+                        let grow = row * gw + c0;
+                        for (dst, &a) in c.px[off..off + span_w].iter_mut().zip(&cov[grow..grow + span_w]) {
                             if a == 0 { continue; }
-                            let i = off + (gx0 + col as i32) as usize;
-                            c.px[i] = blend_with(color, c.px[i], a, k) & 0x00FF_FFFF;
+                            *dst = blend_with(color, *dst, a, k) & 0x00FF_FFFF;
                         }
                     }
                 }
@@ -203,7 +312,7 @@ impl Ink {
             pen += adv;
             prev = Some((n, id));
         }
-        (pen + FX - 1) / FX
+        ((pen + (FX as i64) - 1) / (FX as i64)).clamp(i32::MIN as i64, i32::MAX as i64) as i32
     }
 
     /// Like [`Ink::text`], but ends in "…" when it does not fit.
@@ -328,40 +437,48 @@ impl Ink {
     /// `side` pixels square, top-left at (x, y). `false` when the icon is unknown.
     #[allow(clippy::too_many_arguments)]
     pub fn icon(&mut self, c: &mut Canvas, kind: sex_icons::Kind, name: &str, x: i32, y: i32, side: usize, color: u32) -> bool {
+        let Some(area) = side.checked_mul(side) else { return false };
+        if side == 0 { return false; }
         let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for b in name.bytes().chain([kind as u8, side as u8]) { h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3); }
-        let key = (h, color);
-        if self.icons.len() > 512 && !self.icons.contains_key(&key) {
-            self.icons.clear();
-        }
-        let img = match self.icons.entry(key) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => {
-                let (acc_len, mask_len) = sex_icons::scratch(side);
-                let mut acc = vec![0i32; acc_len];
-                let mut mask = vec![0u8; mask_len];
-                let mut out = vec![0u32; side * side];
-                let pal = sex_icons::Palette::with_ink(color);
-                if !sex_icons::draw(kind, name, side, &pal, &mut acc, &mut mask, &mut out) {
-                    return false;
-                }
-                e.insert(out)
+        for b in name.bytes().chain([kind as u8]) { h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3); }
+        let key = (h, side, color);
+        let slot = if let Some(idx) = self.icons.find(key, hash_icon_key(key)) {
+            idx
+        } else {
+            let (acc_len, mask_len) = sex_icons::scratch(side);
+            let mut acc = vec![0i32; acc_len];
+            let mut mask = vec![0u8; mask_len];
+            let mut out = vec![0u32; area];
+            let pal = sex_icons::Palette::with_ink(color);
+            if !sex_icons::draw(kind, name, side, &pal, &mut acc, &mut mask, &mut out) {
+                return false;
             }
+            self.icons.insert(key, out, hash_icon_key)
         };
-        let r0 = (-y).max(0) as usize;
-        let r1 = (c.h as i32 - y).clamp(0, side as i32) as usize;
-        let c0 = (-x).max(0) as usize;
-        let c1 = (c.w as i32 - x).clamp(0, side as i32) as usize;
+        let img = &self.icons.slots[slot].as_ref().unwrap().1;
+        let x64 = x as i64;
+        let y64 = y as i64;
+        let cw64 = c.w.min(i64::MAX as usize) as i64;
+        let ch64 = c.h.min(i64::MAX as usize) as i64;
+        let s64 = side.min(i64::MAX as usize) as i64;
+        let r0 = (-y64).clamp(0, s64) as usize;
+        let r1 = (ch64 - y64).clamp(0, s64) as usize;
+        let c0 = (-x64).clamp(0, s64) as usize;
+        let c1 = (cw64 - x64).clamp(0, s64) as usize;
         if r0 < r1 && c0 < c1 {
+            let dst_x0 = (x64 + c0 as i64) as usize;
+            let span_w = c1 - c0;
             for row in r0..r1 {
-                let off = (y + row as i32) as usize * c.w;
-                let irow = row * side;
-                for col in c0..c1 {
-                    let s = img[irow + col];
+                let off = (y64 + row as i64) as usize * c.w + dst_x0;
+                let irow = row * side + c0;
+                for (dst, &s) in c.px[off..off + span_w].iter_mut().zip(&img[irow..irow + span_w]) {
                     let a = (s >> 24) as u8;
                     if a == 0 { continue; }
-                    let i = off + (x + col as i32) as usize;
-                    c.px[i] = mix_rgb(c.px[i], s & 0xFF_FFFF, a);
+                    if a == 255 {
+                        *dst = s & 0xFF_FFFF;
+                    } else {
+                        *dst = mix_rgb(*dst, s & 0xFF_FFFF, a);
+                    }
                 }
             }
         }
@@ -489,7 +606,10 @@ pub fn text_field(c: &mut Canvas, ink: &mut Ink, pal: &CandyPalette, r: Rect, ic
         ink.label(c, inner, 0, 13, Face::Regular, pal.text_disabled, placeholder);
     } else {
         // Keep the caret in view: drop leading characters until it fits (single O(N) pass).
-        let at = caret.unwrap_or(text.len()).min(text.len());
+        let mut at = caret.unwrap_or(text.len()).min(text.len());
+        while at > 0 && !text.is_char_boundary(at) {
+            at -= 1;
+        }
         let (start, caret_w) = ink.fit_suffix_start(Face::Regular, 13, &text[..at], inner.w - 4);
         ink.label(c, inner, 0, 13, Face::Regular, pal.text, &text[start..]);
         if caret.is_some() {
@@ -573,9 +693,9 @@ pub fn menu(c: &mut Canvas, ink: &mut Ink, pal: &CandyPalette, r: Rect, items: &
 /// returns the thumb (empty when everything fits).
 pub fn scrollbar(c: &mut Canvas, pal: &CandyPalette, track: Rect, total: usize, visible: usize, first: usize, hover: bool) -> Rect {
     if total <= visible || track.h < 20 { return Rect::EMPTY; }
-    let th = ((track.h as i64 * visible as i64 / total as i64) as i32).max(28).min(track.h);
-    let span = (total - visible) as i64;
-    let ty = track.y + ((track.h - th) as i64 * first.min(total - visible) as i64 / span.max(1)) as i32;
+    let th = ((track.h as u128 * visible as u128 / total as u128) as i32).max(28).min(track.h);
+    let span = (total - visible) as u128;
+    let ty = track.y.saturating_add((((track.h - th) as u128 * first.min(total - visible) as u128) / span.max(1)) as i32);
     let w = if hover { 8 } else { 6 };
     let thumb = Rect::new(track.right() - w - 2, ty, w, th);
     if hover { c.tint(track, pal.text, 10); }

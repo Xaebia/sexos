@@ -6,7 +6,7 @@
 //! Gossip, etc.) shares the exact same smooth anti-aliased rounded Candy Lavender
 //! chrome as SilkBar and SexDisplay.
 
-use crate::noir_ui::isqrt_u32;
+use crate::noir_ui::{isqrt_u32, isqrt_u64};
 use crate::{noir as nr, Mode, NoirAccent};
 
 /// Strip alpha channel to `0x00RRGGBB` used by native pixel-buffer windows.
@@ -55,6 +55,27 @@ pub(crate) fn blend_const_rgb_span(dst: &mut [u32], color: u32, alpha: u8) {
         let g = ((a >> 8) & 0xFF) * inv + g_add;
         let g = (g + (g >> 8)) & 0x0000_FF00;
         *p = rb | g;
+    }
+}
+
+/// Exact division-free `(d * 255) / denom` using a 48-bit reciprocal for `1 <= denom <= 1_000_000`,
+/// with overflow-free `u64` fallback for extreme heights.
+#[inline]
+pub(crate) const fn gradient_t_u8(d: u64, denom: u64, recip: u64) -> u8 {
+    let v = if recip != 0 {
+        ((d * 255) * recip) >> 48
+    } else {
+        (d * 255) / denom
+    };
+    if v > 255 { 255 } else { v as u8 }
+}
+
+#[inline]
+pub(crate) const fn gradient_recip(denom: u64) -> u64 {
+    if denom > 0 && denom <= 1_000_000 {
+        ((1u64 << 48) + denom - 1) / denom
+    } else {
+        0
     }
 }
 
@@ -393,14 +414,21 @@ pub(crate) fn clip_rect(
     if w <= 0 || h <= 0 || stride == 0 || buf_h == 0 {
         return None;
     }
+    let max_x = stride.min(i32::MAX as usize) as i32;
+    let max_y = buf_h.min(i32::MAX as usize) as i32;
     let x0 = x.max(0);
     let y0 = y.max(0);
-    let x1 = x.saturating_add(w).min(stride as i32);
-    let y1 = y.saturating_add(h).min(buf_h as i32);
+    let x1 = ((x as i64) + (w as i64)).clamp(0, max_x as i64) as i32;
+    let y1 = ((y as i64) + (h as i64)).clamp(0, max_y as i64) as i32;
     if x0 >= x1 || y0 >= y1 {
         return None;
     }
     Some((x0, y0, x1, y1))
+}
+
+#[inline]
+fn buf_large_enough(buf: &[u32], stride: usize, buf_h: usize) -> bool {
+    stride.checked_mul(buf_h).is_some_and(|n| buf.len() >= n)
 }
 
 /// Fills an anti-aliased rounded rectangle with a solid `color` (`0x00RRGGBB`).
@@ -418,7 +446,7 @@ pub fn fill_rounded_rect(
     let Some((x0, y0, x1, y1)) = clip_rect(x, y, w, h, stride, buf_h) else {
         return;
     };
-    if buf.len() < stride.saturating_mul(buf_h) {
+    if !buf_large_enough(buf, stride, buf_h) {
         return;
     }
     let r = radius.clamp(0, w.min(h) / 2);
@@ -431,51 +459,80 @@ pub fn fill_rounded_rect(
         return;
     }
 
-    let r2 = r * 2;
-    let outer = r2 * r2;
+    let x64 = x as i64;
+    let y64 = y as i64;
+    let w64 = w as i64;
+    let h64 = h as i64;
+    let r64 = r as i64;
+    let r2 = r64 * 2;
+    let outer = (r2 * r2) as u64;
     let aa = (r2 - 2).max(0);
-    let inner_aa = aa * aa;
-    let den = (outer - inner_aa).max(1) as u64;
+    let inner_aa = (aa * aa) as u64;
+    let den = outer.saturating_sub(inner_aa).max(1);
     // Exact reciprocal multiplier for `(num * 255) / den` (0-LSB exact for all `den < 2^20`).
-    let mul255 = 255u64 * (((1u64 << 48) + den - 1) / den);
-    let edge_cov = ((((outer - (r2 - 1) * (r2 - 1)) as u64 * mul255) >> 48).min(255)) as u8;
+    let use_recip = den < (1u64 << 20);
+    let mul255 = if use_recip {
+        255u64 * (((1u64 << 48) + den - 1) / den)
+    } else {
+        0
+    };
+    let cov_of = |num: u64| -> u8 {
+        let v = if use_recip {
+            (num * mul255) >> 48
+        } else {
+            (num.saturating_mul(255)) / den
+        };
+        v.min(255) as u8
+    };
+    let edge_d2 = ((r2 - 1) * (r2 - 1)) as u64;
+    let edge_cov = cov_of(outer.saturating_sub(edge_d2));
 
-    let inner_x0 = (x + r).clamp(x0, x1);
-    let inner_x1 = (x + w - r).clamp(inner_x0, x1);
-    let mid_y0 = (y + r).clamp(y0, y1);
-    let mid_y1 = (y + h - r).clamp(mid_y0, y1);
+    let x0_64 = x0 as i64;
+    let x1_64 = x1 as i64;
+    let y0_64 = y0 as i64;
+    let y1_64 = y1 as i64;
 
-    let x_left_edge = x;
-    let x_right_edge = x + w - 1;
-    let solid_mid_x0 = (x + 1).clamp(x0, x1);
-    let solid_mid_x1 = (x + w - 1).clamp(solid_mid_x0, x1);
+    let inner_x0 = (x64 + r64).clamp(x0_64, x1_64) as i32;
+    let inner_x1 = (x64 + w64 - r64).clamp(inner_x0 as i64, x1_64) as i32;
+    let mid_y0 = (y64 + r64).clamp(y0_64, y1_64) as i32;
+    let mid_y1 = (y64 + h64 - r64).clamp(mid_y0 as i64, y1_64) as i32;
 
-    let draw_corner_row = |buf: &mut [u32], py: i32, dy: i32| {
+    let x_left_edge = x64;
+    let x_right_edge = x64 + w64 - 1;
+    let solid_mid_x0 = (x64 + 1).clamp(x0_64, x1_64) as i32;
+    let solid_mid_x1 = (x64 + w64 - 1).clamp(solid_mid_x0 as i64, x1_64) as i32;
+
+    let draw_corner_row = |buf: &mut [u32], py: i32, dy: i64| {
         let row = py as usize * stride;
-        let dy2 = dy * dy;
+        let dy2 = (dy * dy) as u64;
         let outer_half = if dy2 < outer {
-            (isqrt_u32((outer - 1 - dy2) as u32) as i32 + 1) / 2
+            let rem = outer - 1 - dy2;
+            let s = if rem <= u32::MAX as u64 { isqrt_u32(rem as u32) as i64 } else { isqrt_u64(rem) as i64 };
+            (s + 1) / 2
         } else {
             0
         };
         let inner_half = if dy2 <= inner_aa {
-            (isqrt_u32((inner_aa - dy2) as u32) as i32 + 1) / 2
+            let rem = inner_aa - dy2;
+            let s = if rem <= u32::MAX as u64 { isqrt_u32(rem as u32) as i64 } else { isqrt_u64(rem) as i64 };
+            (s + 1) / 2
         } else {
             0
         };
-        let lx_outer = (x + r - outer_half).clamp(x0, inner_x0);
-        let lx_solid = (x + r - inner_half).clamp(lx_outer, inner_x0);
-        let rx_solid = (x + w - r + inner_half).clamp(inner_x1, x1);
-        let rx_outer = (x + w - r + outer_half).clamp(rx_solid, x1);
+        let lx_outer = (x64 + r64 - outer_half).clamp(x0_64, inner_x0 as i64) as i32;
+        let lx_solid = (x64 + r64 - inner_half).clamp(lx_outer as i64, inner_x0 as i64) as i32;
+        let rx_solid = (x64 + w64 - r64 + inner_half).clamp(inner_x1 as i64, x1_64) as i32;
+        let rx_outer = (x64 + w64 - r64 + outer_half).clamp(rx_solid as i64, x1_64) as i32;
 
         // Left corner AA fringe (1-2 px).
-        let mut dx = 2 * (x + r - lx_outer) - 1;
-        for px in lx_outer..lx_solid {
-            let d2 = dx * dx + dy2;
-            let cov = (((outer - d2) as u64 * mul255) >> 48) as u8;
-            if cov > 0 {
-                let idx = row + px as usize;
-                buf[idx] = mix_rgb(buf[idx], col, cov);
+        let mut dx = 2 * (x64 + r64 - lx_outer as i64) - 1;
+        for px in &mut buf[row + lx_outer as usize..row + lx_solid as usize] {
+            let d2 = (dx * dx) as u64 + dy2;
+            if d2 < outer {
+                let cov = cov_of(outer - d2);
+                if cov > 0 {
+                    *px = mix_rgb(*px, col, cov);
+                }
             }
             dx -= 2;
         }
@@ -490,13 +547,14 @@ pub fn fill_rounded_rect(
         }
 
         // Right corner AA fringe (1-2 px).
-        let mut dx = 2 * (rx_solid - (x + w - r)) + 1;
-        for px in rx_solid..rx_outer {
-            let d2 = dx * dx + dy2;
-            let cov = (((outer - d2) as u64 * mul255) >> 48) as u8;
-            if cov > 0 {
-                let idx = row + px as usize;
-                buf[idx] = mix_rgb(buf[idx], col, cov);
+        let mut dx = 2 * (rx_solid as i64 - (x64 + w64 - r64)) + 1;
+        for px in &mut buf[row + rx_solid as usize..row + rx_outer as usize] {
+            let d2 = (dx * dx) as u64 + dy2;
+            if d2 < outer {
+                let cov = cov_of(outer - d2);
+                if cov > 0 {
+                    *px = mix_rgb(*px, col, cov);
+                }
             }
             dx += 2;
         }
@@ -504,13 +562,13 @@ pub fn fill_rounded_rect(
 
     // Top corner band.
     for py in y0..mid_y0 {
-        let dy = 2 * (y + r - py) - 1;
+        let dy = 2 * (y64 + r64 - py as i64) - 1;
         draw_corner_row(buf, py, dy);
     }
 
     // Middle straight band: 1px AA outer edges + SIMD/memset solid fill interior.
-    let has_left_edge = x_left_edge >= x0 && x_left_edge < x1 && edge_cov > 0;
-    let has_right_edge = x_right_edge >= x0 && x_right_edge < x1 && edge_cov > 0;
+    let has_left_edge = x_left_edge >= x0_64 && x_left_edge < x1_64 && edge_cov > 0;
+    let has_right_edge = x_right_edge >= x0_64 && x_right_edge < x1_64 && edge_cov > 0;
     for py in mid_y0..mid_y1 {
         let row = py as usize * stride;
         if has_left_edge {
@@ -528,7 +586,7 @@ pub fn fill_rounded_rect(
 
     // Bottom corner band.
     for py in mid_y1..y1 {
-        let dy = 2 * (py - (y + h - r)) + 1;
+        let dy = 2 * (py as i64 - (y64 + h64 - r64)) + 1;
         draw_corner_row(buf, py, dy);
     }
 }
@@ -548,16 +606,26 @@ pub fn draw_candy_toolbar(
     let Some((x0, y0, x1, y1)) = clip_rect(x, y, w, h, stride, buf_h) else {
         return;
     };
-    if buf.len() < stride.saturating_mul(buf_h) {
+    if !buf_large_enough(buf, stride, buf_h) {
         return;
     }
-    let denom = (h - 1).max(1);
+    let y64 = y as i64;
+    let bot_y = y64 + (h as i64) - 1;
+    let denom = ((h as i64) - 1).max(1) as u64;
+    let recip = gradient_recip(denom);
+    let flat = pal.toolbar_top == pal.toolbar_bottom;
+    let spec_alpha = if pal.mode == Mode::Light { 150 } else { 42 };
     for py in y0..y1 {
-        let t = (((py - y) * 255) / denom).clamp(0, 255) as u8;
-        let base = mix_rgb(pal.toolbar_top, pal.toolbar_bottom, t);
-        let col = if py == y && pal.mode != Mode::HighContrast {
-            mix_rgb(base, pal.specular, if pal.mode == Mode::Light { 150 } else { 42 })
-        } else if py == y + h - 1 {
+        let py64 = py as i64;
+        let base = if flat {
+            pal.toolbar_top
+        } else {
+            let t = gradient_t_u8((py64 - y64) as u64, denom, recip);
+            mix_rgb(pal.toolbar_top, pal.toolbar_bottom, t)
+        };
+        let col = if py64 == y64 && pal.mode != Mode::HighContrast {
+            mix_rgb(base, pal.specular, spec_alpha)
+        } else if py64 == bot_y {
             pal.hairline
         } else {
             base
@@ -841,19 +909,51 @@ fn draw_rounded_gradient_rimmed(
     let Some((x0, y0, x1, y1)) = clip_rect(x, y, w, h, stride, buf_h) else {
         return;
     };
-    if buf.len() < stride.saturating_mul(buf_h) {
+    if !buf_large_enough(buf, stride, buf_h) {
         return;
     }
     let r = radius.clamp(0, w.min(h) / 2);
-    let denom = (h - 1).max(1);
-    let row_colors = |py: i32| -> (u32, u32, u32) {
-        let t = (((py - y) * 255) / denom).clamp(0, 255) as u8;
+    let x64 = x as i64;
+    let y64 = y as i64;
+    let w64 = w as i64;
+    let h64 = h as i64;
+    let bot_y = y64 + h64 - 1;
+    let denom = (h64 - 1).max(1) as u64;
+    let recip = gradient_recip(denom);
+    let flat = top_col == bot_col;
+
+    let flat_fill = top_col;
+    let flat_rim = if high_contrast {
+        rim_col
+    } else {
+        mix_rgb(flat_fill, rim_col, rim_a)
+    };
+    let flat_top = if high_contrast {
+        rim_col
+    } else if top_spec {
+        mix_rgb(flat_fill, spec_col, spec_a)
+    } else {
+        flat_rim
+    };
+
+    let row_fill_rim = |py: i32| -> (u32, u32) {
+        if flat {
+            return (flat_fill, flat_rim);
+        }
+        let t = gradient_t_u8((py as i64 - y64) as u64, denom, recip);
         let fill = mix_rgb(top_col, bot_col, t);
         let rim_px = if high_contrast {
             rim_col
         } else {
             mix_rgb(fill, rim_col, rim_a)
         };
+        (fill, rim_px)
+    };
+    let row_colors = |py: i32| -> (u32, u32, u32) {
+        if flat {
+            return (flat_fill, flat_rim, flat_top);
+        }
+        let (fill, rim_px) = row_fill_rim(py);
         let top_px = if high_contrast {
             rim_col
         } else if top_spec {
@@ -864,21 +964,29 @@ fn draw_rounded_gradient_rimmed(
         (fill, rim_px, top_px)
     };
 
+    let x0_64 = x0 as i64;
+    let x1_64 = x1 as i64;
+    let y0_64 = y0 as i64;
+    let y1_64 = y1 as i64;
+
     if r == 0 {
-        let x_left = x;
-        let x_right = x + w - 1;
-        let solid_l = (x + 1).clamp(x0, x1);
-        let solid_r = (x + w - 1).clamp(solid_l, x1);
-        let has_left = x_left >= x0 && x_left < x1;
-        let has_right = x_right >= x0 && x_right < x1;
+        let x_left = x64;
+        let x_right = x64 + w64 - 1;
+        let solid_l = (x64 + 1).clamp(x0_64, x1_64) as i32;
+        let solid_r = (x64 + w64 - 1).clamp(solid_l as i64, x1_64) as i32;
+        let has_left = x_left >= x0_64 && x_left < x1_64;
+        let has_right = x_right >= x0_64 && x_right < x1_64;
         for py in y0..y1 {
-            let (fill, rim_px, top_px) = row_colors(py);
+            let py64 = py as i64;
             let row = py as usize * stride;
-            if py == y {
+            if py64 == y64 {
+                let (_, _, top_px) = row_colors(py);
                 buf[row + x0 as usize..row + x1 as usize].fill(top_px);
-            } else if py == y + h - 1 {
+            } else if py64 == bot_y {
+                let (_, rim_px) = row_fill_rim(py);
                 buf[row + x0 as usize..row + x1 as usize].fill(rim_px);
             } else {
+                let (fill, rim_px) = row_fill_rim(py);
                 if has_left {
                     buf[row + x_left as usize] = rim_px;
                 }
@@ -893,57 +1001,83 @@ fn draw_rounded_gradient_rimmed(
         return;
     }
 
-    let r2 = r * 2;
-    let outer = r2 * r2;
+    let r64 = r as i64;
+    let r2 = r64 * 2;
+    let outer = (r2 * r2) as u64;
     let aa = (r2 - 2).max(0);
-    let inner_aa = aa * aa;
+    let inner_aa = (aa * aa) as u64;
     let rim_in = (r2 - 3).max(0);
-    let rim_in_sq = rim_in * rim_in;
-    let den = (outer - inner_aa).max(1) as u64;
-    let mul255 = 255u64 * (((1u64 << 48) + den - 1) / den);
-    let edge_cov = ((((outer - (r2 - 1) * (r2 - 1)) as u64 * mul255) >> 48).min(255)) as u8;
+    let rim_in_sq = (rim_in * rim_in) as u64;
+    let den = outer.saturating_sub(inner_aa).max(1);
+    let use_recip = den < (1u64 << 20);
+    let mul255 = if use_recip {
+        255u64 * (((1u64 << 48) + den - 1) / den)
+    } else {
+        0
+    };
+    let cov_of = |num: u64| -> u8 {
+        let v = if use_recip {
+            (num * mul255) >> 48
+        } else {
+            (num.saturating_mul(255)) / den
+        };
+        v.min(255) as u8
+    };
+    let edge_d2 = ((r2 - 1) * (r2 - 1)) as u64;
+    let edge_cov = cov_of(outer.saturating_sub(edge_d2));
 
-    let inner_x0 = (x + r).clamp(x0, x1);
-    let inner_x1 = (x + w - r).clamp(inner_x0, x1);
-    let mid_y0 = (y + r).clamp(y0, y1);
-    let mid_y1 = (y + h - r).clamp(mid_y0, y1);
+    let inner_x0 = (x64 + r64).clamp(x0_64, x1_64) as i32;
+    let inner_x1 = (x64 + w64 - r64).clamp(inner_x0 as i64, x1_64) as i32;
+    let mid_y0 = (y64 + r64).clamp(y0_64, y1_64) as i32;
+    let mid_y1 = (y64 + h64 - r64).clamp(mid_y0 as i64, y1_64) as i32;
 
-    let draw_corner_row = |buf: &mut [u32], py: i32, dy: i32, is_top_band: bool| {
-        let (fill, rim_px, top_px) = row_colors(py);
+    let draw_corner_row = |buf: &mut [u32], py: i32, dy: i64, is_top_band: bool| {
+        let (fill, rim_px, top_px) = if is_top_band {
+            row_colors(py)
+        } else {
+            let (f, rm) = row_fill_rim(py);
+            (f, rm, rm)
+        };
         let row = py as usize * stride;
-        let dy2 = dy * dy;
+        let dy2 = (dy * dy) as u64;
         let outer_half = if dy2 < outer {
-            (isqrt_u32((outer - 1 - dy2) as u32) as i32 + 1) / 2
+            let rem = outer - 1 - dy2;
+            let s = if rem <= u32::MAX as u64 { isqrt_u32(rem as u32) as i64 } else { isqrt_u64(rem) as i64 };
+            (s + 1) / 2
         } else {
             0
         };
         let rim_half = if dy2 < rim_in_sq {
-            (isqrt_u32((rim_in_sq - 1 - dy2) as u32) as i32 + 1) / 2
+            let rem = rim_in_sq - 1 - dy2;
+            let s = if rem <= u32::MAX as u64 { isqrt_u32(rem as u32) as i64 } else { isqrt_u64(rem) as i64 };
+            (s + 1) / 2
         } else {
             0
         };
-        let lx_outer = (x + r - outer_half).clamp(x0, inner_x0);
-        let lx_rim = (x + r - rim_half).clamp(lx_outer, inner_x0);
-        let rx_rim = (x + w - r + rim_half).clamp(inner_x1, x1);
-        let rx_outer = (x + w - r + outer_half).clamp(rx_rim, x1);
-        let on_top_edge = py == y;
+        let lx_outer = (x64 + r64 - outer_half).clamp(x0_64, inner_x0 as i64) as i32;
+        let lx_rim = (x64 + r64 - rim_half).clamp(lx_outer as i64, inner_x0 as i64) as i32;
+        let rx_rim = (x64 + w64 - r64 + rim_half).clamp(inner_x1 as i64, x1_64) as i32;
+        let rx_outer = (x64 + w64 - r64 + outer_half).clamp(rx_rim as i64, x1_64) as i32;
+        let py64 = py as i64;
+        let on_top_edge = py64 == y64;
 
         // Left corner rim/AA ring (2-3 px).
-        let mut dx = 2 * (x + r - lx_outer) - 1;
-        for px in lx_outer..lx_rim {
-            let d2 = dx * dx + dy2;
-            let pixel = if is_top_band && (on_top_edge || dy >= dx) {
-                top_px
-            } else {
-                rim_px
-            };
-            let idx = row + px as usize;
-            if d2 <= inner_aa {
-                buf[idx] = pixel;
-            } else {
-                let cov = (((outer - d2) as u64 * mul255) >> 48) as u8;
-                if cov > 0 {
-                    buf[idx] = mix_rgb(buf[idx], pixel, cov);
+        let mut dx = 2 * (x64 + r64 - lx_outer as i64) - 1;
+        for px in &mut buf[row + lx_outer as usize..row + lx_rim as usize] {
+            let d2 = (dx * dx) as u64 + dy2;
+            if d2 < outer {
+                let pixel = if is_top_band && (on_top_edge || dy >= dx) {
+                    top_px
+                } else {
+                    rim_px
+                };
+                if d2 <= inner_aa {
+                    *px = pixel;
+                } else {
+                    let cov = cov_of(outer - d2);
+                    if cov > 0 {
+                        *px = mix_rgb(*px, pixel, cov);
+                    }
                 }
             }
             dx -= 2;
@@ -958,7 +1092,7 @@ fn draw_rounded_gradient_rimmed(
             let span = &mut buf[row + inner_x0 as usize..row + inner_x1 as usize];
             if on_top_edge {
                 blend_const_rgb_span(span, top_px, edge_cov);
-            } else if py == y + h - 1 {
+            } else if py64 == bot_y {
                 blend_const_rgb_span(span, rim_px, edge_cov);
             } else if is_top_band {
                 span.fill(top_px);
@@ -968,21 +1102,22 @@ fn draw_rounded_gradient_rimmed(
         }
 
         // Right corner rim/AA ring (2-3 px).
-        let mut dx = 2 * (rx_rim - (x + w - r)) + 1;
-        for px in rx_rim..rx_outer {
-            let d2 = dx * dx + dy2;
-            let pixel = if is_top_band && (on_top_edge || dy >= dx) {
-                top_px
-            } else {
-                rim_px
-            };
-            let idx = row + px as usize;
-            if d2 <= inner_aa {
-                buf[idx] = pixel;
-            } else {
-                let cov = (((outer - d2) as u64 * mul255) >> 48) as u8;
-                if cov > 0 {
-                    buf[idx] = mix_rgb(buf[idx], pixel, cov);
+        let mut dx = 2 * (rx_rim as i64 - (x64 + w64 - r64)) + 1;
+        for px in &mut buf[row + rx_rim as usize..row + rx_outer as usize] {
+            let d2 = (dx * dx) as u64 + dy2;
+            if d2 < outer {
+                let pixel = if is_top_band && (on_top_edge || dy >= dx) {
+                    top_px
+                } else {
+                    rim_px
+                };
+                if d2 <= inner_aa {
+                    *px = pixel;
+                } else {
+                    let cov = cov_of(outer - d2);
+                    if cov > 0 {
+                        *px = mix_rgb(*px, pixel, cov);
+                    }
                 }
             }
             dx += 2;
@@ -991,25 +1126,25 @@ fn draw_rounded_gradient_rimmed(
 
     // Top corner band.
     for py in y0..mid_y0 {
-        let dy = 2 * (y + r - py) - 1;
+        let dy = 2 * (y64 + r64 - py as i64) - 1;
         draw_corner_row(buf, py, dy, true);
     }
 
     // Middle straight band: outer AA rim + optional 2nd rim pixel + SIMD/memset solid fill.
-    let rim_w = if r >= 2 { 2 } else { 1 };
-    let solid_l = (x + rim_w).clamp(x0, x1);
-    let solid_r = (x + w - rim_w).clamp(solid_l, x1);
-    let x_l0 = x;
-    let x_l1 = x + 1;
-    let x_r1 = x + w - 2;
-    let x_r0 = x + w - 1;
-    let has_l0 = x_l0 >= x0 && x_l0 < x1 && edge_cov > 0;
-    let has_l1 = r >= 2 && x_l1 >= x0 && x_l1 < x1;
-    let has_r1 = r >= 2 && x_r1 >= x0 && x_r1 < x1;
-    let has_r0 = x_r0 >= x0 && x_r0 < x1 && edge_cov > 0;
+    let rim_w = if r >= 2 { 2i64 } else { 1i64 };
+    let solid_l = (x64 + rim_w).clamp(x0_64, x1_64) as i32;
+    let solid_r = (x64 + w64 - rim_w).clamp(solid_l as i64, x1_64) as i32;
+    let x_l0 = x64;
+    let x_l1 = x64 + 1;
+    let x_r1 = x64 + w64 - 2;
+    let x_r0 = x64 + w64 - 1;
+    let has_l0 = x_l0 >= x0_64 && x_l0 < x1_64 && edge_cov > 0;
+    let has_l1 = r >= 2 && x_l1 >= x0_64 && x_l1 < x1_64;
+    let has_r1 = r >= 2 && x_r1 >= x0_64 && x_r1 < x1_64;
+    let has_r0 = x_r0 >= x0_64 && x_r0 < x1_64 && edge_cov > 0;
 
     for py in mid_y0..mid_y1 {
-        let (fill, rim_px, _) = row_colors(py);
+        let (fill, rim_px) = row_fill_rim(py);
         let row = py as usize * stride;
         if has_l0 {
             let idx = row + x_l0 as usize;
@@ -1032,7 +1167,7 @@ fn draw_rounded_gradient_rimmed(
 
     // Bottom corner band.
     for py in mid_y1..y1 {
-        let dy = 2 * (py - (y + h - r)) + 1;
+        let dy = 2 * (py as i64 - (y64 + h64 - r64)) + 1;
         draw_corner_row(buf, py, dy, false);
     }
 }
@@ -1054,9 +1189,13 @@ pub fn draw_candy_toggle(
     let track_style = if on { ButtonStyle::Primary } else { ButtonStyle::Normal };
     draw_candy_button(buf, stride, buf_h, x, y, w, h, r, track_style, state, pal);
     let pad = 3;
-    let thumb = (h - pad * 2).max(4);
-    let tx = if on { x + w - pad - thumb } else { x + pad };
-    let ty = y + (h - thumb) / 2;
+    let thumb = (h.saturating_sub(pad * 2)).max(4);
+    let tx = if on {
+        x.saturating_add(w).saturating_sub(pad).saturating_sub(thumb)
+    } else {
+        x.saturating_add(pad)
+    };
+    let ty = y.saturating_add((h.saturating_sub(thumb)) / 2);
     let thumb_col = if on {
         if matches!(pal.mode, Mode::HighContrast) { 0x0000_0000 } else { 0x00FF_FFFF }
     } else {
@@ -1081,8 +1220,28 @@ pub fn draw_candy_swatch(
     let r = (size / 2).max(4);
     if selected || hovered {
         let halo = if selected { pal.rim_accent } else { pal.rim };
-        fill_rounded_rect(buf, stride, buf_h, x - 2, y - 2, size + 4, size + 4, r + 2, halo);
-        fill_rounded_rect(buf, stride, buf_h, x - 1, y - 1, size + 2, size + 2, r + 1, pal.bg);
+        fill_rounded_rect(
+            buf,
+            stride,
+            buf_h,
+            x.saturating_sub(2),
+            y.saturating_sub(2),
+            size.saturating_add(4),
+            size.saturating_add(4),
+            r.saturating_add(2),
+            halo,
+        );
+        fill_rounded_rect(
+            buf,
+            stride,
+            buf_h,
+            x.saturating_sub(1),
+            y.saturating_sub(1),
+            size.saturating_add(2),
+            size.saturating_add(2),
+            r.saturating_add(1),
+            pal.bg,
+        );
     }
     let col = rgb(color);
     let rim = mix_rgb(col, pal.specular, 96);

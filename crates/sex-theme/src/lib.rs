@@ -8,6 +8,7 @@
 //!
 //! Colours are `0xAARRGGBB`; solid ones have alpha `FF`. No heap.
 #![no_std]
+#![forbid(unsafe_code)]
 
 /// Light, dark or high contrast: `appearance.theme` 0, 1 and 2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -150,33 +151,382 @@ pub struct Tokens {
 const fn solid(rgb: u32) -> u32 { 0xFF00_0000 | (rgb & 0xFF_FFFF) }
 const fn alpha(c: u32, a: u32) -> u32 { (c & 0xFF_FFFF) | a << 24 }
 
+/// Exact division-free `(x + 127) / 255` for every `x in 0..=65_025` (`0..=255 * 255`).
+///
+/// Uses `u64` intermediate arithmetic so arbitrary `u32` inputs never overflow even with
+/// `overflow-checks=on`.
+#[inline]
+pub const fn div255_round(x: u32) -> u32 {
+    let m = (x as u64) + 128;
+    ((m + (m >> 8)) >> 8) as u32
+}
+
+/// Exact branchless division-free SWAR premultiplication of a straight-alpha `0xAARRGGBB` pixel.
+///
+/// Each RGB channel `c` is scaled by `div255_round(c * a)` with zero hardware divisions,
+/// zero branches (auto-vectorizes cleanly to NEON/AVX2), and zero cross-lane carry.
+/// Exact for every `a in 0..=255` (including `a == 0 -> 0` and `a == 255 -> c`).
+#[inline]
+pub const fn premultiply_argb(c: u32) -> u32 {
+    let a = c >> 24;
+    let rb = (c & 0x00FF_00FF) * a + 0x0080_0080;
+    let rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let g = ((c >> 8) & 0xFF) * a + 128;
+    let g = (g + (g >> 8)) & 0x0000_FF00;
+    (a << 24) | rb | g
+}
+
+/// Straight-alpha Porter-Duff source-over composite of `src` over `dst` (`0xAARRGGBB`).
+///
+/// Uses the division-free SWAR fast path whenever `dst` is opaque (`0xFF......`, the
+/// common UI framebuffer case) and exact integer Porter-Duff composition otherwise.
+#[inline]
+pub const fn blend_over_argb(dst: u32, src: u32) -> u32 {
+    let sa = src >> 24;
+    if sa == 255 {
+        return src;
+    }
+    if sa == 0 {
+        return dst;
+    }
+    let da = dst >> 24;
+    if da == 255 {
+        return 0xFF00_0000 | candy_ui::mix_rgb(dst, src, sa as u8);
+    }
+    if da == 0 {
+        return src;
+    }
+    let inv_sa = 255 - sa;
+    let da_term = da * inv_sa;
+    let denom = sa * 255 + da_term;
+    let out_a = div255_round(denom);
+    let half = denom >> 1;
+    let sa255 = sa * 255;
+    let r = (((src >> 16) & 0xFF) * sa255 + ((dst >> 16) & 0xFF) * da_term + half) / denom;
+    let g = (((src >> 8) & 0xFF) * sa255 + ((dst >> 8) & 0xFF) * da_term + half) / denom;
+    let b = ((src & 0xFF) * sa255 + (dst & 0xFF) * da_term + half) / denom;
+    (out_a << 24) | (r << 16) | (g << 8) | b
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+const fn parse_hex_u32_slice(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc = 0u32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(d) = hex_nibble(bytes[i]) else {
+            return None;
+        };
+        let Some(shifted) = acc.checked_mul(16) else {
+            return None;
+        };
+        acc = shifted | d;
+        i += 1;
+    }
+    Some(acc)
+}
+
+/// Zero-allocation strict CSS / hex color parser returning `0xAARRGGBB`.
+///
+/// Accepts:
+/// - `#RGB` / `#RGBA` (4-bit shorthand expanded by `* 0x11`; CSS alpha-last converted to `0xAARRGGBB`)
+/// - `#RRGGBB` / `#RRGGBBAA` (CSS alpha-last converted to `0xAARRGGBB`)
+/// - `0xRRGGBB` / `0XRRGGBB` (opaque `0xFFRRGGBB`)
+/// - `0xAARRGGBB` / `0XAARRGGBB` (native SexOS `0xAARRGGBB`)
+/// - bare `RRGGBB` (opaque `0xFFRRGGBB`)
+///
+/// Strictly rejects empty strings, whitespace, control bytes, non-hex characters,
+/// and any byte `>= 0x7F` (including C1 controls and non-ASCII UTF-8).
+#[inline]
+pub const fn parse_hex_color(s: &str) -> Option<u32> {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    if b[0] == b'#' {
+        let hex = b.split_at(1).1;
+        match hex.len() {
+            3 => {
+                let (Some(r), Some(g), Some(bl)) = (hex_nibble(hex[0]), hex_nibble(hex[1]), hex_nibble(hex[2])) else {
+                    return None;
+                };
+                Some(0xFF00_0000 | ((r * 0x11) << 16) | ((g * 0x11) << 8) | (bl * 0x11))
+            }
+            4 => {
+                let (Some(r), Some(g), Some(bl), Some(a)) = (
+                    hex_nibble(hex[0]),
+                    hex_nibble(hex[1]),
+                    hex_nibble(hex[2]),
+                    hex_nibble(hex[3]),
+                ) else {
+                    return None;
+                };
+                Some(((a * 0x11) << 24) | ((r * 0x11) << 16) | ((g * 0x11) << 8) | (bl * 0x11))
+            }
+            6 => match parse_hex_u32_slice(hex) {
+                Some(rgb) => Some(0xFF00_0000 | rgb),
+                None => None,
+            },
+            8 => match parse_hex_u32_slice(hex) {
+                Some(rgba) => Some(((rgba & 0xFF) << 24) | (rgba >> 8)),
+                None => None,
+            },
+            _ => None,
+        }
+    } else if b.len() >= 2 && b[0] == b'0' && (b[1] == b'x' || b[1] == b'X') {
+        let hex = b.split_at(2).1;
+        match hex.len() {
+            6 => match parse_hex_u32_slice(hex) {
+                Some(rgb) => Some(0xFF00_0000 | rgb),
+                None => None,
+            },
+            8 => parse_hex_u32_slice(hex),
+            _ => None,
+        }
+    } else if b.len() == 6 {
+        match parse_hex_u32_slice(b) {
+            Some(rgb) => Some(0xFF00_0000 | rgb),
+            None => None,
+        }
+    } else {
+        None
+    }
+}
+
 /// `a` mixed toward `b` by `t` (0..1), alpha too.
+///
+/// Hardened against `NaN`, `±Inf`, and out-of-range `t` (`NaN` / `<= 0.0` returns `a`,
+/// `>= 1.0` returns `b`) so channels can never overflow or bleed into adjacent lanes.
+#[inline]
 pub fn mix(a: u32, b: u32, t: f32) -> u32 {
-    let m = |s: u32| { let (x, y) = ((a >> s) & 0xFF, (b >> s) & 0xFF); ((x as f32 + (y as f32 - x as f32) * t + 0.5) as u32) << s };
+    if !t.is_finite() {
+        return if t.is_infinite() && t.is_sign_positive() { b } else { a };
+    }
+    if t <= 0.0 || a == b {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    let m = |s: u32| {
+        let (x, y) = ((a >> s) & 0xFF, (b >> s) & 0xFF);
+        (((x as f32 + (y as f32 - x as f32) * t + 0.5) as u32).min(255)) << s
+    };
     m(24) | m(16) | m(8) | m(0)
 }
 
-/// The icon set's source, for its `tint` lines (docs/BRAND.md, App colours).
-static ICONS: &str = include_str!("../../../assets/icons/icons.txt");
+/// Compile-time source of the icon set (`tint NAME RRGGBB` lines in `assets/icons/icons.txt`).
+/// Evaluated strictly at compile time so the 65 KiB SVG art file is not embedded in `.rodata`.
+const ICONS_SRC: &str = include_str!("../../../assets/icons/icons.txt");
+
+#[inline]
+const fn is_ascii_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\x0B' | b'\x0C')
+}
+
+#[inline]
+const fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        h = (h ^ bytes[i] as u64).wrapping_mul(0x100_0000_01b3);
+        i += 1;
+    }
+    h
+}
+
+const fn slice_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn subslice(bytes: &[u8], start: usize, len: usize) -> &[u8] {
+    bytes.split_at(start).1.split_at(len).0
+}
+
+/// Finds the next valid `tint NAME HEX` line starting at `pos`.
+/// Returns `(name_start, name_len, parsed_val, next_pos)`.
+const fn next_tint_line(bytes: &[u8], mut pos: usize) -> Option<(usize, usize, u32, usize)> {
+    while pos < bytes.len() {
+        let line_start = pos;
+        let mut line_end = pos;
+        while line_end < bytes.len() && bytes[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let next_pos = if line_end < bytes.len() { line_end + 1 } else { line_end };
+        pos = next_pos;
+
+        // Token 0
+        let mut i = line_start;
+        while i < line_end && is_ascii_ws(bytes[i]) {
+            i += 1;
+        }
+        let t0_start = i;
+        while i < line_end && !is_ascii_ws(bytes[i]) {
+            i += 1;
+        }
+        if i - t0_start != 4
+            || bytes[t0_start] != b't'
+            || bytes[t0_start + 1] != b'i'
+            || bytes[t0_start + 2] != b'n'
+            || bytes[t0_start + 3] != b't'
+        {
+            continue;
+        }
+
+        // Token 1: app name
+        while i < line_end && is_ascii_ws(bytes[i]) {
+            i += 1;
+        }
+        let t1_start = i;
+        while i < line_end && !is_ascii_ws(bytes[i]) {
+            i += 1;
+        }
+        let t1_len = i - t1_start;
+        if t1_len == 0 {
+            continue;
+        }
+
+        // Token 2: hex color
+        while i < line_end && is_ascii_ws(bytes[i]) {
+            i += 1;
+        }
+        let t2_start = i;
+        while i < line_end && !is_ascii_ws(bytes[i]) {
+            i += 1;
+        }
+        let t2_len = i - t2_start;
+        if let Some(val) = parse_hex_u32_slice(subslice(bytes, t2_start, t2_len)) {
+            return Some((t1_start, t1_len, val, next_pos));
+        }
+    }
+    None
+}
+
+const fn compute_tint_stats(bytes: &[u8]) -> (usize, usize, usize) {
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    let mut name_bytes = 0usize;
+    let mut max_name = 0usize;
+    while let Some((_, nlen, _, next_pos)) = next_tint_line(bytes, pos) {
+        count += 1;
+        name_bytes += nlen;
+        if nlen > max_name {
+            max_name = nlen;
+        }
+        pos = next_pos;
+    }
+    (count, name_bytes, max_name)
+}
+
+const APP_TINT_STATS: (usize, usize, usize) = compute_tint_stats(ICONS_SRC.as_bytes());
+const APP_TINT_COUNT: usize = APP_TINT_STATS.0;
+const APP_TINT_NAME_BYTES: usize = APP_TINT_STATS.1;
+const MAX_APP_TINT_NAME_LEN: usize = APP_TINT_STATS.2;
+const APP_TINT_HASH_CAP: usize = {
+    let min_cap = if APP_TINT_COUNT * 2 < 2 { 2 } else { APP_TINT_COUNT * 2 };
+    min_cap.next_power_of_two()
+};
+
+struct AppTintTable {
+    names: [u8; APP_TINT_NAME_BYTES],
+    entries: [(usize, usize, u32); APP_TINT_COUNT],
+    index: [u16; APP_TINT_HASH_CAP],
+}
+
+const fn build_app_tint_table(bytes: &[u8]) -> AppTintTable {
+    let mut names = [0u8; APP_TINT_NAME_BYTES];
+    let mut entries = [(0usize, 0usize, 0u32); APP_TINT_COUNT];
+    let mut index = [u16::MAX; APP_TINT_HASH_CAP];
+
+    let mut pos = 0usize;
+    let mut idx = 0usize;
+    let mut name_off = 0usize;
+    let mask = APP_TINT_HASH_CAP - 1;
+
+    while let Some((nstart, nlen, val, next_pos)) = next_tint_line(bytes, pos) {
+        let mut j = 0usize;
+        while j < nlen {
+            names[name_off + j] = bytes[nstart + j];
+            j += 1;
+        }
+        entries[idx] = (name_off, nlen, val);
+
+        // Insert into compile-time open-addressed hash table (first occurrence wins).
+        let name_slice = subslice(&names, name_off, nlen);
+        let mut slot = (fnv1a_bytes(name_slice) as usize) & mask;
+        loop {
+            let existing = index[slot];
+            if existing == u16::MAX {
+                index[slot] = idx as u16;
+                break;
+            }
+            let (eoff, elen, _) = entries[existing as usize];
+            if slice_eq(subslice(&names, eoff, elen), name_slice) {
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+
+        name_off += nlen;
+        idx += 1;
+        pos = next_pos;
+    }
+
+    AppTintTable { names, entries, index }
+}
+
+static APP_TINT_TABLE: AppTintTable = build_app_tint_table(ICONS_SRC.as_bytes());
 
 /// App `name`'s own colour (`0xRRGGBB`), from its `tint NAME RRGGBB` line in
 /// assets/icons/icons.txt: its icon tile, and the accent its windows use. `None` for
 /// a program without one (it keeps the user's accent and a charcoal icon).
+#[inline]
 pub fn app_accent(name: &str) -> Option<u32> {
-    ICONS.lines().find_map(|l| {
-        let mut w = l.split_whitespace();
-        if w.next()? != "tint" || w.next()? != name { return None; }
-        u32::from_str_radix(w.next()?, 16).ok().filter(|c| *c <= 0xFF_FFFF)
-    })
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_APP_TINT_NAME_LEN {
+        return None;
+    }
+    let mask = APP_TINT_HASH_CAP - 1;
+    let mut slot = (fnv1a_bytes(bytes) as usize) & mask;
+    loop {
+        let idx = APP_TINT_TABLE.index[slot];
+        if idx == u16::MAX {
+            return None;
+        }
+        let (off, len, val) = APP_TINT_TABLE.entries[idx as usize];
+        if &APP_TINT_TABLE.names[off..off + len] == bytes {
+            return (val <= 0xFF_FFFF).then_some(val);
+        }
+        slot = (slot + 1) & mask;
+    }
 }
 
 /// Every app colour: (app name, `0xRRGGBB`), in icons.txt order.
 pub fn app_accents() -> impl Iterator<Item = (&'static str, u32)> {
-    ICONS.lines().filter_map(|l| {
-        let mut w = l.split_whitespace();
-        if w.next()? != "tint" { return None; }
-        let name = w.next()?;
-        Some((name, u32::from_str_radix(w.next()?, 16).ok()?))
+    APP_TINT_TABLE.entries.iter().map(|&(off, len, val)| {
+        let name = core::str::from_utf8(&APP_TINT_TABLE.names[off..off + len]).unwrap_or("");
+        (name, val)
     })
 }
 
@@ -262,6 +612,7 @@ pub fn luminance(c: u32) -> f32 {
 }
 
 /// WCAG contrast ratio between two colours (1..21).
+#[inline]
 pub fn contrast(a: u32, b: u32) -> f32 {
     let (x, y) = (luminance(a), luminance(b));
     (x.max(y) + 0.05) / (x.min(y) + 0.05)

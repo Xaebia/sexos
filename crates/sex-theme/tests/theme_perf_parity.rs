@@ -7,11 +7,16 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use sex_theme::candy_ui::{
-    draw_candy_button, draw_candy_panel, fill_rounded_rect, mix_rgb, rgb, ButtonState, ButtonStyle,
-    CandyPalette,
+    draw_candy_button, draw_candy_panel, draw_candy_swatch, draw_candy_toggle, draw_candy_toolbar,
+    fill_rounded_rect, mix_rgb, rgb, ButtonState, ButtonStyle, CandyPalette,
 };
-use sex_theme::noir_ui::{draw_noir_card, draw_noir_shadow};
-use sex_theme::{luminance, Mode};
+use sex_theme::noir_ui::{
+    blit_glyph_coverage, draw_noir_card, draw_noir_divider, draw_noir_shadow, segment_rect,
+};
+use sex_theme::{
+    app_accent, app_accents, blend_over_argb, contrast, div255_round, luminance, mix,
+    parse_hex_color, premultiply_argb, Mode,
+};
 
 // ---- Scalar reference oracles (pre-optimization formulas) ------------------
 
@@ -806,4 +811,382 @@ fn release_black_box_micro_bench_comparison() {
         bt_ref, bt_opt, bt_ref / bt_opt,
         sf_ref, sf_opt, sf_ref / sf_opt,
     );
+
+    // Additional color, lookup, and glyph-blit BEFORE->AFTER micro-benchmarks:
+    // 1. app_accent: runtime 65 KiB icons.txt scan vs compile-time O(1) hash table
+    const ICONS_REF: &str = include_str!("../../../assets/icons/icons.txt");
+    let ref_app_accent = |name: &str| -> Option<u32> {
+        ICONS_REF.lines().find_map(|l| {
+            let mut w = l.split_whitespace();
+            if w.next()? != "tint" || w.next()? != name { return None; }
+            u32::from_str_radix(w.next()?, 16).ok().filter(|c| *c <= 0xFF_FFFF)
+        })
+    };
+    let names = ["spindle", "valentine", "splicy", "nonesuch", "vegavis", "dreamroot"];
+    let aa_iters = if cfg!(debug_assertions) { 5u64 } else { 500u64 };
+    let aa_ref = measure_ns(aa_iters, || {
+        let mut s = 0u64;
+        for &n in &names {
+            s = s.wrapping_add(ref_app_accent(black_box(n)).unwrap_or(0) as u64);
+        }
+        s
+    });
+    let aa_opt = measure_ns(aa_iters * 200, || {
+        let mut s = 0u64;
+        for &n in &names {
+            s = s.wrapping_add(app_accent(black_box(n)).unwrap_or(0) as u64);
+        }
+        s
+    });
+
+    // 2. premultiply_argb: 3x hardware div/255 vs division-free SWAR
+    let ref_premul = |c: u32| -> u32 {
+        let a = c >> 24;
+        if a == 255 { return c; }
+        if a == 0 { return 0; }
+        let r = (((c >> 16) & 0xFF) * a + 127) / 255;
+        let g = (((c >> 8) & 0xFF) * a + 127) / 255;
+        let b = ((c & 0xFF) * a + 127) / 255;
+        (a << 24) | (r << 16) | (g << 8) | b
+    };
+    let mut pixels = vec![0u32; 4096];
+    for (i, p) in pixels.iter_mut().enumerate() {
+        *p = ((i as u32).wrapping_mul(0x9E37_79B9)) | (((i & 0xFE) as u32) << 24);
+    }
+    let pm_iters = if cfg!(debug_assertions) { 5u64 } else { 500u64 };
+    let pm_ref = measure_ns(pm_iters, || {
+        let mut acc = 0u64;
+        for &p in black_box(&pixels) {
+            acc = acc.wrapping_add(ref_premul(p) as u64);
+        }
+        acc
+    });
+    let pm_opt = measure_ns(pm_iters, || {
+        let mut acc = 0u64;
+        for &p in black_box(&pixels) {
+            acc = acc.wrapping_add(premultiply_argb(p) as u64);
+        }
+        acc
+    });
+
+    // 3. luminance: libm/f32 powf vs 256-entry exact LUT
+    let ref_lum = |c: u32| -> f32 {
+        let lin = |v: u32| {
+            let v = (v & 0xFF) as f32 / 255.0;
+            if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c >> 16) + 0.7152 * lin(c >> 8) + 0.0722 * lin(c)
+    };
+    let lum_iters = if cfg!(debug_assertions) { 5u64 } else { 200u64 };
+    let lum_ref = measure_ns(lum_iters, || {
+        let mut acc = 0.0f32;
+        for &p in black_box(&pixels) {
+            acc += ref_lum(p);
+        }
+        acc.to_bits() as u64
+    });
+    let lum_opt = measure_ns(lum_iters, || {
+        let mut acc = 0.0f32;
+        for &p in black_box(&pixels) {
+            acc += luminance(p);
+        }
+        acc.to_bits() as u64
+    });
+
+    // 4. blit_glyph_coverage: per-pixel bounds-checked scalar vs slice-zipped hoisted
+    let ref_blit = |buf: &mut [u32], stride: usize, buf_h: usize, dx: i32, dy: i32, gw: usize, gh: usize, cov: &[u8], fg: u32| {
+        let fg = rgb(fg);
+        for gy in 0..gh {
+            let py = dy + gy as i32;
+            if py < 0 || py >= buf_h as i32 { continue; }
+            let row = py as usize * stride;
+            let grow = gy * gw;
+            for gx in 0..gw {
+                let px = dx + gx as i32;
+                if px < 0 || px >= stride as i32 { continue; }
+                let a = cov[grow + gx];
+                if a == 0 { continue; }
+                let idx = row + px as usize;
+                buf[idx] = if a == 255 { fg } else { ref_mix_rgb(buf[idx], fg, a) };
+            }
+        }
+    };
+    let cov: Vec<u8> = (0..(24 * 32)).map(|i| ((i * 37) & 0xFF) as u8).collect();
+    let bl_iters = if cfg!(debug_assertions) { 10u64 } else { 1000u64 };
+    buf_ref.fill(0x0013_161F);
+    buf_opt.fill(0x0013_161F);
+    let bl_ref = measure_ns(bl_iters, || {
+        ref_blit(black_box(&mut buf_ref), 320, 240, 20, 20, 24, 32, black_box(&cov), 0x00F1_F5F9);
+        buf_ref[30 * 320 + 30] as u64
+    });
+    let bl_opt = measure_ns(bl_iters, || {
+        blit_glyph_coverage(black_box(&mut buf_opt), 320, 240, 20, 20, 24, 32, black_box(&cov), 0x00F1_F5F9);
+        buf_opt[30 * 320 + 30] as u64
+    });
+    assert_eq!(buf_ref, buf_opt);
+
+    eprintln!(
+        "bench_extra: app_accent(6x) {:.1}->{:.1}ns ({:.1}x) | premul(4k) {:.1}->{:.1}ns ({:.1}x) | luminance(4k) {:.1}->{:.1}ns ({:.1}x) | blit_glyph {:.1}->{:.1}ns ({:.1}x)",
+        aa_ref, aa_opt, aa_ref / aa_opt,
+        pm_ref, pm_opt, pm_ref / pm_opt,
+        lum_ref, lum_opt, lum_ref / lum_opt,
+        bl_ref, bl_opt, bl_ref / bl_opt,
+    );
+}
+
+// ---- Exhaustive Color Math Parity & Adversarial Edge Tests -----------------
+
+#[test]
+fn div255_round_exhaustive_all_65026_inputs_and_extremes() {
+    for x in 0..=65_025u32 {
+        assert_eq!(div255_round(x), (x + 127) / 255, "div255_round({x})");
+    }
+    // Extreme u32 values must never overflow even under -C overflow-checks=on.
+    for &x in &[65_026u32, 1_000_000, u32::MAX - 128, u32::MAX - 1, u32::MAX] {
+        let _ = div255_round(x);
+    }
+}
+
+#[test]
+fn premultiply_and_blend_over_argb_exact_parity() {
+    // Exhaustive premultiply across all 256 alpha * 256 channel values with distinct R/G/B lanes.
+    for a in 0..=255u32 {
+        for v in 0..=255u32 {
+            let r = v;
+            let g = (v ^ 0x5A) & 0xFF;
+            let b = 255 - v;
+            let c = (a << 24) | (r << 16) | (g << 8) | b;
+            let want = if a == 0 {
+                0
+            } else {
+                let pr = (r * a + 127) / 255;
+                let pg = (g * a + 127) / 255;
+                let pb = (b * a + 127) / 255;
+                (a << 24) | (pr << 16) | (pg << 8) | pb
+            };
+            assert_eq!(premultiply_argb(c), want, "premultiply_argb({c:#010x})");
+        }
+    }
+
+    // Source-over parity across opaque dst, translucent dst, and edge alphas.
+    let ref_over = |dst: u32, src: u32| -> u32 {
+        let sa = src >> 24;
+        if sa == 255 { return src; }
+        if sa == 0 { return dst; }
+        let da = dst >> 24;
+        if da == 0 { return src; }
+        let inv_sa = 255 - sa;
+        let da_term = da * inv_sa;
+        let denom = sa * 255 + da_term;
+        let out_a = (denom + 127) / 255;
+        let half = denom / 2;
+        let sa255 = sa * 255;
+        let ch = |shift: u32| {
+            let sc = (src >> shift) & 0xFF;
+            let dc = (dst >> shift) & 0xFF;
+            (sc * sa255 + dc * da_term + half) / denom
+        };
+        (out_a << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+    };
+    let alphas = [0u32, 1, 17, 64, 127, 128, 200, 254, 255];
+    let colors = [0x00_0000u32, 0xFF_FFFF, 0xD6_336C, 0x0B_0D12, 0x38_BDF8, 0xA7_8BFA];
+    for &da in &alphas {
+        for &sa in &alphas {
+            for &dc in &colors {
+                for &sc in &colors {
+                    let dst = (da << 24) | dc;
+                    let src = (sa << 24) | sc;
+                    let got = blend_over_argb(dst, src);
+                    let want = ref_over(dst, src);
+                    if da == 255 {
+                        assert_eq!(got, 0xFF00_0000 | ref_mix_rgb(dst, src, sa as u8));
+                    } else {
+                        assert_eq!(got, want, "blend_over_argb({dst:#010x}, {src:#010x})");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn parse_hex_color_valid_and_adversarial_c1_inputs() {
+    assert_eq!(parse_hex_color("#f0a"), Some(0xFFFF_00AA));
+    assert_eq!(parse_hex_color("#F0A8"), Some(0x88FF_00AA));
+    assert_eq!(parse_hex_color("#D6336C"), Some(0xFFD6_336C));
+    assert_eq!(parse_hex_color("#d6336c80"), Some(0x80D6_336C));
+    assert_eq!(parse_hex_color("0xD6336C"), Some(0xFFD6_336C));
+    assert_eq!(parse_hex_color("0X80D6336C"), Some(0x80D6_336C));
+    assert_eq!(parse_hex_color("5c3b26"), Some(0xFF5C_3B26));
+
+    // Reject empty, wrong lengths, whitespace, controls, DEL (0x7F), C1 (>= 0x80), and non-hex.
+    for bad in [
+        "",
+        "#",
+        "#12",
+        "#12345",
+        "#1234567",
+        "#123456789",
+        " #ffffff",
+        "#ffffff ",
+        "#fff\n",
+        "#ff\0ff",
+        "#ff\x7fff",
+        "#ff\u{0080}ff",
+        "#ff\u{009f}ff",
+        "#日本語",
+        "0x12345",
+        "0x1234567",
+        "0x123456789",
+        "12345",
+        "1234567",
+        "zzzzzz",
+        "#gggggg",
+        "rgb(0,0,0)",
+    ] {
+        assert_eq!(parse_hex_color(bad), None, "expected None for {bad:?}");
+    }
+}
+
+#[test]
+fn mix_parity_and_nan_inf_out_of_range_hardening() {
+    let ref_mix_valid = |a: u32, b: u32, t: f32| -> u32 {
+        let m = |s: u32| {
+            let (x, y) = ((a >> s) & 0xFF, (b >> s) & 0xFF);
+            ((x as f32 + (y as f32 - x as f32) * t + 0.5) as u32) << s
+        };
+        m(24) | m(16) | m(8) | m(0)
+    };
+    let pairs = [
+        (0x0000_0000u32, 0xFFFF_FFFFu32),
+        (0xFF0B_0D12, 0x80F4_3F5E),
+        (0x1234_5678, 0xFEDC_BA98),
+        (0xFFD6_336C, 0xFFD6_336C),
+    ];
+    for &(a, b) in &pairs {
+        for step in 0..=100 {
+            let t = step as f32 / 100.0;
+            assert_eq!(mix(a, b, t), ref_mix_valid(a, b, t), "mix({a:#x}, {b:#x}, {t})");
+        }
+        // NaN, -Inf, negative -> a; +Inf, >1.0 -> b (never channel bleed!)
+        assert_eq!(mix(a, b, f32::NAN), a);
+        assert_eq!(mix(a, b, f32::NEG_INFINITY), a);
+        assert_eq!(mix(a, b, -0.0), a);
+        assert_eq!(mix(a, b, -0.5), a);
+        assert_eq!(mix(a, b, -1e30), a);
+        assert_eq!(mix(a, b, f32::INFINITY), b);
+        assert_eq!(mix(a, b, 1.5), b);
+        assert_eq!(mix(a, b, 1e30), b);
+    }
+    // Contrast bounds & finiteness across arbitrary colors.
+    let c = contrast(0x0000_0000, 0xFFFF_FFFF);
+    assert!((c - 21.0).abs() < 1e-4);
+    assert_eq!(contrast(0x1234_5678, 0x1234_5678), 1.0);
+}
+
+#[test]
+fn app_accent_and_app_accents_exact_parity_with_icons_txt() {
+    const ICONS_REF: &str = include_str!("../../../assets/icons/icons.txt");
+    let ref_all: Vec<(&str, u32)> = ICONS_REF
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            if w.next()? != "tint" { return None; }
+            let name = w.next()?;
+            Some((name, u32::from_str_radix(w.next()?, 16).ok()?))
+        })
+        .collect();
+    let got_all: Vec<(&str, u32)> = app_accents().collect();
+    assert_eq!(got_all, ref_all);
+    assert!(got_all.len() >= 25);
+    for &(name, col) in &ref_all {
+        assert_eq!(app_accent(name), (col <= 0xFF_FFFF).then_some(col), "app_accent({name:?})");
+    }
+    // Adversarial lookups (empty, C1, huge string, whitespace, NUL)
+    let huge = "a".repeat(16_384);
+    for bad in ["", " ", " spindle", "spindle ", "spindle\0", "\x7f", "\u{0080}", "\u{009f}", "nonesuch", &huge] {
+        assert_eq!(app_accent(bad), None, "expected None for {bad:?}");
+    }
+}
+
+#[test]
+fn adversarial_oob_overflow_zero_size_hardening() {
+    let pal = CandyPalette::dark();
+    let mut buf = vec![0x0011_2233u32; 32 * 32];
+    let mut empty: [u32; 0] = [];
+
+    // Zero-size & undersized buffers
+    fill_rounded_rect(&mut empty, 0, 0, 0, 0, 10, 10, 4, 0x00FF_00FF);
+    fill_rounded_rect(&mut buf, usize::MAX, 2, 0, 0, 10, 10, 4, 0x00FF_00FF);
+    draw_noir_shadow(&mut empty, 0, 0, 0, 0, 10, 10, 4, 8, 128);
+    draw_noir_shadow(&mut buf, usize::MAX, 2, 0, 0, 10, 10, 4, 8, 128);
+    draw_noir_divider(&mut buf, usize::MAX, 2, 0, 0, 10, &pal);
+    blit_glyph_coverage(&mut buf, 32, 32, 0, 0, usize::MAX, 2, &[255; 16], 0x00FF_FFFF);
+
+    // Extreme i32 coordinates, huge widths/heights/radii/spreads under -C overflow-checks=on
+    fill_rounded_rect(&mut buf, 32, 32, -100_000, -100_000, 200_000, 200_000, 50_000, 0x00AA_BBCC);
+    fill_rounded_rect(&mut buf, 32, 32, i32::MIN, i32::MIN, i32::MAX, i32::MAX, i32::MAX, 0x00AA_BBCC);
+    draw_candy_button(&mut buf, 32, 32, -100_000, -100_000, 200_000, 200_000, 50_000, ButtonStyle::Primary, ButtonState::Hover, &pal);
+    draw_candy_panel(&mut buf, 32, 32, i32::MIN / 2, i32::MIN / 2, i32::MAX, i32::MAX, 40_000, &pal);
+    draw_candy_toolbar(&mut buf, 32, 32, -10_000_000, -10_000_000, 20_000_000, 20_000_000, &pal);
+    draw_candy_toggle(&mut buf, 32, 32, i32::MAX - 2, i32::MAX - 2, 20, 12, true, ButtonState::Rest, &pal);
+    draw_candy_swatch(&mut buf, 32, 32, i32::MIN, i32::MIN, i32::MAX, 0x00FF_00FF, true, true, &pal);
+    draw_noir_shadow(&mut buf, 32, 32, -10, -10, 50_000, 50_000, 20_000, 5_000, 128);
+    draw_noir_shadow(&mut buf, 32, 32, i32::MIN, i32::MIN, 100, 100, 10, 50, 128);
+    draw_noir_card(&mut buf, 32, 32, -5, -5, 40, 40, 10, true, &pal);
+
+    // segment_rect huge segment counts
+    let (sx, sw) = segment_rect(0, 1_000_000, 500_000, 499_999);
+    assert!(sx > 0 && sw > 0);
+    assert_eq!(segment_rect(0, 100, 0, 0), (0, 0));
+
+    // blit_glyph_coverage extreme coordinates
+    let cov = [128u8; 8 * 8];
+    blit_glyph_coverage(&mut buf, 32, 32, i32::MIN, i32::MIN, 8, 8, &cov, 0x00FF_FFFF);
+    blit_glyph_coverage(&mut buf, 32, 32, i32::MAX, i32::MAX, 8, 8, &cov, 0x00FF_FFFF);
+    blit_glyph_coverage(&mut buf, 32, 32, -4, -4, 8, 8, &cov, 0x00FF_FFFF);
+}
+
+#[cfg(feature = "chrome")]
+#[test]
+fn noir_chrome_adversarial_hardening_and_icon_size_collision() {
+    use sex_theme::noir_chrome::{scrollbar, text_field, Canvas, Face, Ink, Rect};
+
+    let pal = CandyPalette::dark();
+    let mut px = vec![pal.bg; 64 * 64];
+    // Canvas::new overflow guard
+    assert!(Canvas::new(&mut px, usize::MAX, 2).is_none());
+    assert!(Canvas::new(&mut px, 65, 65).is_none());
+
+    // Rect overflow guards
+    let big = Rect::new(i32::MAX - 5, i32::MAX - 5, 100, 100);
+    assert_eq!(big.right(), i32::MAX);
+    assert_eq!(big.bottom(), i32::MAX);
+    assert!(big.contains(i32::MAX - 1, i32::MAX - 1));
+    assert_eq!(big.inset(i32::MAX, i32::MAX).w, 0);
+
+    let mut c = Canvas::new(&mut px, 64, 64).unwrap();
+    let mut ink = Ink::new();
+
+    // Non-char-boundary caret inside multi-byte UTF-8 text must NOT panic!
+    let utf8_text = "日本語テスト";
+    for caret in 0..=utf8_text.len() + 3 {
+        text_field(&mut c, &mut ink, &pal, Rect::new(2, 2, 60, 24), None, utf8_text, "ph", Some(caret));
+    }
+
+    // Extreme coords in Ink::text and Ink::icon
+    ink.text(&mut c, i32::MIN, i32::MIN, 100, 13, Face::Regular, pal.text, "hello");
+    assert!(!ink.icon(&mut c, sex_icons::Kind::Line, "close", 0, 0, 0, pal.text));
+    assert!(!ink.icon(&mut c, sex_icons::Kind::Line, "close", 0, 0, usize::MAX, pal.text));
+
+    // Cache-key regression test: side=16 followed by side=272 (16 + 256) previously collided
+    // because of `side as u8`, causing an OOB panic!
+    let mut big_px = vec![pal.bg; 280 * 280];
+    let mut big_c = Canvas::new(&mut big_px, 280, 280).unwrap();
+    assert!(ink.icon(&mut big_c, sex_icons::Kind::Line, "close", 4, 4, 16, pal.text));
+    assert!(ink.icon(&mut big_c, sex_icons::Kind::Line, "close", 4, 4, 272, pal.text));
+
+    // Scrollbar with extreme total count must not overflow i64
+    let thumb = scrollbar(&mut c, &pal, Rect::new(0, 0, 10, 60), usize::MAX, 10, usize::MAX / 2, true);
+    assert!(!thumb.is_empty());
 }
