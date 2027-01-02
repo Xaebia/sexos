@@ -79,10 +79,10 @@ pub(crate) unsafe fn silk_drag_end_mark(surface_id: u64) {
 /// Uses the Drag state's recorded surface_id, not FOCUSED_SURFACE_ID,
 /// so keyboard focus changes during drag do not corrupt the target.
 pub(crate) unsafe fn drag_move_focused(dx: i32, dy: i32) -> bool {
+    // No accepted motion (pointer held at a screen edge): the window stays put.
+    if dx == 0 && dy == 0 { return false; }
     if let InteractionState::Dragging { surface_id, .. } = INTERACTION {
-        if dx != 0 || dy != 0 {
-            let _ = space_slide_glue::maybe_unsnap_on_drag_move(surface_id, POINTER_X, POINTER_Y);
-        }
+        let _ = space_slide_glue::maybe_unsnap_on_drag_move(surface_id, POINTER_X, POINTER_Y);
         let move_result = move_surface_by(surface_id, dx, dy);
         let moved = move_result.is_some();
         if let Some((nx, ny, clamped)) = move_result {
