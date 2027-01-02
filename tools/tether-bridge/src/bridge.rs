@@ -865,10 +865,9 @@ enum AcpBackend {
         workdir: Option<String>,
         /// The Codex thread to resume, once the first run has named it.
         thread: Arc<Mutex<Option<String>>>,
-        /// The run answering the current prompt, if one is still going.
-        running: Arc<Mutex<Option<Child>>>,
-        /// True while the current Codex turn has not yet emitted its terminal ACP response.
-        turn_active: Arc<AtomicBool>,
+        /// The current prompt's child process paired with its own per-turn active flag so
+        /// an exiting older reader can never clobber a newer turn's state.
+        running: Arc<Mutex<Option<(Child, Arc<AtomicBool>)>>>,
     },
     AgyStream {
         child: Child,
@@ -980,7 +979,6 @@ impl AcpBackend {
             workdir: cfg.workdir.clone(),
             thread: Arc::new(Mutex::new(None)),
             running: Arc::new(Mutex::new(None)),
-            turn_active: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1240,7 +1238,6 @@ impl AcpBackend {
                 workdir,
                 thread,
                 running,
-                turn_active,
             } => {
                 let method = json_get_str(json, "method").unwrap_or_default();
                 let id = json_get_u64(json, "id").unwrap_or(1);
@@ -1273,21 +1270,26 @@ impl AcpBackend {
                         let prompt = json_get_str(json, "text").unwrap_or_default();
                         eprintln!("tether-bridge: [SexOS -> Codex] {}", prompt);
                         let mut slot = running.lock().unwrap();
-                        if turn_active.load(Ordering::Acquire) {
-                            if let Some(child) = slot.as_mut() {
-                                if matches!(child.try_wait(), Ok(None)) {
-                                    let _ = out_tx.send(acp_text_chunk(
-                                        "codex-live",
-                                        "[bridge] Codex is still answering the last message; wait for it to finish.",
-                                    ));
-                                    end(out_tx, id);
-                                    return;
-                                }
+                        if let Some((child, prev_active)) = slot.as_mut() {
+                            if prev_active.load(Ordering::Acquire)
+                                && matches!(child.try_wait(), Ok(None))
+                            {
+                                let _ = out_tx.send(acp_text_chunk(
+                                    "codex-live",
+                                    "[bridge] Codex is still answering the last message; wait for it to finish.",
+                                ));
+                                end(out_tx, id);
+                                return;
                             }
-                        } else if let Some(mut finished) = slot.take() {
-                            // Previous turn already emitted `end_turn`; reap its exiting child cleanly.
+                        }
+                        if let Some((mut finished, _)) = slot.take() {
+                            // Previous turn already emitted `end_turn` (or exited); reap
+                            // asynchronously if it is still tearing down so we never block
+                            // the SexOS TCP session reader loop.
                             if matches!(finished.try_wait(), Ok(None)) {
-                                let _ = finished.wait();
+                                thread::spawn(move || {
+                                    let _ = finished.wait();
+                                });
                             }
                         }
                         let mut cmd = Command::new(&base[0]);
@@ -1312,12 +1314,12 @@ impl AcpBackend {
                                 let stderr = child.stderr.take().expect("codex stderr");
                                 let tx = out_tx.clone();
                                 let th = Arc::clone(thread);
-                                let active = Arc::clone(turn_active);
-                                active.store(true, Ordering::Release);
+                                let turn_active = Arc::new(AtomicBool::new(true));
+                                let reader_active = Arc::clone(&turn_active);
                                 thread::spawn(move || {
-                                    codex_reader(stdout, stderr, tx, th, active, id)
+                                    codex_reader(stdout, stderr, tx, th, reader_active, id)
                                 });
-                                *slot = Some(child);
+                                *slot = Some((child, turn_active));
                             }
                             Err(e) => {
                                 let _ = out_tx.send(acp_text_chunk(
@@ -1467,13 +1469,9 @@ impl Drop for AcpBackend {
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            Self::CodexExec {
-                running,
-                turn_active,
-                ..
-            } => {
-                turn_active.store(false, Ordering::Release);
-                if let Some(mut child) = running.lock().unwrap().take() {
+            Self::CodexExec { running, .. } => {
+                if let Some((mut child, active)) = running.lock().unwrap().take() {
+                    active.store(false, Ordering::Release);
                     let _ = child.kill();
                     let _ = child.wait();
                 }
@@ -2280,6 +2278,100 @@ mod codex_tests {
             second.contains("\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}"),
             "{second}"
         );
+    }
+
+    #[test]
+    fn codex_lingering_turn1_cannot_clobber_active_turn2_or_block_turn3() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "fake-codex-linger-{}-{}.sh",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(
+            &path,
+            concat!(
+                "#!/bin/sh\n",
+                "for a in \"$@\"; do last=\"$a\"; done\n",
+                "case \"$last\" in\n",
+                "  *linger*)\n",
+                "    echo '{\"type\":\"thread.started\",\"thread_id\":\"t-linger\"}'\n",
+                "    echo '{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"agent_message\",\"text\":\"turn1-done\"}}'\n",
+                "    echo '{\"type\":\"turn.completed\",\"usage\":{}}'\n",
+                "    sleep 0.15\n",
+                "    ;;\n",
+                "  *slow*)\n",
+                "    sleep 0.60\n",
+                "    echo '{\"type\":\"item.completed\",\"item\":{\"id\":\"i2\",\"type\":\"agent_message\",\"text\":\"turn2-done\"}}'\n",
+                "    echo '{\"type\":\"turn.completed\",\"usage\":{}}'\n",
+                "    ;;\n",
+                "  *)\n",
+                "    echo '{\"type\":\"item.completed\",\"item\":{\"id\":\"i3\",\"type\":\"agent_message\",\"text\":\"unexpected-turn3\"}}'\n",
+                "    echo '{\"type\":\"turn.completed\",\"usage\":{}}'\n",
+                "    ;;\n",
+                "esac\n",
+            ),
+        )
+        .unwrap();
+        let script = TempFileGuard(path);
+
+        let (tx, rx) = mpsc::channel();
+        let cfg = BridgeConfig {
+            listen_addr: String::new(),
+            control_addr: String::from("127.0.0.1:0"),
+            pin: None,
+            acp_cmd: Vec::new(),
+            mock_acp: false,
+            agent: String::from("codex"),
+            claude_cmd: Vec::new(),
+            codex_cmd: vec![String::from("/bin/sh"), script.0.display().to_string()],
+            workdir: None,
+        };
+        let mut acp = AcpBackend::start_agent(&cfg, "codex", tx);
+
+        // Turn 1 emits turn.completed and then lingers 150ms before closing stdout / exiting.
+        acp.send_acp_json(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"text\":\"linger\"}}",
+        );
+        let first = collect(&rx, 3).join("\n");
+        assert!(first.contains("turn1-done"), "{first}");
+
+        // Turn 2 starts immediately while Turn 1 is still lingering; must NOT block on Turn 1's wait().
+        let t2_start = Instant::now();
+        acp.send_acp_json(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/prompt\",\"params\":{\"text\":\"slow\"}}",
+        );
+        assert!(
+            t2_start.elapsed() < Duration::from_millis(120),
+            "Turn 2 send_acp_json blocked synchronously on lingering Turn 1 ({:?})",
+            t2_start.elapsed()
+        );
+
+        // Wait past Turn 1's 150ms linger (so Turn 1's reader hits EOF and runs its teardown)
+        // while Turn 2 (600ms) is still actively running.
+        thread::sleep(Duration::from_millis(250));
+
+        // Turn 3 must immediately see Turn 2 as still active and return the busy notice
+        // without blocking on Turn 2 or spawning a concurrent Codex run.
+        let t3_start = Instant::now();
+        acp.send_acp_json(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/prompt\",\"params\":{\"text\":\"probe\"}}",
+        );
+        assert!(
+            t3_start.elapsed() < Duration::from_millis(120),
+            "Turn 3 send_acp_json blocked on active Turn 2 ({:?})",
+            t3_start.elapsed()
+        );
+        let third = collect(&rx, 5).join("\n");
+        assert!(
+            third.contains("[bridge] Codex is still answering"),
+            "expected busy notice for Turn 3 while Turn 2 active, got: {third}"
+        );
+        assert!(!third.contains("unexpected-turn3"), "{third}");
+
+        // Turn 2 finishes cleanly on its own.
+        let second = collect(&rx, 4).join("\n");
+        assert!(second.contains("turn2-done"), "{second}");
     }
 
     #[test]
