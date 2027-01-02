@@ -179,11 +179,20 @@ pub fn page_note(section: &str) -> &'static str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Row { pub key: usize, pub item: Option<u8> }
 
-/// The schema's sections in order, then the pages with no settings: the pages.
+/// Per-app or internal schema keys not shown on a Settings page.
+const fn is_hidden_key(id: u16) -> bool {
+    matches!(
+        id,
+        sex_config::id::STARTUP_CUSTOMIZED | sex_config::id::ZEBRA_RTX_BACKEND
+    )
+}
+
+/// The schema's visible sections in order, then the pages with no settings: the pages.
 pub fn pages() -> ([&'static str; PAGE_MAX], usize) {
     let mut out = [""; PAGE_MAX];
     let mut n = 0;
     for k in KEYS {
+        if is_hidden_key(k.id) { continue; }
         if n == 0 || out[n - 1] != k.section() { if n < PAGE_MAX { out[n] = k.section(); n += 1; } }
     }
     for p in INFO_PAGES { if n < PAGE_MAX { out[n] = p; n += 1; } }
@@ -456,7 +465,7 @@ impl Model {
         let (pages, _) = pages();
         let query = &self.query[..self.query_len];
         for (i, k) in KEYS.iter().enumerate() {
-            if k.id == sex_config::id::STARTUP_CUSTOMIZED { continue; }
+            if is_hidden_key(k.id) { continue; }
             let page = !self.searching() && k.section() == pages[self.page];
             let whole = page || self.searching() && matches(k, query);
             match k.kind {

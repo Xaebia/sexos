@@ -71,6 +71,12 @@ pub struct Settings {
     pub soma: String,
     /// Where Soma's learn service listens ("" = its default on this computer).
     pub learn: String,
+    /// Prefer NVIDIA RTX GPU execution when talking to Zebra (`zebra.rtx_backend`).
+    pub zebra_rtx: bool,
+    /// Optional explicit directory scanned for `~/.soma/models` GGUF / safetensors / manifests.
+    pub soma_dir: String,
+    /// Last selected local SOMA model path / identifier.
+    pub soma_model: String,
 }
 
 /// Zebra's `zebra serve` on this computer.
@@ -83,6 +89,9 @@ impl Default for Settings {
             system: vegavis_core::chat::DEFAULT_SYSTEM.into(), temperature: 0.7, max_tokens: 4096, text_size: 14.5, utc_offset: None,
             vram_gb: None, ram_gb: None, context: 8192,
             voice_provider: String::new(), stt_model: String::new(), tts_model: String::new(), voice: String::new(), voice_language: String::new(), voice_send: true, voice_speak: true, soma: String::new(), learn: String::new(),
+            zebra_rtx: crate::platform::zebra_rtx_backend_pref() != 2,
+            soma_dir: String::new(),
+            soma_model: String::new(),
         }
     }
 }
@@ -104,18 +113,21 @@ impl Settings {
         }).collect()).unwrap_or_default();
         Settings {
             providers, mcp, endpoint: s("endpoint", &d.endpoint), key: s("key", ""), model: s("model", ""), system: s("system", &d.system),
-            temperature: v.get("temperature").and_then(Value::as_f64).map(|x| x as f32).unwrap_or(d.temperature),
+            temperature: v.get("temperature").and_then(Value::as_f64).filter(|x| x.is_finite()).map(|x| (x as f32).clamp(0.0, 2.0)).unwrap_or(d.temperature),
             max_tokens: v.get("max_tokens").and_then(Value::as_u64).map(|x| x as u32).unwrap_or(d.max_tokens),
-            text_size: v.get("text_size").and_then(Value::as_f64).map(|x| (x as f32).clamp(10.0, 24.0)).unwrap_or(d.text_size),
-            utc_offset: v.get("utc_offset").and_then(Value::as_f64).map(|x| (x as i32).clamp(-14 * 60, 14 * 60)),
-            vram_gb: v.get("vram_gb").and_then(Value::as_f64).map(|x| x as f32).filter(|x| *x > 0.0),
-            ram_gb: v.get("ram_gb").and_then(Value::as_f64).map(|x| x as f32).filter(|x| *x > 0.0),
+            text_size: v.get("text_size").and_then(Value::as_f64).filter(|x| x.is_finite()).map(|x| (x as f32).clamp(10.0, 24.0)).unwrap_or(d.text_size),
+            utc_offset: v.get("utc_offset").and_then(Value::as_f64).filter(|x| x.is_finite()).map(|x| (x as i32).clamp(-14 * 60, 14 * 60)),
+            vram_gb: v.get("vram_gb").and_then(Value::as_f64).map(|x| x as f32).filter(|x| x.is_finite() && *x > 0.0),
+            ram_gb: v.get("ram_gb").and_then(Value::as_f64).map(|x| x as f32).filter(|x| x.is_finite() && *x > 0.0),
             context: v.get("context").and_then(Value::as_u64).map(|x| (x as u32).clamp(2048, 262_144)).unwrap_or(d.context),
             voice_provider: s("voice_provider", ""), stt_model: s("stt_model", ""), tts_model: s("tts_model", ""), voice: s("voice", ""), voice_language: s("voice_language", ""),
             voice_send: v.get("voice_send").and_then(Value::as_bool).unwrap_or(d.voice_send),
             voice_speak: v.get("voice_speak").and_then(Value::as_bool).unwrap_or(d.voice_speak),
             soma: s("soma", ""),
             learn: s("learn", ""),
+            zebra_rtx: v.get("zebra_rtx").and_then(Value::as_bool).unwrap_or(d.zebra_rtx),
+            soma_dir: s("soma_dir", ""),
+            soma_model: s("soma_model", ""),
         }
     }
     pub fn save(&self) -> Result<(), String> {
@@ -131,6 +143,9 @@ impl Settings {
             ("voice_send", self.voice_send.into()), ("voice_speak", self.voice_speak.into()),
             ("soma", self.soma.as_str().into()),
             ("learn", self.learn.as_str().into()),
+            ("zebra_rtx", self.zebra_rtx.into()),
+            ("soma_dir", self.soma_dir.as_str().into()),
+            ("soma_model", self.soma_model.as_str().into()),
             ("providers", Value::Array(self.providers.iter().map(|p| obj([("name", p.name.as_str().into()), ("kind", p.kind.name().into()), ("url", p.url.as_str().into()), ("key", p.key.as_str().into()), ("enabled", p.enabled.into())])).collect())),
             ("mcp", Value::Array(self.mcp.iter().map(|m| obj([("name", m.name.as_str().into()), ("url", m.url.as_str().into()), ("key", m.key.as_str().into()), ("enabled", m.enabled.into()), ("kind", (if m.lugosi { "lugosi" } else { "mcp" }).into())])).collect())),
         ]);

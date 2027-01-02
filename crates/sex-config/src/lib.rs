@@ -228,6 +228,8 @@ pub mod id {
     /// CPU package power cap in watts (0 = off, the default: the firmware's own limits).
     /// Cooler and slower under long loads; the fans stay on. Sent as `power::CTL_CPU_CAP`.
     pub const POWER_CPU_CAP: u16 = 89;
+    /// Vegavis/Zebra inference backend preference (`0 = auto`, `1 = rtx`, `2 = cpu`).
+    pub const ZEBRA_RTX_BACKEND: u16 = 96;
 }
 
 /// Programs (program store names) the Shell may start at login and whose
@@ -274,6 +276,8 @@ pub const COLOUR_FILTERS: &[&str] = &["Off", "High contrast", "Inverted", "Grays
 
 /// Screen reader verbosity levels, matching `ScreenReaderVerbosity` (`0..=3`). Append-only.
 pub const READER_VERBOSITIES: &[&str] = &["off", "terse", "normal", "verbose"];
+/// Zebra inference backend choices (`zebra.rtx_backend`). Append-only.
+pub const ZEBRA_BACKENDS: &[&str] = &["auto", "rtx", "cpu"];
 
 /// Programs that open each kind of file, the default first. Append-only.
 pub const PDF_PROGRAMS: &[&str] = &["vellum", "kaleidoscope"];
@@ -448,6 +452,7 @@ pub const KEYS: &[Key] = &[
     Key { id: id::FORMATS, name: "locale.formats", label: "Date, time and number formats", kind: Kind::Choice(FORMATS), default: 0 },
     Key { id: id::CONTENT_INDEX, name: "files.content_index", label: "Index document contents in Home for Loom/Voyeur search", kind: Kind::Bool, default: 1 },
     Key { id: id::TRASH_AUTO_EMPTY_DAYS, name: "files.trash_auto_empty_days", label: "Auto-empty Trash after days (0 off)", kind: int(0, 365), default: 0 },
+    Key { id: id::ZEBRA_RTX_BACKEND, name: "zebra.rtx_backend", label: "Zebra RTX backend", kind: Kind::Choice(ZEBRA_BACKENDS), default: 0 },
 ];
 pub const COUNT: usize = KEYS.len();
 
@@ -919,6 +924,26 @@ mod tests {
         assert_eq!(d.value(id::TELEMETRY_OPT_IN), 1);
         d.set(id::TELEMETRY_OPT_IN, 0).unwrap();
         assert_eq!(d.value(id::TELEMETRY_OPT_IN), 0);
+    }
+
+    #[test]
+    fn zebra_rtx_backend_defaults_auto_and_round_trips() {
+        let mut c = Config::new();
+        assert_eq!(id::ZEBRA_RTX_BACKEND, 96);
+        assert_eq!(c.value(id::ZEBRA_RTX_BACKEND), 0);
+        assert_eq!(c.set(id::ZEBRA_RTX_BACKEND, -1), Err(SetError::OutOfRange));
+        assert_eq!(c.set(id::ZEBRA_RTX_BACKEND, 3), Err(SetError::OutOfRange));
+        c.set(id::ZEBRA_RTX_BACKEND, 1).unwrap();
+        let mut buf = [0u8; TEXT_MAX];
+        let n = c.write(&mut buf).unwrap();
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        assert!(text.contains("[zebra]\n"), "{text}");
+        assert!(text.contains("rtx_backend = \"rtx\"\n"), "{text}");
+        let mut d = Config::new();
+        assert_eq!(d.read(text.as_bytes()).invalid, 0);
+        assert_eq!(d.value(id::ZEBRA_RTX_BACKEND), 1);
+        d.set(id::ZEBRA_RTX_BACKEND, 2).unwrap();
+        assert_eq!(d.value(id::ZEBRA_RTX_BACKEND), 2);
     }
 
     #[test]

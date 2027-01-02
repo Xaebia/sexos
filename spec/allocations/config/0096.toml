@@ -1,0 +1,2 @@
+name = "ZEBRA_RTX_BACKEND"
+note = "Vegavis/Zebra inference backend preference (auto, rtx, cpu)"
