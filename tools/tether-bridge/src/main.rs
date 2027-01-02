@@ -18,6 +18,7 @@ mod mcp;
 use std::env;
 use std::process;
 use tether_proto::frame::{DEFAULT_CONTROL_PORT, DEFAULT_PORT};
+use tether_proto::rpc::json_escape;
 
 fn print_help() {
     eprintln!(
@@ -34,9 +35,17 @@ fn print_help() {
 /// The caller name sent with each request: `--caller`, else `default`. Only letters,
 /// digits, `-` and `_`, at most 24, so it can't break the JSON or pose as something else.
 fn caller_name(given: Option<&str>, default: &str) -> String {
-    let name: String = given.unwrap_or(default).chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(24).collect();
-    if name.is_empty() { String::from(default) } else { name }
+    let name: String = given
+        .unwrap_or(default)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(24)
+        .collect();
+    if name.is_empty() {
+        String::from(default)
+    } else {
+        name
+    }
 }
 
 fn main() {
@@ -146,7 +155,9 @@ fn main() {
             let params = positional.get(1).map(String::as_str).unwrap_or("{}");
             let req = format!(
                 "{{\"method\":\"{}\",\"caller\":\"{}\",\"params\":{}}}",
-                method, caller_name(caller.as_deref(), "cli"), params
+                json_escape(method),
+                caller_name(caller.as_deref(), "cli"),
+                params
             );
             match bridge::control_call(&control_addr, &req) {
                 Ok(out) => {
@@ -167,15 +178,47 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::bridge::{control_call, start_test_bridge};
-    use std::io::{Read, Write};
+    use super::bridge::{
+        control_call, extract_json_object, start_test_bridge, write_frame_vectored,
+        write_frames_batch,
+    };
+    use super::discovery::is_valid_app_find;
+    use super::mcp::compact_tools_list_json;
+    use std::collections::VecDeque;
+    use std::hint::black_box;
+    use std::io::{self, Read, Write};
     use std::net::TcpStream;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use tether_proto::acp::{acp_initialize, acp_session_prompt, parse_acp_incoming, AcpIncoming};
     use tether_proto::auth::{compute_auth_tag, verify_auth_tag};
-    use tether_proto::frame::{Frame, FrameDecoder, FrameKind, MAGIC};
+    use tether_proto::discovery as disc;
+    use tether_proto::frame::{
+        Frame, FrameDecoder, FrameKind, FLAG_BINARY, HEARTBEAT_PING, HEARTBEAT_PONG, MAGIC,
+    };
     use tether_proto::rpc::{json_get_str, rpc_ok_json, CapabilityMode};
+
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !pred() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::yield_now();
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
 
     #[test]
     fn end_to_end_pin_auth_acp_rpc_and_kill_switch() {
@@ -184,7 +227,9 @@ mod tests {
 
         // Simulated SexOS `apps/tether` client connecting to host bridge
         let mut client = TcpStream::connect(&listen_addr).unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         let mut dec = FrameDecoder::new(true);
 
         // Send magic + Hello (capability = Dev)
@@ -192,8 +237,11 @@ mod tests {
         hello.extend_from_slice(&MAGIC);
         Frame::control(
             FrameKind::Hello,
-            format!("{{\"role\":\"sexos-tether\",\"capability\":{}}}", CapabilityMode::Dev as u8)
-                .into_bytes(),
+            format!(
+                "{{\"role\":\"sexos-tether\",\"capability\":{}}}",
+                CapabilityMode::Dev as u8
+            )
+            .into_bytes(),
         )
         .encode(&mut hello);
         client.write_all(&hello).unwrap();
@@ -229,7 +277,9 @@ mod tests {
 
         // 1. ACP roundtrip over Stream 0
         let init_msg = acp_initialize(1, "SexOS Tether", "0.1.0");
-        client.write_all(&Frame::acp(init_msg.as_bytes()).to_bytes()).unwrap();
+        client
+            .write_all(&Frame::acp(init_msg.as_bytes()).to_bytes())
+            .unwrap();
         let init_reply = read_one(&mut client, &mut dec);
         assert_eq!(init_reply.kind, FrameKind::AcpJson);
         assert!(matches!(
@@ -238,7 +288,9 @@ mod tests {
         ));
 
         let prompt_msg = acp_session_prompt(2, "sexos-mock-1", "Inspect Wi-Fi");
-        client.write_all(&Frame::acp(prompt_msg.as_bytes()).to_bytes()).unwrap();
+        client
+            .write_all(&Frame::acp(prompt_msg.as_bytes()).to_bytes())
+            .unwrap();
         let chunk = read_one(&mut client, &mut dec);
         let done = read_one(&mut client, &mut dec);
         assert!(matches!(
@@ -284,19 +336,25 @@ mod tests {
         .unwrap();
         assert!(denied.contains("capability_denied"));
 
-        // 4. Kill switch blocks subsequent RPCs
+        // 4. Kill switch blocks subsequent RPCs (deterministic TCP FIFO barrier via Heartbeat)
         client
             .write_all(&Frame::control(FrameKind::KillSwitch, vec![1]).to_bytes())
             .unwrap();
-        thread::sleep(Duration::from_millis(50));
-        let blocked = control_call(&ctrl_addr, "{\"method\":\"sysinfo\",\"caller\":\"mcp\"}").unwrap();
+        client
+            .write_all(&Frame::heartbeat_ping(0xCAFE).to_bytes())
+            .unwrap();
+        let pong = read_one(&mut client, &mut dec);
+        assert_eq!(pong.kind, FrameKind::Heartbeat);
+        assert_eq!(pong.payload[0], HEARTBEAT_PONG);
+
+        let blocked =
+            control_call(&ctrl_addr, "{\"method\":\"sysinfo\",\"caller\":\"mcp\"}").unwrap();
         assert!(blocked.contains("kill_switch"));
     }
 
     #[test]
     fn binary_fs_write_hotswap_heartbeat_and_clean_preemption() {
         use tether_proto::auth::fnv64;
-        use tether_proto::frame::{HEARTBEAT_PING, HEARTBEAT_PONG};
         use tether_proto::rpc::{json_get_bool, json_get_u64};
 
         let (listen_addr, ctrl_addr, state) = start_test_bridge(None);
@@ -350,7 +408,10 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let old_res = old_client.read(&mut eof_buf);
-        assert!(matches!(old_res, Ok(0) | Err(_)), "preempted session should close");
+        assert!(
+            matches!(old_res, Ok(0) | Err(_)),
+            "preempted session should close"
+        );
         drop(old_client);
 
         // 1. Heartbeat Ping -> Pong (and verify Pong is NOT echoed back)
@@ -368,19 +429,21 @@ mod tests {
             .unwrap();
 
         // 2. Binary fs_write via local_path (multi-chunk > 64 KiB with null bytes)
-        let tmp_bin = std::env::temp_dir().join(format!(
-            "tether-test-bin-{}.elf",
-            std::process::id()
-        ));
+        static BIN_SEQ: AtomicU64 = AtomicU64::new(0);
+        let tmp_bin = TempFileGuard(std::env::temp_dir().join(format!(
+            "tether-test-bin-{}-{}.elf",
+            std::process::id(),
+            BIN_SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
         let mut payload = vec![0x7f, b'E', b'L', b'F'];
         for i in 0..(70 * 1024usize) {
             payload.push((i % 251) as u8);
         }
-        std::fs::write(&tmp_bin, &payload).unwrap();
+        std::fs::write(&tmp_bin.0, &payload).unwrap();
         let expected_hash = format!("{:016x}", fnv64(&payload));
 
         let ctrl_c = ctrl_addr.clone();
-        let lp = tmp_bin.to_string_lossy().into_owned();
+        let lp = tmp_bin.0.to_string_lossy().into_owned();
         let write_thread = thread::spawn(move || {
             let req = format!(
                 "{{\"method\":\"fs_write\",\"caller\":\"mcp\",\"params\":{{\"path\":\"/bin/splicy\",\"local_path\":\"{}\"}}}}",
@@ -395,7 +458,10 @@ mod tests {
         assert_eq!(json_get_str(&req_str, "method").as_deref(), Some("fs_write"));
         assert_eq!(json_get_bool(&req_str, "stream"), Some(true));
         assert_eq!(json_get_u64(&req_str, "size"), Some(payload.len() as u64));
-        assert_eq!(json_get_str(&req_str, "fnv64").as_deref(), Some(expected_hash.as_str()));
+        assert_eq!(
+            json_get_str(&req_str, "fnv64").as_deref(),
+            Some(expected_hash.as_str())
+        );
 
         let mut received = Vec::new();
         let mut chunk_count = 0usize;
@@ -417,8 +483,13 @@ mod tests {
         let reply = rpc_ok_json(1, &format!("{{\"written\":{}}}", received.len()));
         client
             .write_all(
-                &Frame::new(req_frame.stream_id, FrameKind::RpcResponse, 0, reply.into_bytes())
-                    .to_bytes(),
+                &Frame::new(
+                    req_frame.stream_id,
+                    FrameKind::RpcResponse,
+                    0,
+                    reply.into_bytes(),
+                )
+                .to_bytes(),
             )
             .unwrap();
         let write_out = write_thread.join().unwrap();
@@ -452,7 +523,7 @@ mod tests {
 
         // 4. Hotswap via local ELF path streams chunks + RpcStreamEnd
         let ctrl_c = ctrl_addr.clone();
-        let lp = tmp_bin.to_string_lossy().into_owned();
+        let lp = tmp_bin.0.to_string_lossy().into_owned();
         let hs_thread = thread::spawn(move || {
             let req = format!(
                 "{{\"method\":\"hotswap\",\"caller\":\"mcp\",\"params\":{{\"server\":\"sexbell\",\"elf_path\":\"{}\"}}}}",
@@ -489,15 +560,17 @@ mod tests {
             .unwrap();
         assert!(hs_thread.join().unwrap().contains("\"pd\":10"));
 
-        let _ = std::fs::remove_file(&tmp_bin);
         drop(client);
-        thread::sleep(Duration::from_millis(100));
-        assert!(!state.connected.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                !state.connected.load(Ordering::SeqCst)
+            }),
+            "bridge should mark session disconnected promptly on client EOF"
+        );
     }
 
     #[test]
     fn second_live_app_on_same_machine_is_refused_not_flapping() {
-        use tether_proto::frame::HEARTBEAT_PONG;
         let (listen_addr, _ctrl, state) = start_test_bridge(None);
         let connect = || -> (TcpStream, FrameDecoder) {
             let mut s = TcpStream::connect(&listen_addr).unwrap();
@@ -505,14 +578,22 @@ mod tests {
             let mut dec = FrameDecoder::new(true);
             let mut hello = Vec::new();
             hello.extend_from_slice(&MAGIC);
-            Frame::control(FrameKind::Hello, b"{\"role\":\"sexos-tether\",\"capability\":1}".to_vec()).encode(&mut hello);
+            Frame::control(
+                FrameKind::Hello,
+                b"{\"role\":\"sexos-tether\",\"capability\":1}".to_vec(),
+            )
+            .encode(&mut hello);
             s.write_all(&hello).unwrap();
             let mut buf = [0u8; 4096];
             'auth: loop {
                 let n = s.read(&mut buf).unwrap();
                 assert!(n > 0);
                 dec.push(&buf[..n]).unwrap();
-                while let Some(f) = dec.next_frame().unwrap() { if f.kind == FrameKind::AuthOk { break 'auth; } }
+                while let Some(f) = dec.next_frame().unwrap() {
+                    if f.kind == FrameKind::AuthOk {
+                        break 'auth;
+                    }
+                }
             }
             (s, dec)
         };
@@ -521,28 +602,34 @@ mod tests {
             let mut buf = [0u8; 4096];
             loop {
                 while let Some(f) = d.next_frame().unwrap() {
-                    if f.kind == FrameKind::Heartbeat && f.payload[0] == HEARTBEAT_PONG { return true; }
+                    if f.kind == FrameKind::Heartbeat && f.payload[0] == HEARTBEAT_PONG {
+                        return true;
+                    }
                 }
-                match s.read(&mut buf) { Ok(0) | Err(_) => return false, Ok(n) => d.push(&buf[..n]).unwrap() }
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => return false,
+                    Ok(n) => d.push(&buf[..n]).unwrap(),
+                }
             }
         };
-        // The first copy is live (it has pinged since authenticating).
+        // The first copy is live (receiving its pong proves `live_peer` was already updated).
         let (mut a, mut da) = connect();
         assert!(pong(&mut a, &mut da));
-        thread::sleep(Duration::from_millis(50));
         // A second copy from the same machine is refused: its socket closes...
         let (mut b, _db) = connect();
         let mut buf = [0u8; 64];
         b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        assert!(matches!(b.read(&mut buf), Ok(0) | Err(_)), "duplicate should be closed");
+        assert!(
+            matches!(b.read(&mut buf), Ok(0) | Err(_)),
+            "duplicate should be closed"
+        );
         // ...and the first keeps working.
         assert!(pong(&mut a, &mut da), "live session must survive a duplicate");
-        assert!(state.connected.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(state.connected.load(Ordering::SeqCst));
     }
 
     #[test]
     fn newer_instance_gen_preempts_live_session_and_rejects_stale_gen() {
-        use tether_proto::frame::HEARTBEAT_PONG;
         let (listen_addr, _ctrl, state) = start_test_bridge(None);
         let connect_gen = |gen: u64| -> (TcpStream, FrameDecoder) {
             let mut s = TcpStream::connect(&listen_addr).unwrap();
@@ -593,20 +680,259 @@ mod tests {
 
         // Relaunched instance (gen=2) immediately supersedes gen=1.
         let (mut b, mut db) = connect_gen(2);
-        assert!(pong(&mut b, &mut db), "newer instance_gen=2 must take over immediately");
+        assert!(
+            pong(&mut b, &mut db),
+            "newer instance_gen=2 must take over immediately"
+        );
 
         // Old instance (gen=1) socket is closed by bridge preemption.
         let mut buf = [0u8; 64];
         a.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        assert!(matches!(a.read(&mut buf), Ok(0) | Err(_)), "superseded gen=1 must be closed");
+        assert!(
+            matches!(a.read(&mut buf), Ok(0) | Err(_)),
+            "superseded gen=1 must be closed"
+        );
 
         // A stale gen=1 attempting to reconnect while gen=2 is live is refused.
         let (mut stale, _ds) = connect_gen(1);
         stale.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        assert!(matches!(stale.read(&mut buf), Ok(0) | Err(_)), "stale gen=1 must be refused");
+        assert!(
+            matches!(stale.read(&mut buf), Ok(0) | Err(_)),
+            "stale gen=1 must be refused"
+        );
 
         // gen=2 stays alive and healthy.
-        assert!(pong(&mut b, &mut db), "active gen=2 must survive stale reconnect");
-        assert!(state.connected.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            pong(&mut b, &mut db),
+            "active gen=2 must survive stale reconnect"
+        );
+        assert!(state.connected.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn bench_hot_paths_before_after() {
+        struct CountingSink {
+            bytes: usize,
+            writes: usize,
+        }
+        impl Write for CountingSink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.bytes = self.bytes.wrapping_add(black_box(buf).len());
+                self.writes += 1;
+                Ok(buf.len())
+            }
+            fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+                let mut total = 0usize;
+                for s in bufs {
+                    total += black_box(s.as_ref()).len();
+                }
+                self.bytes = self.bytes.wrapping_add(total);
+                self.writes += 1;
+                Ok(total)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn measure_samples(samples: usize, mut f: impl FnMut()) -> (u128, u128, u128) {
+            let mut ns = Vec::with_capacity(samples);
+            for _ in 0..samples {
+                let t0 = Instant::now();
+                f();
+                ns.push(t0.elapsed().as_nanos());
+            }
+            ns.sort_unstable();
+            (ns[0], ns[samples / 2], ns[(samples * 99) / 100])
+        }
+
+        let samples = if cfg!(debug_assertions) { 5 } else { 40 };
+
+        // 1. 32 KiB streaming chunk write (256 frames = 8 MiB): to_bytes() vs write_frame_vectored
+        let chunk_frame = Frame::new(
+            7,
+            FrameKind::RpcStreamChunk,
+            FLAG_BINARY,
+            vec![0x5Au8; 32 * 1024],
+        );
+        let (b_min, b_p50, b_p99) = measure_samples(samples, || {
+            let mut sink = CountingSink { bytes: 0, writes: 0 };
+            for _ in 0..256 {
+                let wire = black_box(&chunk_frame).to_bytes();
+                sink.write_all(&wire).unwrap();
+            }
+            black_box((sink.bytes, sink.writes));
+        });
+        let (a_min, a_p50, a_p99) = measure_samples(samples, || {
+            let mut sink = CountingSink { bytes: 0, writes: 0 };
+            for _ in 0..256 {
+                write_frame_vectored(&mut sink, black_box(&chunk_frame)).unwrap();
+            }
+            black_box((sink.bytes, sink.writes));
+        });
+        println!(
+            "[bench] 8MiB_stream_256x32KiB: BEFORE min/p50/p99={}/{}/{}ns | AFTER min/p50/p99={}/{}/{}ns | speedup={:.2}x",
+            b_min, b_p50, b_p99, a_min, a_p50, a_p99,
+            b_p50 as f64 / a_p50.max(1) as f64
+        );
+
+        // 2. 64 small ACP/RPC frames burst from channel: per-frame to_bytes()+write_all vs write_frames_batch
+        let small = Frame::acp(
+            br#"{"jsonrpc":"2.0","method":"session/update","params":{"text":"delta"}}"#,
+        );
+        let mut before_writes = 0usize;
+        let mut b_ns = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            let (tx, rx) = mpsc::channel();
+            for _ in 0..64 {
+                tx.send(small.clone()).unwrap();
+            }
+            drop(tx);
+            let t0 = Instant::now();
+            let mut sink = CountingSink { bytes: 0, writes: 0 };
+            while let Ok(frame) = rx.recv() {
+                let wire = black_box(&frame).to_bytes();
+                sink.write_all(&wire).unwrap();
+            }
+            b_ns.push(t0.elapsed().as_nanos());
+            before_writes = sink.writes;
+            black_box((sink.bytes, sink.writes));
+        }
+        b_ns.sort_unstable();
+        let (b_min, b_p50, b_p99) = (b_ns[0], b_ns[samples / 2], b_ns[(samples * 99) / 100]);
+
+        let mut scratch = Vec::with_capacity(4096);
+        let mut after_writes = 0usize;
+        let mut a_ns = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            let (tx, rx) = mpsc::channel();
+            for _ in 0..64 {
+                tx.send(small.clone()).unwrap();
+            }
+            drop(tx);
+            let t0 = Instant::now();
+            let mut sink = CountingSink { bytes: 0, writes: 0 };
+            while let Ok(first) = rx.recv() {
+                write_frames_batch(&mut sink, first, &rx, &mut scratch).unwrap();
+            }
+            a_ns.push(t0.elapsed().as_nanos());
+            after_writes = sink.writes;
+            black_box((sink.bytes, sink.writes));
+        }
+        a_ns.sort_unstable();
+        let (a_min, a_p50, a_p99) = (a_ns[0], a_ns[samples / 2], a_ns[(samples * 99) / 100]);
+        assert!(after_writes < before_writes);
+        println!(
+            "[bench] burst_64_small_frames: BEFORE min/p50/p99={}/{}/{}ns ({} writes) | AFTER min/p50/p99={}/{}/{}ns ({} writes) | speedup={:.2}x",
+            b_min, b_p50, b_p99, before_writes, a_min, a_p50, a_p99, after_writes,
+            b_p50 as f64 / a_p50.max(1) as f64
+        );
+
+        // 3. Discovery FIND filter on mixed LAN traffic (1000 packets: noise + HERE + valid FIND)
+        let pkts: [&[u8]; 4] = [
+            b"SEXOS-TETHER-HERE 1 svc=spindle port=7177 id=abcdef0123456789 name=host\n",
+            b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n\r\n",
+            b"SEXOS-TETHER-FIND 1 svc=app\n",
+            b"SEXOS-TETHER-FIND 1 \x80\x9f svc=app\n",
+        ];
+        let (b_min, b_p50, b_p99) = measure_samples(samples, || {
+            let mut hits = 0usize;
+            for i in 0..1000 {
+                if disc::parse_find(black_box(pkts[i & 3])) == Some(disc::SVC_APP) {
+                    hits += 1;
+                }
+            }
+            black_box(hits);
+        });
+        let (a_min, a_p50, a_p99) = measure_samples(samples, || {
+            let mut hits = 0usize;
+            for i in 0..1000 {
+                if is_valid_app_find(black_box(pkts[i & 3])) {
+                    hits += 1;
+                }
+            }
+            black_box(hits);
+        });
+        println!(
+            "[bench] discovery_1000_pkts  : BEFORE min/p50/p99={}/{}/{}ns | AFTER min/p50/p99={}/{}/{}ns | speedup={:.2}x",
+            b_min, b_p50, b_p99, a_min, a_p50, a_p99,
+            b_p50 as f64 / a_p50.max(1) as f64
+        );
+
+        // 4. MCP tools/list formatting (200 calls): raw `.replace('\n', "")` vs pre-compacted OnceLock
+        let raw_sample = format!("{}\n  {}\n", compact_tools_list_json(), "");
+        let (b_min, b_p50, b_p99) = measure_samples(samples, || {
+            let mut total = 0usize;
+            for i in 0..200u64 {
+                let s = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":{}}}}}",
+                    i,
+                    black_box(&raw_sample).replace('\n', "")
+                );
+                total += s.len();
+            }
+            black_box(total);
+        });
+        let (a_min, a_p50, a_p99) = measure_samples(samples, || {
+            let mut total = 0usize;
+            for i in 0..200u64 {
+                let s = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":{}}}}}",
+                    i,
+                    black_box(compact_tools_list_json())
+                );
+                total += s.len();
+            }
+            black_box(total);
+        });
+        println!(
+            "[bench] mcp_tools_list_x200  : BEFORE min/p50/p99={}/{}/{}ns | AFTER min/p50/p99={}/{}/{}ns | speedup={:.2}x",
+            b_min, b_p50, b_p99, a_min, a_p50, a_p99,
+            b_p50 as f64 / a_p50.max(1) as f64
+        );
+
+        // 5. Log ring push at capacity (2000 logs + 1000 pushes): Vec::drain(..1) vs VecDeque::pop_front
+        let (b_min, b_p50, b_p99) = measure_samples(samples, || {
+            let mut logs: Vec<String> = (0..2000).map(|i| format!("log-line-{}", i)).collect();
+            for i in 0..1000 {
+                logs.push(format!("new-{}", i));
+                if logs.len() > 2000 {
+                    let drain = logs.len() - 2000;
+                    logs.drain(..drain);
+                }
+            }
+            black_box(logs.len());
+        });
+        let (a_min, a_p50, a_p99) = measure_samples(samples, || {
+            let mut logs: VecDeque<String> = (0..2000).map(|i| format!("log-line-{}", i)).collect();
+            for i in 0..1000 {
+                if logs.len() >= 2000 {
+                    logs.pop_front();
+                }
+                logs.push_back(format!("new-{}", i));
+            }
+            black_box(logs.len());
+        });
+        println!(
+            "[bench] log_ring_1000_pushes : BEFORE min/p50/p99={}/{}/{}ns | AFTER min/p50/p99={}/{}/{}ns | speedup={:.2}x",
+            b_min, b_p50, b_p99, a_min, a_p50, a_p99,
+            b_p50 as f64 / a_p50.max(1) as f64
+        );
+
+        // 6. Hardened JSON object extraction (1000 calls)
+        let rpc_line = r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"sexos_fs_write","arguments":{"path":"/bin/splicy","local_path":"/tmp/splicy.elf"}}}"#;
+        let (e_min, e_p50, e_p99) = measure_samples(samples, || {
+            let mut acc = 0usize;
+            for _ in 0..1000 {
+                acc += extract_json_object(black_box(rpc_line), "arguments")
+                    .map(str::len)
+                    .unwrap_or(0);
+            }
+            black_box(acc);
+        });
+        println!(
+            "[bench] extract_json_obj_x1k : AFTER  min/p50/p99={}/{}/{}ns",
+            e_min, e_p50, e_p99
+        );
     }
 }
