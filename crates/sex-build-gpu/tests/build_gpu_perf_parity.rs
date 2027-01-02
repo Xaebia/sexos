@@ -760,6 +760,44 @@ fn opcode_classifier_exhaustive_65536_and_swar_32b_parity() {
     dense[31..34].copy_from_slice(&[0x0F, 0x01, 0xEF]);
     dense[63..66].copy_from_slice(&[0x0F, 0xAE, 0x6F]);
     assert_eq!(scan_segment_swar(7, &dense), scan_segment_scalar(7, &dense));
+
+    // P0 regression: SWAR cross-lane borrow trap (`0x0F, 0x0E` followed by forbidden 2-byte tails).
+    // Lane k has 0x0F (x == 0x00) and lane k+1 has 0x0E (x == 0x01); naive `x - 0x01` borrows across
+    // lanes and falsely flags lane k+1 as 0x0F. Verify zero false positives across all 0..32 offsets.
+    for tail in [
+        [0x01u8, 0xEFu8], // WRPKRU tail
+        [0xAEu8, 0x28u8], // XRSTOR memory tail
+        [0xC7u8, 0x18u8], // XRSTORS memory tail
+    ] {
+        for off in 0..32usize {
+            let mut buf = vec![0x90u8; 64];
+            buf[off] = 0x0F;
+            buf[off + 1] = 0x0E;
+            buf[off + 2] = tail[0];
+            buf[off + 3] = tail[1];
+            assert_eq!(
+                scan_segment_swar(1, &buf),
+                Vec::<OpcodeViolation>::new(),
+                "false positive at off={off} tail={tail:02X?}"
+            );
+            assert_eq!(scan_segment_swar(1, &buf), scan_segment_scalar(1, &buf));
+
+            // Also verify adjacent true positive right after the borrow pair is still detected.
+            let mut buf2 = vec![0x90u8; 64];
+            buf2[off] = 0x0F;
+            buf2[off + 1] = 0x0E;
+            buf2[off + 2] = 0x0F;
+            buf2[off + 3] = tail[0];
+            buf2[off + 4] = tail[1];
+            assert_eq!(
+                scan_segment_swar(2, &buf2),
+                scan_segment_scalar(2, &buf2),
+                "true positive missed/corrupted at off={off} tail={tail:02X?}"
+            );
+            assert_eq!(scan_segment_swar(2, &buf2).len(), 1);
+            assert_eq!(scan_segment_swar(2, &buf2)[0].offset, (off + 2) as u32);
+        }
+    }
 }
 
 #[test]

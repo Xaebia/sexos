@@ -236,26 +236,32 @@ fn emit_lz4_literals(out: &mut Vec<u8>, lits: &[u8]) {
 #[inline(always)]
 fn extend_lz4_match(input: &[u8], rp: usize, ip: usize, match_limit: usize) -> usize {
     let mut ml = 4usize;
-    while ip + ml + 8 <= match_limit {
+    if rp >= ip || match_limit > input.len() {
+        return ml;
+    }
+    let src_r = &input[rp..match_limit];
+    let src_i = &input[ip..match_limit];
+    let max_ml = src_i.len();
+    while ml + 8 <= max_ml {
         let a = u64::from_le_bytes([
-            input[rp + ml],
-            input[rp + ml + 1],
-            input[rp + ml + 2],
-            input[rp + ml + 3],
-            input[rp + ml + 4],
-            input[rp + ml + 5],
-            input[rp + ml + 6],
-            input[rp + ml + 7],
+            src_r[ml],
+            src_r[ml + 1],
+            src_r[ml + 2],
+            src_r[ml + 3],
+            src_r[ml + 4],
+            src_r[ml + 5],
+            src_r[ml + 6],
+            src_r[ml + 7],
         ]);
         let b = u64::from_le_bytes([
-            input[ip + ml],
-            input[ip + ml + 1],
-            input[ip + ml + 2],
-            input[ip + ml + 3],
-            input[ip + ml + 4],
-            input[ip + ml + 5],
-            input[ip + ml + 6],
-            input[ip + ml + 7],
+            src_i[ml],
+            src_i[ml + 1],
+            src_i[ml + 2],
+            src_i[ml + 3],
+            src_i[ml + 4],
+            src_i[ml + 5],
+            src_i[ml + 6],
+            src_i[ml + 7],
         ]);
         let diff = a ^ b;
         if diff != 0 {
@@ -263,20 +269,23 @@ fn extend_lz4_match(input: &[u8], rp: usize, ip: usize, match_limit: usize) -> u
         }
         ml += 8;
     }
-    while ip + ml < match_limit && input[rp + ml] == input[ip + ml] {
+    while ml < max_ml && src_r[ml] == src_i[ml] {
         ml += 1;
     }
     ml
 }
 
 #[inline]
-fn lz4_compress_block_into(input: &[u8], out: &mut Vec<u8>) {
+fn lz4_compress_block_into(input: &[u8], out_slot: &mut Vec<u8>) {
+    let mut out = core::mem::take(out_slot);
     out.clear();
     if input.is_empty() {
+        *out_slot = out;
         return;
     }
     if input.len() < 13 {
-        emit_lz4_literals(out, input);
+        emit_lz4_literals(&mut out, input);
+        *out_slot = out;
         return;
     }
 
@@ -313,14 +322,20 @@ fn lz4_compress_block_into(input: &[u8], out: &mut Vec<u8>) {
 
                     let lit_len = ip - anchor;
                     let match_code = ml - MIN_MATCH;
-                    out.push(((lit_len.min(15) as u8) << 4) | (match_code.min(15) as u8));
-                    if lit_len >= 15 {
-                        push_lz4_ext_len(out, lit_len - 15);
-                    }
-                    out.extend_from_slice(&input[anchor..ip]);
-                    out.extend_from_slice(&(dist as u16).to_le_bytes());
-                    if match_code >= 15 {
-                        push_lz4_ext_len(out, match_code - 15);
+                    if lit_len < 15 && match_code < 15 {
+                        out.push(((lit_len as u8) << 4) | (match_code as u8));
+                        out.extend_from_slice(&input[anchor..ip]);
+                        out.extend_from_slice(&(dist as u16).to_le_bytes());
+                    } else {
+                        out.push(((lit_len.min(15) as u8) << 4) | (match_code.min(15) as u8));
+                        if lit_len >= 15 {
+                            push_lz4_ext_len(&mut out, lit_len - 15);
+                        }
+                        out.extend_from_slice(&input[anchor..ip]);
+                        out.extend_from_slice(&(dist as u16).to_le_bytes());
+                        if match_code >= 15 {
+                            push_lz4_ext_len(&mut out, match_code - 15);
+                        }
                     }
 
                     ip += ml;
@@ -328,7 +343,8 @@ fn lz4_compress_block_into(input: &[u8], out: &mut Vec<u8>) {
                     continue;
                 }
             }
-            ip += 1 + ((ip - anchor) >> 6);
+            let unmatched = ip - anchor;
+            ip += if unmatched < 64 { 1 } else { 1 + (unmatched >> 6) };
         }
     } else {
         let mut table = [u32::MAX; HASH_SIZE];
@@ -353,14 +369,20 @@ fn lz4_compress_block_into(input: &[u8], out: &mut Vec<u8>) {
 
                     let lit_len = ip - anchor;
                     let match_code = ml - MIN_MATCH;
-                    out.push(((lit_len.min(15) as u8) << 4) | (match_code.min(15) as u8));
-                    if lit_len >= 15 {
-                        push_lz4_ext_len(out, lit_len - 15);
-                    }
-                    out.extend_from_slice(&input[anchor..ip]);
-                    out.extend_from_slice(&(dist as u16).to_le_bytes());
-                    if match_code >= 15 {
-                        push_lz4_ext_len(out, match_code - 15);
+                    if lit_len < 15 && match_code < 15 {
+                        out.push(((lit_len as u8) << 4) | (match_code as u8));
+                        out.extend_from_slice(&input[anchor..ip]);
+                        out.extend_from_slice(&(dist as u16).to_le_bytes());
+                    } else {
+                        out.push(((lit_len.min(15) as u8) << 4) | (match_code.min(15) as u8));
+                        if lit_len >= 15 {
+                            push_lz4_ext_len(&mut out, lit_len - 15);
+                        }
+                        out.extend_from_slice(&input[anchor..ip]);
+                        out.extend_from_slice(&(dist as u16).to_le_bytes());
+                        if match_code >= 15 {
+                            push_lz4_ext_len(&mut out, match_code - 15);
+                        }
                     }
 
                     ip += ml;
@@ -368,12 +390,14 @@ fn lz4_compress_block_into(input: &[u8], out: &mut Vec<u8>) {
                     continue;
                 }
             }
-            ip += 1 + ((ip - anchor) >> 6);
+            let unmatched = ip - anchor;
+            ip += if unmatched < 64 { 1 } else { 1 + (unmatched >> 6) };
         }
     }
 
     // Emit final literal-only sequence.
-    emit_lz4_literals(out, &input[anchor..]);
+    emit_lz4_literals(&mut out, &input[anchor..]);
+    *out_slot = out;
 }
 
 /// Pure safe Rust LZ4 block compressor (hash-table accelerated 4-byte match finder).
@@ -420,14 +444,6 @@ fn lz4_decompress_block_into(
 
         if lit_len > compressed.len() - ip {
             return Err(PackError::CorruptLz4Stream);
-        }
-        let produced = out.len() - base_len;
-        if produced > expected_len || lit_len > expected_len - produced {
-            // Allow exact final mismatch reporting when literal-only stream exceeds expected_len
-            // only if caller expects DecompressedLengthMismatch; otherwise prevent OOM expansion.
-            if lit_len > compressed.len() - ip {
-                return Err(PackError::CorruptLz4Stream);
-            }
         }
         out.extend_from_slice(&compressed[ip..ip + lit_len]);
         ip += lit_len;

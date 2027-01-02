@@ -240,10 +240,10 @@ impl TextScanBatch {
 #[inline(always)]
 fn swar_mask_0f(word: u64) -> u64 {
     const MASK_0F: u64 = 0x0F0F_0F0F_0F0F_0F0F;
-    const LO_BITS: u64 = 0x0101_0101_0101_0101;
-    const HI_BITS: u64 = 0x8080_8080_8080_8080;
+    const LO_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
     let x = word ^ MASK_0F;
-    x.wrapping_sub(LO_BITS) & !x & HI_BITS
+    // Borrow-free exact zero-lane detector: bit 7 is set iff the corresponding lane equals 0x0F.
+    !(((x & LO_7F).wrapping_add(LO_7F)) | x | LO_7F)
 }
 
 #[inline(always)]
@@ -257,12 +257,14 @@ fn drain_swar_hits(
     while hits != 0 {
         let lane = (hits.trailing_zeros() >> 3) as usize;
         let pos = base + lane;
-        if let Some(kind) = classify_after_0f(bytes[pos + 1], bytes[pos + 2]) {
-            violations.push(OpcodeViolation {
-                binary_id,
-                offset: pos as u32,
-                kind,
-            });
+        if bytes[pos] == 0x0F {
+            if let Some(kind) = classify_after_0f(bytes[pos + 1], bytes[pos + 2]) {
+                violations.push(OpcodeViolation {
+                    binary_id,
+                    offset: pos as u32,
+                    kind,
+                });
+            }
         }
         hits &= hits - 1;
     }

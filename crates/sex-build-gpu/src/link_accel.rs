@@ -82,12 +82,11 @@ impl MergedStringTable {
     }
 }
 
-/// 64-bit SWAR NUL-byte scanner returning the relative index of the first `0x00` byte,
+/// 64-bit borrow-free SWAR NUL-byte scanner returning the relative index of the first `0x00` byte,
 /// or `bytes.len()` if none is found.
 #[inline]
 fn memchr_zero_swar(bytes: &[u8]) -> usize {
-    const LO_BITS: u64 = 0x0101_0101_0101_0101;
-    const HI_BITS: u64 = 0x8080_8080_8080_8080;
+    const LO_7F: u64 = 0x7F7F_7F7F_7F7F_7F7F;
     let mut i = 0usize;
     while i + 8 <= bytes.len() {
         let w = u64::from_le_bytes([
@@ -100,7 +99,7 @@ fn memchr_zero_swar(bytes: &[u8]) -> usize {
             bytes[i + 6],
             bytes[i + 7],
         ]);
-        let z = w.wrapping_sub(LO_BITS) & !w & HI_BITS;
+        let z = !(((w & LO_7F).wrapping_add(LO_7F)) | w | LO_7F);
         if z != 0 {
             return i + ((z.trailing_zeros() >> 3) as usize);
         }
