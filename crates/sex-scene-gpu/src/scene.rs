@@ -164,12 +164,26 @@ impl RectI32 {
 
     #[inline]
     pub const fn right(self) -> i32 {
-        self.x.saturating_add(self.w as i32)
+        let r = (self.x as i64) + (self.w as i64);
+        if r > i32::MAX as i64 {
+            i32::MAX
+        } else if r < i32::MIN as i64 {
+            i32::MIN
+        } else {
+            r as i32
+        }
     }
 
     #[inline]
     pub const fn bottom(self) -> i32 {
-        self.y.saturating_add(self.h as i32)
+        let b = (self.y as i64) + (self.h as i64);
+        if b > i32::MAX as i64 {
+            i32::MAX
+        } else if b < i32::MIN as i64 {
+            i32::MIN
+        } else {
+            b as i32
+        }
     }
 
     #[inline]
@@ -185,20 +199,28 @@ impl RectI32 {
     /// Compute the intersection of two rectangles (or `EMPTY` if disjoint).
     #[inline]
     pub fn intersect(self, other: Self) -> Self {
-        let x0 = if self.x > other.x { self.x } else { other.x };
-        let y0 = if self.y > other.y { self.y } else { other.y };
-        let r0 = self.right();
-        let r1 = other.right();
-        let x1 = if r0 < r1 { r0 } else { r1 };
-        let b0 = self.bottom();
-        let b1 = other.bottom();
-        let y1 = if b0 < b1 { b0 } else { b1 };
+        if self.is_empty() || other.is_empty() {
+            return Self::EMPTY;
+        }
+        let ax0 = self.x as i64;
+        let ay0 = self.y as i64;
+        let ax1 = ax0 + (self.w as i64);
+        let ay1 = ay0 + (self.h as i64);
+        let bx0 = other.x as i64;
+        let by0 = other.y as i64;
+        let bx1 = bx0 + (other.w as i64);
+        let by1 = by0 + (other.h as i64);
+
+        let x0 = if ax0 > bx0 { ax0 } else { bx0 };
+        let y0 = if ay0 > by0 { ay0 } else { by0 };
+        let x1 = if ax1 < bx1 { ax1 } else { bx1 };
+        let y1 = if ay1 < by1 { ay1 } else { by1 };
         if x1 <= x0 || y1 <= y0 {
             Self::EMPTY
         } else {
             Self {
-                x: x0,
-                y: y0,
+                x: x0 as i32,
+                y: y0 as i32,
                 w: (x1 - x0) as u32,
                 h: (y1 - y0) as u32,
             }
@@ -208,7 +230,18 @@ impl RectI32 {
     /// Returns `true` if `self` and `other` have non-empty overlap.
     #[inline]
     pub fn intersects(self, other: Self) -> bool {
-        !self.intersect(other).is_empty()
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
+        let ax0 = self.x as i64;
+        let ay0 = self.y as i64;
+        let ax1 = ax0 + (self.w as i64);
+        let ay1 = ay0 + (self.h as i64);
+        let bx0 = other.x as i64;
+        let by0 = other.y as i64;
+        let bx1 = bx0 + (other.w as i64);
+        let by1 = by0 + (other.h as i64);
+        ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1
     }
 
     /// Returns `true` if `self` completely contains `other`.
@@ -220,16 +253,28 @@ impl RectI32 {
         if self.is_empty() {
             return false;
         }
-        self.x <= other.x
-            && self.y <= other.y
-            && self.right() >= other.right()
-            && self.bottom() >= other.bottom()
+        let ax0 = self.x as i64;
+        let ay0 = self.y as i64;
+        let ax1 = ax0 + (self.w as i64);
+        let ay1 = ay0 + (self.h as i64);
+        let bx0 = other.x as i64;
+        let by0 = other.y as i64;
+        let bx1 = bx0 + (other.w as i64);
+        let by1 = by0 + (other.h as i64);
+        ax0 <= bx0 && ay0 <= by0 && ax1 >= bx1 && ay1 >= by1
     }
 
     /// Returns `true` if point `(px, py)` lies inside `[x, right) × [y, bottom)`.
     #[inline]
     pub const fn contains_point(self, px: i32, py: i32) -> bool {
-        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
+        let px64 = px as i64;
+        let py64 = py as i64;
+        let x0 = self.x as i64;
+        let y0 = self.y as i64;
+        px64 >= x0
+            && px64 < x0 + (self.w as i64)
+            && py64 >= y0
+            && py64 < y0 + (self.h as i64)
     }
 }
 
@@ -636,15 +681,37 @@ impl SceneOp {
     #[inline]
     pub fn visual_bounds(&self) -> RectI32 {
         if self.kind() == Some(SceneOpKind::DropShadow) {
-            let blur = f32::from_bits(self.payload[1]);
-            let spread = f32::from_bits(self.payload[4]);
+            let blur_raw = f32::from_bits(self.payload[1]);
+            let spread_raw = f32::from_bits(self.payload[4]);
+            let blur = if blur_raw.is_finite() && blur_raw > 0.0 {
+                blur_raw
+            } else {
+                0.0
+            };
+            let spread = if spread_raw.is_finite() && spread_raw > 0.0 {
+                spread_raw
+            } else {
+                0.0
+            };
             let off_x = (self.payload[3] & 0xFFFF) as u16 as i16 as i32;
             let off_y = ((self.payload[3] >> 16) & 0xFFFF) as u16 as i16 as i32;
-            let pad = (if blur > 0.0 { blur } else { 0.0 } + if spread > 0.0 { spread } else { 0.0 } + 1.0) as i32;
-            let x = (self.x as i32).saturating_add(off_x).saturating_sub(pad);
-            let y = (self.y as i32).saturating_add(off_y).saturating_sub(pad);
-            let w = (self.w as u32).saturating_add((pad * 2) as u32);
-            let h = (self.h as u32).saturating_add((pad * 2) as u32);
+            // Clamp padding so `pad * 2` and coordinate arithmetic can never overflow.
+            let max_pad = (i32::MAX / 2) as f32;
+            let sum = blur + spread + 1.0;
+            let pad_u32 = if sum.is_finite() && sum > 0.0 {
+                if sum > max_pad {
+                    (i32::MAX / 2) as u32
+                } else {
+                    sum as u32
+                }
+            } else {
+                1
+            };
+            let pad_i32 = pad_u32 as i32;
+            let x = (self.x as i32).saturating_add(off_x).saturating_sub(pad_i32);
+            let y = (self.y as i32).saturating_add(off_y).saturating_sub(pad_i32);
+            let w = (self.w as u32).saturating_add(pad_u32.saturating_mul(2));
+            let h = (self.h as u32).saturating_add(pad_u32.saturating_mul(2));
             RectI32::new(x, y, w, h)
         } else {
             self.bounds()
@@ -705,12 +772,15 @@ impl SceneOp {
             | SceneOpKind::VideoSurfaceRef
             | SceneOpKind::Viewport3dRef => {
                 let r = self.corner_radius();
+                if !r.is_finite() {
+                    return None;
+                }
                 if r <= 0.0 {
                     return Some(self.bounds());
                 }
-                // Shrink vertically by ceil(r) to obtain an inscribed rectangle
+                // Shrink by ceil(r) to obtain an inscribed rectangle
                 // guaranteed to lie strictly inside the rounded corners.
-                let inset = (r as u32).saturating_add(1);
+                let inset = (r.min(u32::MAX as f32) as u32).saturating_add(1);
                 if self.w as u32 <= inset.saturating_mul(2)
                     || self.h as u32 <= inset.saturating_mul(2)
                 {
@@ -962,9 +1032,9 @@ impl AppSceneBuffer {
 
     /// Serialize all retained ops into packed `u32` GPU words (`8 * op_count`).
     pub fn to_gpu_words(&self) -> Vec<u32> {
-        let mut words = Vec::with_capacity(self.ops.len() * 8);
-        for op in &self.ops {
-            words.extend_from_slice(&op.to_words());
+        let mut words = alloc::vec![0u32; self.ops.len() * 8];
+        for (dst, op) in words.chunks_exact_mut(8).zip(self.ops.iter()) {
+            dst.copy_from_slice(&op.to_words());
         }
         words
     }
