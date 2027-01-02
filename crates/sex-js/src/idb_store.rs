@@ -15,6 +15,7 @@
 //!   read-your-own-writes staging, explicit [`Transaction::commit`], explicit
 //!   [`Transaction::abort`], and implicit rollback on drop.
 
+use alloc::collections::btree_map::Entry;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -88,6 +89,15 @@ impl IdbKey {
         Self::Array(items)
     }
 
+    /// Returns `true` if this key and all nested array elements contain no `NaN`.
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Number(n) => !n.is_nan(),
+            Self::String(_) | Self::Binary(_) => true,
+            Self::Array(items) => items.iter().all(Self::is_valid),
+        }
+    }
+
     #[inline]
     fn type_rank(&self) -> u8 {
         match self {
@@ -120,11 +130,16 @@ impl Ord for IdbKey {
             return rank_ord;
         }
         match (self, other) {
-            (Self::Number(a), Self::Number(b)) => {
-                let na = if *a == 0.0 { 0.0 } else { *a };
-                let nb = if *b == 0.0 { 0.0 } else { *b };
-                na.total_cmp(&nb)
-            }
+            (Self::Number(a), Self::Number(b)) => match (a.is_nan(), b.is_nan()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => {
+                    let na = if *a == 0.0 { 0.0 } else { *a };
+                    let nb = if *b == 0.0 { 0.0 } else { *b };
+                    na.total_cmp(&nb)
+                }
+            },
             (Self::String(a), Self::String(b)) => a.cmp(b),
             (Self::Binary(a), Self::Binary(b)) => a.cmp(b),
             (Self::Array(a), Self::Array(b)) => a.cmp(b),
@@ -179,6 +194,9 @@ impl KeyRange {
         lower_open: bool,
         upper_open: bool,
     ) -> Result<Self, IdbError> {
+        if !lower.is_valid() || !upper.is_valid() {
+            return Err(IdbError::InvalidKey);
+        }
         match lower.cmp(&upper) {
             Ordering::Greater => Err(IdbError::DataError),
             Ordering::Equal if lower_open || upper_open => Err(IdbError::DataError),
@@ -188,6 +206,34 @@ impl KeyRange {
                 lower_open,
                 upper_open,
             }),
+        }
+    }
+
+    /// Returns `true` if this range matches no keys (e.g. a manually constructed inverted bound).
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Bound {
+                lower,
+                upper,
+                lower_open,
+                upper_open,
+            } => match lower.cmp(upper) {
+                Ordering::Greater => true,
+                Ordering::Equal => *lower_open || *upper_open,
+                Ordering::Less => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Converts this range into `core::ops::Bound` endpoints for `BTreeMap::range`,
+    /// returning `None` if the range is empty/inverted (preventing `BTreeMap::range` panics).
+    #[inline]
+    fn try_as_bounds(&self) -> Option<(Bound<&IdbKey>, Bound<&IdbKey>)> {
+        if self.is_empty() {
+            None
+        } else {
+            Some(self.as_bounds())
         }
     }
 
@@ -337,11 +383,114 @@ impl IndexSpec {
     }
 }
 
-/// Secondary B-Tree index mapping `index_key -> ordered set of primary keys`.
+/// Inline single-key bucket eliminating per-entry `BTreeSet` allocations for unique
+/// and 1-to-1 secondary index entries.
+#[derive(Clone, Debug)]
+enum IndexBucket {
+    One(IdbKey),
+    Many(BTreeSet<IdbKey>),
+}
+
+impl IndexBucket {
+    #[inline]
+    fn first(&self) -> Option<&IdbKey> {
+        match self {
+            Self::One(k) => Some(k),
+            Self::Many(set) => set.first(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(set) => set.len(),
+        }
+    }
+
+    #[inline]
+    fn has_other_than(&self, primary_key: &IdbKey) -> bool {
+        match self {
+            Self::One(k) => k != primary_key,
+            Self::Many(set) => set.iter().any(|existing| existing != primary_key),
+        }
+    }
+
+    fn insert(&mut self, primary_key: IdbKey) {
+        match self {
+            Self::One(existing) if *existing == primary_key => {}
+            Self::One(existing) => {
+                let prev = existing.clone();
+                let mut set = BTreeSet::new();
+                set.insert(prev);
+                set.insert(primary_key);
+                *self = Self::Many(set);
+            }
+            Self::Many(set) => {
+                set.insert(primary_key);
+            }
+        }
+    }
+
+    /// Removes `primary_key`, returning `true` if the bucket is now empty.
+    fn remove(&mut self, primary_key: &IdbKey) -> bool {
+        match self {
+            Self::One(k) => k == primary_key,
+            Self::Many(set) => {
+                set.remove(primary_key);
+                set.is_empty()
+            }
+        }
+    }
+
+    #[inline]
+    fn for_each(&self, f: &mut impl FnMut(&IdbKey)) {
+        match self {
+            Self::One(k) => f(k),
+            Self::Many(set) => {
+                for k in set {
+                    f(k);
+                }
+            }
+        }
+    }
+}
+
+/// Iterates deduplicated valid index keys referenced by `record` with zero allocations
+/// for non-`multi_entry` indexes and zero `IdbKey` clones.
+fn for_each_valid_index_key(spec: &IndexSpec, record: &IdbRecord, mut f: impl FnMut(&IdbKey)) {
+    let Some(keys) = record.index_keys.get(&spec.key_path) else {
+        return;
+    };
+    if keys.is_empty() {
+        return;
+    }
+    if !spec.multi_entry {
+        let first = &keys[0];
+        if first.is_valid() {
+            f(first);
+        }
+        return;
+    }
+    if keys.len() == 1 {
+        if keys[0].is_valid() {
+            f(&keys[0]);
+        }
+        return;
+    }
+    let mut refs: Vec<&IdbKey> = keys.iter().filter(|k| k.is_valid()).collect();
+    refs.sort_unstable();
+    refs.dedup();
+    for k in refs {
+        f(k);
+    }
+}
+
+/// Secondary B-Tree index mapping `index_key -> ordered primary key(s)`.
 #[derive(Clone, Debug)]
 pub struct SecondaryIndex {
     spec: IndexSpec,
-    entries: BTreeMap<IdbKey, BTreeSet<IdbKey>>,
+    entries: BTreeMap<IdbKey, IndexBucket>,
 }
 
 impl SecondaryIndex {
@@ -357,61 +506,46 @@ impl SecondaryIndex {
         &self.spec
     }
 
-    fn extract_keys<'a>(&self, record: &'a IdbRecord) -> Vec<IdbKey> {
-        let Some(keys) = record.index_keys.get(&self.spec.key_path) else {
-            return Vec::new();
-        };
-        if keys.is_empty() {
-            return Vec::new();
-        }
-        if self.spec.multi_entry {
-            // Deduplicate multi_entry keys per IDB spec.
-            let mut dedup = BTreeSet::new();
-            for k in keys {
-                dedup.insert(k.clone());
-            }
-            dedup.into_iter().collect()
-        } else {
-            alloc::vec![keys[0].clone()]
-        }
-    }
-
-    fn check_unique(&self, primary_key: &IdbKey, new_keys: &[IdbKey]) -> Result<(), IdbError> {
+    fn check_unique(&self, primary_key: &IdbKey, record: &IdbRecord) -> Result<(), IdbError> {
         if !self.spec.unique {
             return Ok(());
         }
-        for ik in new_keys {
-            if let Some(pks) = self.entries.get(ik) {
-                if pks.iter().any(|existing| existing != primary_key) {
-                    return Err(IdbError::ConstraintError);
+        let mut err = Ok(());
+        for_each_valid_index_key(&self.spec, record, |ik| {
+            if err.is_ok() {
+                if let Some(bucket) = self.entries.get(ik) {
+                    if bucket.has_other_than(primary_key) {
+                        err = Err(IdbError::ConstraintError);
+                    }
                 }
             }
-        }
-        Ok(())
+        });
+        err
     }
 
-    fn insert_record(&mut self, primary_key: &IdbKey, keys: &[IdbKey]) {
-        for ik in keys {
-            self.entries
-                .entry(ik.clone())
-                .or_default()
-                .insert(primary_key.clone());
-        }
+    fn insert_record(&mut self, primary_key: &IdbKey, record: &IdbRecord) {
+        let spec = &self.spec;
+        let entries = &mut self.entries;
+        for_each_valid_index_key(spec, record, |ik| match entries.get_mut(ik) {
+            Some(bucket) => bucket.insert(primary_key.clone()),
+            None => {
+                entries.insert(ik.clone(), IndexBucket::One(primary_key.clone()));
+            }
+        });
     }
 
     fn remove_record(&mut self, primary_key: &IdbKey, record: &IdbRecord) {
-        let keys = self.extract_keys(record);
-        for ik in &keys {
-            let empty = if let Some(pks) = self.entries.get_mut(ik) {
-                pks.remove(primary_key);
-                pks.is_empty()
-            } else {
-                false
+        let spec = &self.spec;
+        let entries = &mut self.entries;
+        for_each_valid_index_key(spec, record, |ik| {
+            let empty = match entries.get_mut(ik) {
+                Some(bucket) => bucket.remove(primary_key),
+                None => false,
             };
             if empty {
-                self.entries.remove(ik);
+                entries.remove(ik);
             }
-        }
+        });
     }
 
     fn clear(&mut self) {
@@ -420,7 +554,29 @@ impl SecondaryIndex {
 
     /// Returns the first primary key matching `index_key`.
     pub fn get_key(&self, index_key: &IdbKey) -> Option<&IdbKey> {
-        self.entries.get(index_key).and_then(|pks| pks.first())
+        if !index_key.is_valid() {
+            return None;
+        }
+        self.entries.get(index_key).and_then(IndexBucket::first)
+    }
+
+    /// Iterates primary keys matching `range` (or all if `None`) without cloning index keys.
+    fn for_each_pk(&self, range: Option<&KeyRange>, mut f: impl FnMut(&IdbKey)) {
+        match range {
+            Some(r) => {
+                let Some((lo, hi)) = r.try_as_bounds() else {
+                    return;
+                };
+                for (_, bucket) in self.entries.range::<IdbKey, _>((lo, hi)) {
+                    bucket.for_each(&mut f);
+                }
+            }
+            None => {
+                for bucket in self.entries.values() {
+                    bucket.for_each(&mut f);
+                }
+            }
+        }
     }
 
     /// Returns all `(index_key, primary_key)` pairs within `range` (or all if `None`).
@@ -428,18 +584,20 @@ impl SecondaryIndex {
         let mut out = Vec::new();
         match range {
             Some(r) => {
-                let (lo, hi) = r.as_bounds();
-                for (ik, pks) in self.entries.range::<IdbKey, _>((lo, hi)) {
-                    for pk in pks {
+                let Some((lo, hi)) = r.try_as_bounds() else {
+                    return out;
+                };
+                for (ik, bucket) in self.entries.range::<IdbKey, _>((lo, hi)) {
+                    bucket.for_each(&mut |pk| {
                         out.push((ik.clone(), pk.clone()));
-                    }
+                    });
                 }
             }
             None => {
-                for (ik, pks) in &self.entries {
-                    for pk in pks {
+                for (ik, bucket) in &self.entries {
+                    bucket.for_each(&mut |pk| {
                         out.push((ik.clone(), pk.clone()));
-                    }
+                    });
                 }
             }
         }
@@ -450,13 +608,15 @@ impl SecondaryIndex {
     pub fn count(&self, range: Option<&KeyRange>) -> usize {
         match range {
             Some(r) => {
-                let (lo, hi) = r.as_bounds();
+                let Some((lo, hi)) = r.try_as_bounds() else {
+                    return 0;
+                };
                 self.entries
                     .range::<IdbKey, _>((lo, hi))
-                    .map(|(_, pks)| pks.len())
+                    .map(|(_, bucket)| bucket.len())
                     .sum()
             }
-            None => self.entries.values().map(BTreeSet::len).sum(),
+            None => self.entries.values().map(IndexBucket::len).sum(),
         }
     }
 }
@@ -522,9 +682,8 @@ impl ObjectStore {
         }
         let mut idx = SecondaryIndex::new(spec);
         for (pk, rec) in &self.records {
-            let keys = idx.extract_keys(rec);
-            idx.check_unique(pk, &keys)?;
-            idx.insert_record(pk, &keys);
+            idx.check_unique(pk, rec)?;
+            idx.insert_record(pk, rec);
         }
         self.indexes.insert(idx.spec.name.clone(), idx);
         Ok(())
@@ -535,22 +694,26 @@ impl ObjectStore {
         self.indexes.remove(name).map(|_| ()).ok_or(IdbError::NotFound)
     }
 
-    fn resolve_key(&mut self, key: Option<IdbKey>) -> Result<IdbKey, IdbError> {
+    /// Validates `key` and computes the next `auto_increment` value without mutating state.
+    fn resolve_key_candidate(&self, key: Option<IdbKey>) -> Result<(IdbKey, u64), IdbError> {
         match key {
             Some(k) => {
+                if !k.is_valid() {
+                    return Err(IdbError::InvalidKey);
+                }
+                let mut next = self.next_auto_key;
                 if self.options.auto_increment {
                     if let IdbKey::Number(n) = k {
-                        if n >= self.next_auto_key as f64 && n.is_finite() {
-                            self.next_auto_key = (n as u64).saturating_add(1);
+                        if n >= next as f64 && n.is_finite() {
+                            next = (n as u64).saturating_add(1);
                         }
                     }
                 }
-                Ok(k)
+                Ok((k, next))
             }
             None if self.options.auto_increment => {
                 let k = self.next_auto_key;
-                self.next_auto_key = self.next_auto_key.saturating_add(1);
-                Ok(IdbKey::Number(k as f64))
+                Ok((IdbKey::Number(k as f64), k.saturating_add(1)))
             }
             None => Err(IdbError::MissingKey),
         }
@@ -558,52 +721,94 @@ impl ObjectStore {
 
     /// Inserts or replaces a record, updating all secondary indexes atomically.
     pub fn put(&mut self, key: Option<IdbKey>, record: IdbRecord) -> Result<IdbKey, IdbError> {
-        let pk = self.resolve_key(key)?;
-        self.write_checked(pk, record, true)
+        let (pk, _prev, _prev_next) = self.write_journaled(key, record, true)?;
+        Ok(pk)
     }
 
     /// Inserts a record only if `key` does not already exist.
     pub fn add(&mut self, key: Option<IdbKey>, record: IdbRecord) -> Result<IdbKey, IdbError> {
-        let pk = self.resolve_key(key)?;
-        if self.records.contains_key(&pk) {
-            return Err(IdbError::ConstraintError);
-        }
-        self.write_checked(pk, record, false)
+        let (pk, _prev, _prev_next) = self.write_journaled(key, record, false)?;
+        Ok(pk)
     }
 
-    fn write_checked(
+    fn write_journaled(
         &mut self,
-        pk: IdbKey,
+        key: Option<IdbKey>,
         record: IdbRecord,
         allow_overwrite: bool,
-    ) -> Result<IdbKey, IdbError> {
+    ) -> Result<(IdbKey, Option<IdbRecord>, u64), IdbError> {
+        let (pk, new_next) = self.resolve_key_candidate(key)?;
         if !allow_overwrite && self.records.contains_key(&pk) {
             return Err(IdbError::ConstraintError);
         }
 
-        // Pre-validate all unique index constraints before mutating any state.
-        let mut extracted: Vec<(String, Vec<IdbKey>)> = Vec::with_capacity(self.indexes.len());
-        for (idx_name, idx) in &self.indexes {
-            let keys = idx.extract_keys(&record);
-            idx.check_unique(&pk, &keys)?;
-            extracted.push((idx_name.clone(), keys));
+        // Pre-validate all unique index constraints before mutating any state or auto_increment.
+        for idx in self.indexes.values() {
+            idx.check_unique(&pk, &record)?;
         }
 
-        // Remove old index entries if overwriting an existing record.
-        if let Some(old_rec) = self.records.insert(pk.clone(), record) {
-            for idx in self.indexes.values_mut() {
-                idx.remove_record(&pk, &old_rec);
+        let prev_next = self.next_auto_key;
+        self.next_auto_key = new_next;
+
+        let old_rec = self.records.insert(pk.clone(), record);
+        if !self.indexes.is_empty() {
+            if let Some(ref old) = old_rec {
+                for idx in self.indexes.values_mut() {
+                    idx.remove_record(&pk, old);
+                }
+            }
+            if let Some(new_rec) = self.records.get(&pk) {
+                for idx in self.indexes.values_mut() {
+                    idx.insert_record(&pk, new_rec);
+                }
             }
         }
 
-        // Insert new index entries.
-        for (idx_name, keys) in extracted {
-            if let Some(idx) = self.indexes.get_mut(&idx_name) {
-                idx.insert_record(&pk, &keys);
+        Ok((pk, old_rec, prev_next))
+    }
+
+    /// Reverts a previous `put`/`add` during transaction rollback.
+    fn undo_write(&mut self, key: IdbKey, prev_record: Option<IdbRecord>, prev_next_auto_key: u64) {
+        self.next_auto_key = prev_next_auto_key;
+        match prev_record {
+            Some(prev) => {
+                if let Some(cur) = self.records.insert(key.clone(), prev) {
+                    if !self.indexes.is_empty() {
+                        for idx in self.indexes.values_mut() {
+                            idx.remove_record(&key, &cur);
+                        }
+                    }
+                }
+                if !self.indexes.is_empty() {
+                    if let Some(restored) = self.records.get(&key) {
+                        for idx in self.indexes.values_mut() {
+                            idx.insert_record(&key, restored);
+                        }
+                    }
+                }
+            }
+            None => {
+                if let Some(cur) = self.records.remove(&key) {
+                    if !self.indexes.is_empty() {
+                        for idx in self.indexes.values_mut() {
+                            idx.remove_record(&key, &cur);
+                        }
+                    }
+                }
             }
         }
+    }
 
-        Ok(pk)
+    /// Reverts a previous `delete` during transaction rollback.
+    fn undo_delete(&mut self, key: IdbKey, prev_record: IdbRecord) {
+        self.records.insert(key.clone(), prev_record);
+        if !self.indexes.is_empty() {
+            if let Some(restored) = self.records.get(&key) {
+                for idx in self.indexes.values_mut() {
+                    idx.insert_record(&key, restored);
+                }
+            }
+        }
     }
 
     /// Retrieves a record by exact primary key.
@@ -615,7 +820,9 @@ impl ObjectStore {
     pub fn get_all(&self, range: Option<&KeyRange>) -> Vec<(&IdbKey, &IdbRecord)> {
         match range {
             Some(r) => {
-                let (lo, hi) = r.as_bounds();
+                let Some((lo, hi)) = r.try_as_bounds() else {
+                    return Vec::new();
+                };
                 self.records.range::<IdbKey, _>((lo, hi)).collect()
             }
             None => self.records.iter().collect(),
@@ -626,8 +833,13 @@ impl ObjectStore {
     pub fn get_all_keys(&self, range: Option<&KeyRange>) -> Vec<&IdbKey> {
         match range {
             Some(r) => {
-                let (lo, hi) = r.as_bounds();
-                self.records.range::<IdbKey, _>((lo, hi)).map(|(k, _)| k).collect()
+                let Some((lo, hi)) = r.try_as_bounds() else {
+                    return Vec::new();
+                };
+                self.records
+                    .range::<IdbKey, _>((lo, hi))
+                    .map(|(k, _)| k)
+                    .collect()
             }
             None => self.records.keys().collect(),
         }
@@ -635,14 +847,17 @@ impl ObjectStore {
 
     /// Deletes a record by exact primary key, returning `true` if a record was removed.
     pub fn delete(&mut self, key: &IdbKey) -> bool {
-        if let Some(old_rec) = self.records.remove(key) {
+        self.delete_journaled(key).is_some()
+    }
+
+    fn delete_journaled(&mut self, key: &IdbKey) -> Option<IdbRecord> {
+        let old_rec = self.records.remove(key)?;
+        if !self.indexes.is_empty() {
             for idx in self.indexes.values_mut() {
                 idx.remove_record(key, &old_rec);
             }
-            true
-        } else {
-            false
         }
+        Some(old_rec)
     }
 
     /// Deletes all records whose primary key falls within `range`, returning count removed.
@@ -673,7 +888,9 @@ impl ObjectStore {
     pub fn count(&self, range: Option<&KeyRange>) -> usize {
         match range {
             Some(r) => {
-                let (lo, hi) = r.as_bounds();
+                let Some((lo, hi)) = r.try_as_bounds() else {
+                    return 0;
+                };
                 self.records.range::<IdbKey, _>((lo, hi)).count()
             }
             None => self.records.len(),
@@ -702,13 +919,12 @@ impl ObjectStore {
         range: Option<&KeyRange>,
     ) -> Result<Vec<(IdbKey, &IdbRecord)>, IdbError> {
         let idx = self.indexes.get(index_name).ok_or(IdbError::NotFound)?;
-        let pairs = idx.scan_keys(range);
-        let mut out = Vec::with_capacity(pairs.len());
-        for (_ik, pk) in pairs {
-            if let Some(rec) = self.records.get(&pk) {
-                out.push((pk, rec));
+        let mut out = Vec::new();
+        idx.for_each_pk(range, |pk| {
+            if let Some(rec) = self.records.get(pk) {
+                out.push((pk.clone(), rec));
             }
-        }
+        });
         Ok(out)
     }
 
@@ -770,12 +986,10 @@ impl IdbDatabase {
         name: &str,
         options: ObjectStoreOptions,
     ) -> Result<&mut ObjectStore, IdbError> {
-        if self.stores.contains_key(name) {
-            return Err(IdbError::AlreadyExists);
+        match self.stores.entry(name.to_string()) {
+            Entry::Occupied(_) => Err(IdbError::AlreadyExists),
+            Entry::Vacant(v) => Ok(v.insert(ObjectStore::new(name, options))),
         }
-        self.stores
-            .insert(name.to_string(), ObjectStore::new(name, options));
-        Ok(self.stores.get_mut(name).unwrap())
     }
 
     /// Deletes an object store from the database.
@@ -803,16 +1017,19 @@ impl IdbDatabase {
         store_names: &[&str],
         mode: TransactionMode,
     ) -> Result<Transaction<'a>, IdbError> {
-        let mut scope = BTreeSet::new();
+        let mut scope = Vec::new();
         if mode != TransactionMode::VersionChange {
             if store_names.is_empty() {
                 return Err(IdbError::NotFound);
             }
+            scope.reserve(store_names.len());
             for &s in store_names {
                 if !self.stores.contains_key(s) {
                     return Err(IdbError::NotFound);
                 }
-                scope.insert(s.to_string());
+                if !scope.iter().any(|existing: &String| existing == s) {
+                    scope.push(s.to_string());
+                }
             }
         }
         Ok(Transaction {
@@ -820,7 +1037,7 @@ impl IdbDatabase {
             mode,
             state: TransactionState::Active,
             scope,
-            staged: BTreeMap::new(),
+            undo_log: Vec::new(),
         })
     }
 }
@@ -846,19 +1063,22 @@ impl IdbEngine {
         if version == 0 {
             return Err(IdbError::VersionError);
         }
-        if let Some(existing) = self.databases.get(name) {
-            if version < existing.version {
+        if self.databases.contains_key(name) {
+            let db = self.databases.get_mut(name).ok_or(IdbError::NotFound)?;
+            if version < db.version {
                 return Err(IdbError::VersionError);
             }
+            if version > db.version {
+                db.version = version;
+            }
+            Ok(db)
         } else {
             let db = IdbDatabase::new(name, version)?;
-            self.databases.insert(name.to_string(), db);
+            match self.databases.entry(name.to_string()) {
+                Entry::Occupied(o) => Ok(o.into_mut()),
+                Entry::Vacant(v) => Ok(v.insert(db)),
+            }
         }
-        let db = self.databases.get_mut(name).unwrap();
-        if version > db.version {
-            db.version = version;
-        }
-        Ok(db)
     }
 
     /// Deletes a database by name, returning `true` if it existed.
@@ -879,16 +1099,45 @@ impl IdbEngine {
     }
 }
 
-/// Atomic IndexedDB transaction with staged read-your-own-writes and full
-/// rollback on [`Transaction::abort`] or drop without [`Transaction::commit`].
+enum UndoEntry {
+    Put {
+        store: String,
+        key: IdbKey,
+        prev_record: Option<IdbRecord>,
+        prev_next_auto_key: u64,
+    },
+    Delete {
+        store: String,
+        key: IdbKey,
+        prev_record: IdbRecord,
+    },
+    Clear {
+        store: String,
+        prev_store: ObjectStore,
+    },
+    CreateStore {
+        name: String,
+    },
+    DeleteStore {
+        name: String,
+        prev_store: ObjectStore,
+    },
+    CreateIndex {
+        store: String,
+        index_name: String,
+    },
+}
+
+/// Atomic IndexedDB transaction using in-place mutations and an exact LIFO undo journal.
+///
+/// Gives `O(K log N)` write/commit/rollback cost (where `K` is the number of mutated records)
+/// with full rollback on [`Transaction::abort`] or drop without [`Transaction::commit`].
 pub struct Transaction<'a> {
     db: &'a mut IdbDatabase,
     mode: TransactionMode,
     state: TransactionState,
-    scope: BTreeSet<String>,
-    /// Staged per-store overlays: `Some(store)` for modified/created stores,
-    /// `None` for stores deleted within a `VersionChange` transaction.
-    staged: BTreeMap<String, Option<ObjectStore>>,
+    scope: Vec<String>,
+    undo_log: Vec<UndoEntry>,
 }
 
 impl<'a> Transaction<'a> {
@@ -928,40 +1177,69 @@ impl<'a> Transaction<'a> {
         }
     }
 
+    #[inline]
     fn check_scope(&self, store: &str) -> Result<(), IdbError> {
-        if self.mode == TransactionMode::VersionChange || self.scope.contains(store) {
+        if self.mode == TransactionMode::VersionChange
+            || self.scope.iter().any(|s| s == store)
+        {
             Ok(())
         } else {
             Err(IdbError::NotFound)
         }
     }
 
+    #[inline]
     fn read_store(&self, store: &str) -> Result<&ObjectStore, IdbError> {
         self.ensure_active()?;
         self.check_scope(store)?;
-        if let Some(entry) = self.staged.get(store) {
-            entry.as_ref().ok_or(IdbError::NotFound)
-        } else {
-            self.db.stores.get(store).ok_or(IdbError::NotFound)
-        }
+        self.db.stores.get(store).ok_or(IdbError::NotFound)
     }
 
+    #[inline]
     fn write_store(&mut self, store: &str) -> Result<&mut ObjectStore, IdbError> {
         self.ensure_writable()?;
         self.check_scope(store)?;
-        if !self.staged.contains_key(store) {
-            let cloned = self
-                .db
-                .stores
-                .get(store)
-                .cloned()
-                .ok_or(IdbError::NotFound)?;
-            self.staged.insert(store.to_string(), Some(cloned));
+        self.db.stores.get_mut(store).ok_or(IdbError::NotFound)
+    }
+
+    fn rollback_inner(&mut self) {
+        for entry in self.undo_log.drain(..).rev() {
+            match entry {
+                UndoEntry::Put {
+                    store,
+                    key,
+                    prev_record,
+                    prev_next_auto_key,
+                } => {
+                    if let Some(s) = self.db.stores.get_mut(&store) {
+                        s.undo_write(key, prev_record, prev_next_auto_key);
+                    }
+                }
+                UndoEntry::Delete {
+                    store,
+                    key,
+                    prev_record,
+                } => {
+                    if let Some(s) = self.db.stores.get_mut(&store) {
+                        s.undo_delete(key, prev_record);
+                    }
+                }
+                UndoEntry::Clear { store, prev_store } => {
+                    self.db.stores.insert(store, prev_store);
+                }
+                UndoEntry::CreateStore { name } => {
+                    self.db.stores.remove(&name);
+                }
+                UndoEntry::DeleteStore { name, prev_store } => {
+                    self.db.stores.insert(name, prev_store);
+                }
+                UndoEntry::CreateIndex { store, index_name } => {
+                    if let Some(s) = self.db.stores.get_mut(&store) {
+                        s.indexes.remove(&index_name);
+                    }
+                }
+            }
         }
-        self.staged
-            .get_mut(store)
-            .and_then(Option::as_mut)
-            .ok_or(IdbError::NotFound)
     }
 
     /// Creates a new object store inside a `VersionChange` transaction (rolled
@@ -972,38 +1250,39 @@ impl<'a> Transaction<'a> {
         options: ObjectStoreOptions,
     ) -> Result<(), IdbError> {
         self.ensure_version_change()?;
-        let exists = match self.staged.get(name) {
-            Some(Some(_)) => true,
-            Some(None) => false,
-            None => self.db.stores.contains_key(name),
-        };
-        if exists {
-            return Err(IdbError::AlreadyExists);
+        match self.db.stores.entry(name.to_string()) {
+            Entry::Occupied(_) => Err(IdbError::AlreadyExists),
+            Entry::Vacant(v) => {
+                v.insert(ObjectStore::new(name, options));
+                self.undo_log.push(UndoEntry::CreateStore {
+                    name: name.to_string(),
+                });
+                Ok(())
+            }
         }
-        self.staged
-            .insert(name.to_string(), Some(ObjectStore::new(name, options)));
-        Ok(())
     }
 
     /// Deletes an object store inside a `VersionChange` transaction.
     pub fn delete_object_store(&mut self, name: &str) -> Result<(), IdbError> {
         self.ensure_version_change()?;
-        let exists = match self.staged.get(name) {
-            Some(Some(_)) => true,
-            Some(None) => false,
-            None => self.db.stores.contains_key(name),
-        };
-        if !exists {
-            return Err(IdbError::NotFound);
-        }
-        self.staged.insert(name.to_string(), None);
+        let prev_store = self.db.stores.remove(name).ok_or(IdbError::NotFound)?;
+        self.undo_log.push(UndoEntry::DeleteStore {
+            name: name.to_string(),
+            prev_store,
+        });
         Ok(())
     }
 
     /// Creates a secondary index inside a `VersionChange` transaction.
     pub fn create_index(&mut self, store: &str, spec: IndexSpec) -> Result<(), IdbError> {
         self.ensure_version_change()?;
-        self.write_store(store)?.create_index(spec)
+        let index_name = spec.name.clone();
+        self.write_store(store)?.create_index(spec)?;
+        self.undo_log.push(UndoEntry::CreateIndex {
+            store: store.to_string(),
+            index_name,
+        });
+        Ok(())
     }
 
     /// Inserts or replaces a record in `store`.
@@ -1013,7 +1292,15 @@ impl<'a> Transaction<'a> {
         key: Option<IdbKey>,
         record: IdbRecord,
     ) -> Result<IdbKey, IdbError> {
-        self.write_store(store)?.put(key, record)
+        let (pk, prev_record, prev_next_auto_key) =
+            self.write_store(store)?.write_journaled(key, record, true)?;
+        self.undo_log.push(UndoEntry::Put {
+            store: store.to_string(),
+            key: pk.clone(),
+            prev_record,
+            prev_next_auto_key,
+        });
+        Ok(pk)
     }
 
     /// Inserts a record in `store`, failing with `ConstraintError` if key exists.
@@ -1023,7 +1310,15 @@ impl<'a> Transaction<'a> {
         key: Option<IdbKey>,
         record: IdbRecord,
     ) -> Result<IdbKey, IdbError> {
-        self.write_store(store)?.add(key, record)
+        let (pk, prev_record, prev_next_auto_key) =
+            self.write_store(store)?.write_journaled(key, record, false)?;
+        self.undo_log.push(UndoEntry::Put {
+            store: store.to_string(),
+            key: pk.clone(),
+            prev_record,
+            prev_next_auto_key,
+        });
+        Ok(pk)
     }
 
     /// Retrieves a record by exact primary key (reflecting uncommitted writes in this transaction).
@@ -1042,17 +1337,59 @@ impl<'a> Transaction<'a> {
 
     /// Deletes a record by exact primary key.
     pub fn delete(&mut self, store: &str, key: &IdbKey) -> Result<bool, IdbError> {
-        Ok(self.write_store(store)?.delete(key))
+        if let Some(prev_record) = self.write_store(store)?.delete_journaled(key) {
+            self.undo_log.push(UndoEntry::Delete {
+                store: store.to_string(),
+                key: key.clone(),
+                prev_record,
+            });
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Deletes all records matching `range`.
     pub fn delete_range(&mut self, store: &str, range: &KeyRange) -> Result<usize, IdbError> {
-        Ok(self.write_store(store)?.delete_range(range))
+        let s = self.write_store(store)?;
+        let keys: Vec<IdbKey> = s.get_all_keys(Some(range)).into_iter().cloned().collect();
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut removed = 0;
+        let mut entries = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(prev_record) = s.delete_journaled(&k) {
+                entries.push((k, prev_record));
+                removed += 1;
+            }
+        }
+        let store_name = store.to_string();
+        for (key, prev_record) in entries {
+            self.undo_log.push(UndoEntry::Delete {
+                store: store_name.clone(),
+                key,
+                prev_record,
+            });
+        }
+        Ok(removed)
     }
 
-    /// Clears all records in `store`.
+    /// Clears all records in `store` (preserving `next_auto_key` and index definitions).
     pub fn clear(&mut self, store: &str) -> Result<(), IdbError> {
-        self.write_store(store)?.clear();
+        let s = self.write_store(store)?;
+        let mut fresh = ObjectStore::new(s.name.as_str(), s.options.clone());
+        fresh.next_auto_key = s.next_auto_key;
+        for spec in s.indexes.values().map(|i| &i.spec) {
+            fresh
+                .indexes
+                .insert(spec.name.clone(), SecondaryIndex::new(spec.clone()));
+        }
+        let prev_store = core::mem::replace(s, fresh);
+        self.undo_log.push(UndoEntry::Clear {
+            store: store.to_string(),
+            prev_store,
+        });
         Ok(())
     }
 
@@ -1101,28 +1438,27 @@ impl<'a> Transaction<'a> {
         self.read_store(store)?.index_count(index_name, range)
     }
 
-    /// Atomically commits all staged changes to the database.
+    /// Atomically commits all in-place changes to the database.
     pub fn commit(mut self) -> Result<(), IdbError> {
         self.ensure_active()?;
-        let staged = core::mem::take(&mut self.staged);
-        for (name, overlay) in staged {
-            match overlay {
-                Some(store) => {
-                    self.db.stores.insert(name, store);
-                }
-                None => {
-                    self.db.stores.remove(&name);
-                }
-            }
-        }
+        self.undo_log.clear();
         self.state = TransactionState::Committed;
         Ok(())
     }
 
-    /// Atomically aborts the transaction, discarding all staged mutations.
+    /// Atomically aborts the transaction, replaying the undo journal in reverse order.
     pub fn abort(mut self) {
-        self.staged.clear();
+        self.rollback_inner();
         self.state = TransactionState::Aborted;
+    }
+}
+
+impl<'a> Drop for Transaction<'a> {
+    fn drop(&mut self) {
+        if self.state == TransactionState::Active {
+            self.rollback_inner();
+            self.state = TransactionState::Aborted;
+        }
     }
 }
 
