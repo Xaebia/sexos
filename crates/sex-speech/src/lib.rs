@@ -18,12 +18,15 @@
 //! eSpeak NG keeps global state, so one utterance is synthesised at a time; a second
 //! caller waits for the first to finish.
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(espeak), forbid(unsafe_code))]
 
 extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
+#[forbid(unsafe_code)]
 pub mod mel_spectrogram;
+#[forbid(unsafe_code)]
 pub mod whisper_decoder;
 
 /// Samples a second of the PCM [`speak`] produces (eSpeak NG's own rate).
@@ -53,7 +56,9 @@ pub struct Spoken {
 
 impl Spoken {
     /// Length of the sound in milliseconds.
-    pub fn ms(&self) -> u64 { self.samples as u64 * 1000 / SAMPLE_RATE as u64 }
+    pub fn ms(&self) -> u64 {
+        ((self.samples as u128 * 1000) / SAMPLE_RATE as u128) as u64
+    }
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -67,6 +72,7 @@ pub fn stop() { if BUSY.load(Ordering::Acquire) { STOP.store(true, Ordering::Rel
 /// True while an utterance is being synthesised.
 pub fn speaking() -> bool { BUSY.load(Ordering::Acquire) }
 
+#[cfg(espeak)]
 struct Sink<'a> {
     out: &'a mut dyn FnMut(&[i16]),
     samples: usize,
