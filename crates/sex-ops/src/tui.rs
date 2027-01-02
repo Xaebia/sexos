@@ -8,6 +8,7 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use crate::manifest::DenimPolicy;
 use crate::supervisor::{EngineState, FindingSeverity, OpsWorkspace};
@@ -294,14 +295,15 @@ fn render_help(st: &Style) -> String {
 
 fn render_status(ws: &OpsWorkspace, st: &Style) -> String {
     let denim = ws.telemetry.denim_summary();
-    let mut out = String::new();
+    let mut out = String::with_capacity(256 + ws.manifest.engines.len() * 96);
     out.push_str(&st.bold(&format!(
         "SexOS Server Workspace — {} ({})\n",
         ws.manifest.server.hostname,
         ws.manifest.server.profile.as_str()
     )));
-    out.push_str(&format!(
-        "CPU: {}.{}% ({} cores, VPN WG {}.{}%) | RAM: {} MiB resident / {} MiB total | Denim Saved: {} MiB ({}.{:02}x) | Swap: {} MiB\n\n",
+    let _ = writeln!(
+        out,
+        "CPU: {}.{}% ({} cores, VPN WG {}.{}%) | RAM: {} MiB resident / {} MiB total | Denim Saved: {} MiB ({}.{:02}x) | Swap: {} MiB\n",
         ws.telemetry.host.cpu_usage_pct_x10 / 10,
         ws.telemetry.host.cpu_usage_pct_x10 % 10,
         ws.telemetry.host.cpu_cores,
@@ -313,14 +315,15 @@ fn render_status(ws: &OpsWorkspace, st: &Style) -> String {
         denim.aggregate_ratio_x100 / 100,
         denim.aggregate_ratio_x100 % 100,
         ws.telemetry.host.swap_used_mib
-    ));
+    );
     out.push_str(&st.bold(&format!(
         "{:<16} {:<12} {:<7} {:<15} {:<10} {:<10} {:<6}\n",
         "ENGINE", "STATE", "PKU", "DENIM POLICY", "RESIDENT", "RATIO", "GEN"
     )));
     for eng in &ws.manifest.engines {
-        let rt = &ws.runtimes[&eng.name];
-        let mem = &ws.telemetry.engines[&eng.name];
+        let Some(rt) = ws.runtimes.get(&eng.name) else {
+            continue;
+        };
         let state_str = match rt.state {
             EngineState::Healthy => st.green(rt.state.as_str()),
             EngineState::Degraded | EngineState::Backoff | EngineState::Hotswapping => {
@@ -329,10 +332,13 @@ fn render_status(ws: &OpsWorkspace, st: &Style) -> String {
             EngineState::Quarantined => st.red(rt.state.as_str()),
             EngineState::Stopped | EngineState::Starting => st.cyan(rt.state.as_str()),
         };
-        let ratio = mem.compression_ratio_x100();
-        let resident_mib = mem.total_resident_kib() / 1024;
-        out.push_str(&format!(
-            "{:<16} {:<12} PKEY_{:<2} {:<15} {:>5} MiB  {}.{:02}x      g{}\n",
+        let (resident_mib, ratio) = match ws.telemetry.engines.get(&eng.name) {
+            Some(mem) => (mem.total_resident_kib() / 1024, mem.compression_ratio_x100()),
+            None => (0, 100),
+        };
+        let _ = writeln!(
+            out,
+            "{:<16} {:<12} PKEY_{:<2} {:<15} {:>5} MiB  {}.{:02}x      g{}",
             eng.name,
             state_str,
             eng.pku_key,
@@ -341,7 +347,7 @@ fn render_status(ws: &OpsWorkspace, st: &Style) -> String {
             ratio / 100,
             ratio % 100,
             rt.generation
-        ));
+        );
     }
     out
 }
@@ -594,23 +600,100 @@ fn render_logs(ws: &OpsWorkspace, st: &Style) -> String {
     out
 }
 
-/// Strip ANSI escape sequences (`ESC [ ... m` / CSI) so terminal output is safe for WebUI rendering.
+/// Strip ANSI escape sequences (CSI `ESC [ ...`, OSC `ESC ] ...`, 2-byte ESC,
+/// 8-bit C1 CSI `U+009B`, DEL `0x7F`, and C0/C1 control codes) so terminal
+/// output is safe for WebUI rendering. Uses bulk slice copies on clean runs.
 pub fn strip_ansi(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for ch in chars.by_ref() {
-                    if ('@'..='~').contains(&ch) {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut start = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        // Fast path: printable ASCII, LF, TAB.
+        if (0x20..=0x7E).contains(&b) || b == b'\n' || b == b'\t' {
+            i += 1;
+            continue;
+        }
+        // Fast path: non-C1 UTF-8 multibyte bytes (C1 controls are 0xC2 0x80..=0x9F).
+        if b >= 0x80 && !(b == 0xC2 && i + 1 < len && (0x80..=0x9F).contains(&bytes[i + 1])) {
+            i += 1;
+            continue;
+        }
+
+        if start < i {
+            out.push_str(&input[start..i]);
+        }
+
+        if b == 0x1B {
+            i += 1;
+            if i < len {
+                match bytes[i] {
+                    b'[' => {
+                        // CSI: ESC [ params intermediates final(0x40..=0x7E)
+                        i += 1;
+                        while i < len {
+                            let cb = bytes[i];
+                            i += 1;
+                            if (0x40..=0x7E).contains(&cb) {
+                                break;
+                            }
+                        }
+                    }
+                    b']' => {
+                        // OSC: ESC ] ... (BEL | ST `ESC \`)
+                        i += 1;
+                        while i < len {
+                            if bytes[i] == 0x07 {
+                                i += 1;
+                                break;
+                            }
+                            if bytes[i] == 0x1B && i + 1 < len && bytes[i + 1] == b'\\' {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    b'(' | b')' | b'*' | b'+' => {
+                        // Charset designate: ESC ( X (only consume ASCII designator 0x20..=0x7E
+                        // so `start` never lands inside a multi-byte UTF-8 character).
+                        i += 1;
+                        if i < len && (0x20..=0x7E).contains(&bytes[i]) {
+                            i += 1;
+                        }
+                    }
+                    0x30..=0x7E => {
+                        // 2-byte ESC sequence (e.g., ESC =, ESC >, ESC 7, ESC 8, ESC M)
+                        i += 1;
+                    }
+                    _ => {}
+                }
+            }
+        } else if b == 0xC2 && i + 1 < len && (0x80..=0x9F).contains(&bytes[i + 1]) {
+            let c1 = bytes[i + 1];
+            i += 2;
+            if c1 == 0x9B {
+                // 8-bit CSI sequence: U+009B ... final(0x40..=0x7E)
+                while i < len {
+                    let cb = bytes[i];
+                    i += 1;
+                    if (0x40..=0x7E).contains(&cb) {
                         break;
                     }
                 }
             }
-        } else if c == '\n' || c == '\t' || !c.is_control() {
-            out.push(c);
+        } else {
+            // C0 control (< 0x20, not \n or \t) or DEL (0x7F)
+            i += 1;
         }
+        start = i;
+    }
+
+    if start < len {
+        out.push_str(&input[start..]);
     }
     out
 }

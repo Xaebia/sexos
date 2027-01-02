@@ -91,13 +91,13 @@ impl EngineMemoryStats {
         if self.denim_slab_kib == 0 || self.denim_uncompressed_kib == 0 {
             return 100;
         }
-        let ratio = (self.denim_uncompressed_kib.saturating_mul(100)) / self.denim_slab_kib;
-        ratio.min(u32::MAX as u64) as u32
+        let ratio = ((self.denim_uncompressed_kib as u128) * 100) / (self.denim_slab_kib as u128);
+        ratio.min(u32::MAX as u128) as u32
     }
 
     /// True if total physical resident memory exceeds the declared `ram_cap_mib`.
     pub fn exceeds_cap(&self) -> bool {
-        self.total_resident_kib() > (self.ram_cap_mib as u64).saturating_mul(1024)
+        self.total_resident_kib() > ((self.ram_cap_mib as u64) << 10)
     }
 
     /// Execute a `Denim` clock-hand cold-page sweep according to `self.policy`.
@@ -121,18 +121,24 @@ impl EngineMemoryStats {
                 self.lz4_pages = 0;
                 return 0;
             }
-            DenimPolicy::Standard => (55u64, 320u64),
-            DenimPolicy::AggressiveIdle => (75u64, 420u64),
-            DenimPolicy::DeepFreeze => (88u64, 450u64),
+            DenimPolicy::Standard => (55u128, 320u128),
+            DenimPolicy::AggressiveIdle => (75u128, 420u128),
+            DenimPolicy::DeepFreeze => (88u128, 450u128),
         };
 
-        let cold_kib = (logical * cold_pct) / 100;
+        let cold_kib = (((logical as u128) * cold_pct) / 100) as u64;
         let active_kib = logical.saturating_sub(cold_kib);
-        let slab_kib = ((cold_kib * 100) / ratio_x100).max(4);
-        let total_cold_pages = cold_kib / 4;
+        let slab_kib = if cold_kib == 0 {
+            0
+        } else {
+            ((((cold_kib as u128) * 100) / ratio_x100) as u64)
+                .max(4)
+                .min(cold_kib)
+        };
+        let total_cold_pages = cold_kib >> 2;
         let zero_pages = total_cold_pages / 5;
         let fill_pages = total_cold_pages / 10;
-        let lz4_pages = total_cold_pages.saturating_sub(zero_pages + fill_pages);
+        let lz4_pages = total_cold_pages.saturating_sub(zero_pages.saturating_add(fill_pages));
 
         self.active_working_set_kib = active_kib;
         self.denim_uncompressed_kib = cold_kib;
@@ -341,7 +347,7 @@ impl TelemetryStore {
         let ratio = if slab == 0 || uncomp == 0 {
             100
         } else {
-            ((uncomp.saturating_mul(100)) / slab).min(u32::MAX as u64) as u32
+            (((uncomp as u128) * 100) / (slab as u128)).min(u32::MAX as u128) as u32
         };
         DenimSummary {
             active_working_set_kib: active,

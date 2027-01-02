@@ -23,6 +23,8 @@
 
 extern crate alloc;
 
+mod fmt_fast;
+
 pub mod backend;
 pub mod fleet;
 pub mod manifest;

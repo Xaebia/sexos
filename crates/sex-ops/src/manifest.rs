@@ -6,12 +6,15 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::borrow::Cow;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
+
+use crate::fmt_fast::{has_control_or_c1, norm_ident_stack, ByteSink, Fnv1aSink};
 
 /// Hardware PKU protection key maximum (x86_64 MPK provides 16 keys: 0..=15).
 pub const MAX_PKU_KEY: u8 = 15;
@@ -28,6 +31,14 @@ pub const BASE_OS_SERVICES: &[&str] = &[
     "sexinit",
     "shibari",
 ];
+
+#[inline]
+pub(crate) fn is_base_os_service(name: &str) -> bool {
+    matches!(
+        name,
+        "sexnet" | "sexfiles" | "sexstore" | "collar" | "denim" | "sexinit" | "shibari"
+    )
+}
 
 /// Server deployment profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,12 +60,17 @@ impl ServerProfile {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "nas" => Some(Self::Nas),
-            "vps" => Some(Self::Vps),
-            "edge" => Some(Self::Edge),
-            "custom" => Some(Self::Custom),
-            _ => None,
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("nas") {
+            Some(Self::Nas)
+        } else if t.eq_ignore_ascii_case("vps") {
+            Some(Self::Vps)
+        } else if t.eq_ignore_ascii_case("edge") {
+            Some(Self::Edge)
+        } else if t.eq_ignore_ascii_case("custom") {
+            Some(Self::Custom)
+        } else {
+            None
         }
     }
 }
@@ -83,17 +99,12 @@ impl DenimPolicy {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        let norm: String = s
-            .trim()
-            .chars()
-            .filter(|c| *c != '-' && *c != '_' && *c != ' ')
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
-        match norm.as_str() {
-            "pinned" => Some(Self::Pinned),
-            "standard" => Some(Self::Standard),
-            "aggressiveidle" => Some(Self::AggressiveIdle),
-            "deepfreeze" => Some(Self::DeepFreeze),
+        let mut buf = [0u8; 32];
+        match norm_ident_stack(s, &mut buf)? {
+            b"pinned" => Some(Self::Pinned),
+            b"standard" => Some(Self::Standard),
+            b"aggressiveidle" => Some(Self::AggressiveIdle),
+            b"deepfreeze" => Some(Self::DeepFreeze),
             _ => None,
         }
     }
@@ -117,11 +128,18 @@ impl RestartPolicy {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "always" => Some(Self::Always),
-            "on-failure" | "on_failure" | "onfailure" => Some(Self::OnFailure),
-            "never" | "no" => Some(Self::Never),
-            _ => None,
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("always") {
+            Some(Self::Always)
+        } else if t.eq_ignore_ascii_case("on-failure")
+            || t.eq_ignore_ascii_case("on_failure")
+            || t.eq_ignore_ascii_case("onfailure")
+        {
+            Some(Self::OnFailure)
+        } else if t.eq_ignore_ascii_case("never") || t.eq_ignore_ascii_case("no") {
+            Some(Self::Never)
+        } else {
+            None
         }
     }
 }
@@ -144,16 +162,11 @@ impl KillSwitchMode {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        let norm: String = s
-            .trim()
-            .chars()
-            .filter(|c| *c != '-' && *c != '_' && *c != ' ')
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
-        match norm.as_str() {
-            "off" | "none" | "false" => Some(Self::Off),
-            "strict" | "true" => Some(Self::Strict),
-            "splitappbypass" | "split" => Some(Self::SplitAppBypass),
+        let mut buf = [0u8; 32];
+        match norm_ident_stack(s, &mut buf)? {
+            b"off" | b"none" | b"false" => Some(Self::Off),
+            b"strict" | b"true" => Some(Self::Strict),
+            b"splitappbypass" | b"split" => Some(Self::SplitAppBypass),
             _ => None,
         }
     }
@@ -177,11 +190,15 @@ impl HealthCheckKind {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "http" | "https" => Some(Self::Http),
-            "tcp" => Some(Self::Tcp),
-            "ring" | "pdx" => Some(Self::Ring),
-            _ => None,
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("http") || t.eq_ignore_ascii_case("https") {
+            Some(Self::Http)
+        } else if t.eq_ignore_ascii_case("tcp") {
+            Some(Self::Tcp)
+        } else if t.eq_ignore_ascii_case("ring") || t.eq_ignore_ascii_case("pdx") {
+            Some(Self::Ring)
+        } else {
+            None
         }
     }
 }
@@ -225,6 +242,9 @@ impl TimerSchedule {
 
     pub fn parse(s: &str) -> Option<Self> {
         let t = s.trim();
+        if has_control_or_c1(t) {
+            return None;
+        }
         if let Some(rest) = t.strip_prefix("cron:") {
             let expr = rest.trim();
             if expr.split_whitespace().count() == 5 {
@@ -280,11 +300,15 @@ impl TlsMode {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "acme" => Some(Self::Acme),
-            "internal" | "tailnet" => Some(Self::Internal),
-            "off" | "none" => Some(Self::Off),
-            _ => None,
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("acme") {
+            Some(Self::Acme)
+        } else if t.eq_ignore_ascii_case("internal") || t.eq_ignore_ascii_case("tailnet") {
+            Some(Self::Internal)
+        } else if t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") {
+            Some(Self::Off)
+        } else {
+            None
         }
     }
 }
@@ -307,11 +331,18 @@ impl AuthMode {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "shibari" => Some(Self::Shibari),
-            "basic" => Some(Self::Basic),
-            "none" | "off" | "public" => Some(Self::None),
-            _ => None,
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("shibari") {
+            Some(Self::Shibari)
+        } else if t.eq_ignore_ascii_case("basic") {
+            Some(Self::Basic)
+        } else if t.eq_ignore_ascii_case("none")
+            || t.eq_ignore_ascii_case("off")
+            || t.eq_ignore_ascii_case("public")
+        {
+            Some(Self::None)
+        } else {
+            None
         }
     }
 }
@@ -470,19 +501,196 @@ impl ServerManifest {
         self.engines.iter_mut().find(|e| e.name == name)
     }
 
-    /// Compute a deterministic 64-bit FNV-1a fingerprint of the serialized manifest.
+    /// Compute a deterministic 64-bit FNV-1a fingerprint of the serialized manifest
+    /// without allocating an intermediate TOML string.
     pub fn fingerprint(&self) -> u64 {
-        let text = self.to_toml();
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in text.as_bytes() {
-            h ^= *b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        let mut sink = Fnv1aSink::new();
+        self.write_toml_to(&mut sink);
+        sink.finish()
+    }
+
+    /// Count structural validation errors without allocating error messages.
+    /// Guaranteed to equal `self.validate().err().map_or(0, |v| v.len())`.
+    /// Zero heap allocations when `engines.len() <= 64` and total routes `<= 64`.
+    pub(crate) fn validation_error_count(&self) -> usize {
+        let mut count = 0usize;
+        if self.server.hostname.trim().is_empty() {
+            count += 1;
         }
-        h
+        if self.server.ram_total_mib == 0 {
+            count += 1;
+        }
+        if self.denim.enabled && self.denim.sweep_interval_ms == 0 {
+            count += 1;
+        }
+
+        let n = self.engines.len();
+        if n <= 64 {
+            let mut eng_names = [""; 64];
+            let mut eng_count = 0usize;
+            let mut route_stack = [""; 64];
+            let mut route_count = 0usize;
+            let mut route_overflow: Option<Vec<&str>> = None;
+
+            for eng in &self.engines {
+                if eng.name.trim().is_empty() {
+                    count += 1;
+                    continue;
+                }
+                eng_names[eng_count] = eng.name.as_str();
+                eng_count += 1;
+                if eng.binary.trim().is_empty() {
+                    count += 1;
+                }
+                if eng.pku_key > MAX_PKU_KEY {
+                    count += 1;
+                }
+                if eng.ram_cap_mib == 0 {
+                    count += 1;
+                }
+                if eng.depends_on.iter().any(|d| d == &eng.name) {
+                    count += 1;
+                }
+                if eng.kill_switch == KillSwitchMode::Strict
+                    && eng.vpn_egress.is_none()
+                    && !eng.caps.iter().any(|c| c.contains("vpn"))
+                {
+                    count += 1;
+                }
+                if let Some(hc) = &eng.healthcheck {
+                    if hc.target.trim().is_empty() || hc.interval_secs == 0 || hc.timeout_ms == 0 {
+                        count += 1;
+                    }
+                }
+                for route in &eng.routes {
+                    if route.host.trim().is_empty() || route.upstream.trim().is_empty() {
+                        count += 1;
+                    } else if let Some(ref mut v) = route_overflow {
+                        v.push(route.host.as_str());
+                    } else if route_count < 64 {
+                        route_stack[route_count] = route.host.as_str();
+                        route_count += 1;
+                    } else {
+                        let mut v = Vec::with_capacity(96);
+                        v.extend_from_slice(&route_stack);
+                        v.push(route.host.as_str());
+                        route_overflow = Some(v);
+                    }
+                }
+            }
+
+            let eng_slice = &mut eng_names[..eng_count];
+            eng_slice.sort_unstable();
+            let mut uniq_len = 0usize;
+            for i in 0..eng_count {
+                if uniq_len > 0 && eng_slice[i] == eng_slice[uniq_len - 1] {
+                    count += 1;
+                } else {
+                    eng_slice[uniq_len] = eng_slice[i];
+                    uniq_len += 1;
+                }
+            }
+            let uniq_eng = &eng_slice[..uniq_len];
+
+            if let Some(mut rv) = route_overflow {
+                rv.sort_unstable();
+                for w in rv.windows(2) {
+                    if w[0] == w[1] {
+                        count += 1;
+                    }
+                }
+            } else {
+                let rs = &mut route_stack[..route_count];
+                rs.sort_unstable();
+                for w in rs.windows(2) {
+                    if w[0] == w[1] {
+                        count += 1;
+                    }
+                }
+            }
+
+            for eng in &self.engines {
+                for dep in &eng.depends_on {
+                    if !is_base_os_service(dep) && uniq_eng.binary_search(&dep.as_str()).is_err() {
+                        count += 1;
+                    }
+                }
+            }
+            return count;
+        }
+
+        let mut engine_names: Vec<&str> = Vec::with_capacity(n);
+        let mut route_hosts: Vec<&str> = Vec::new();
+
+        for eng in &self.engines {
+            if eng.name.trim().is_empty() {
+                count += 1;
+                continue;
+            }
+            engine_names.push(eng.name.as_str());
+            if eng.binary.trim().is_empty() {
+                count += 1;
+            }
+            if eng.pku_key > MAX_PKU_KEY {
+                count += 1;
+            }
+            if eng.ram_cap_mib == 0 {
+                count += 1;
+            }
+            if eng.depends_on.iter().any(|d| d == &eng.name) {
+                count += 1;
+            }
+            if eng.kill_switch == KillSwitchMode::Strict
+                && eng.vpn_egress.is_none()
+                && !eng.caps.iter().any(|c| c.contains("vpn"))
+            {
+                count += 1;
+            }
+            if let Some(hc) = &eng.healthcheck {
+                if hc.target.trim().is_empty() || hc.interval_secs == 0 || hc.timeout_ms == 0 {
+                    count += 1;
+                }
+            }
+            for route in &eng.routes {
+                if route.host.trim().is_empty() || route.upstream.trim().is_empty() {
+                    count += 1;
+                } else {
+                    route_hosts.push(route.host.as_str());
+                }
+            }
+        }
+
+        engine_names.sort_unstable();
+        for w in engine_names.windows(2) {
+            if w[0] == w[1] {
+                count += 1;
+            }
+        }
+        engine_names.dedup();
+
+        route_hosts.sort_unstable();
+        for w in route_hosts.windows(2) {
+            if w[0] == w[1] {
+                count += 1;
+            }
+        }
+
+        for eng in &self.engines {
+            for dep in &eng.depends_on {
+                if !is_base_os_service(dep) && engine_names.binary_search(&dep.as_str()).is_err() {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     /// Validate structural, dependency, PKU, capability, and route invariants.
     pub fn validate(&self) -> Result<(), Vec<ManifestError>> {
+        // Fast zero-alloc check for valid small manifests (99%+ common path).
+        if self.validation_error_count() == 0 {
+            return Ok(());
+        }
         let mut errors = Vec::new();
         if self.server.hostname.trim().is_empty() {
             errors.push(ManifestError::new(0, "[server].hostname must not be empty"));
@@ -497,20 +705,15 @@ impl ServerManifest {
             ));
         }
 
-        let mut seen_engines = BTreeSet::new();
-        let mut seen_routes = BTreeMap::<String, String>::new();
+        let mut engine_names: Vec<&str> = Vec::with_capacity(self.engines.len());
+        let mut routes: Vec<(&str, &str)> = Vec::new();
 
         for eng in &self.engines {
             if eng.name.trim().is_empty() {
                 errors.push(ManifestError::new(0, "engine name must not be empty"));
                 continue;
             }
-            if !seen_engines.insert(eng.name.clone()) {
-                errors.push(ManifestError::new(
-                    0,
-                    format!("duplicate engine declaration '{}'", eng.name),
-                ));
-            }
+            engine_names.push(eng.name.as_str());
             if eng.binary.trim().is_empty() {
                 errors.push(ManifestError::new(
                     0,
@@ -564,23 +767,41 @@ impl ServerManifest {
                         0,
                         format!("engine '{}' has incomplete route entry", eng.name),
                     ));
-                } else if let Some(prev) = seen_routes.insert(route.host.clone(), eng.name.clone())
-                {
-                    errors.push(ManifestError::new(
-                        0,
-                        format!(
-                            "duplicate route host '{}' declared by both '{}' and '{}'",
-                            route.host, prev, eng.name
-                        ),
-                    ));
+                } else {
+                    routes.push((route.host.as_str(), eng.name.as_str()));
                 }
+            }
+        }
+
+        engine_names.sort_unstable();
+        for w in engine_names.windows(2) {
+            if w[0] == w[1] {
+                errors.push(ManifestError::new(
+                    0,
+                    format!("duplicate engine declaration '{}'", w[0]),
+                ));
+            }
+        }
+        engine_names.dedup();
+
+        // Stable sort preserves declaration order for duplicate diagnostics.
+        routes.sort_by_key(|&(host, _)| host);
+        for w in routes.windows(2) {
+            if w[0].0 == w[1].0 {
+                errors.push(ManifestError::new(
+                    0,
+                    format!(
+                        "duplicate route host '{}' declared by both '{}' and '{}'",
+                        w[1].0, w[0].1, w[1].1
+                    ),
+                ));
             }
         }
 
         // Validate that every dependency refers to either a declared engine or a base OS service.
         for eng in &self.engines {
             for dep in &eng.depends_on {
-                if !seen_engines.contains(dep) && !BASE_OS_SERVICES.contains(&dep.as_str()) {
+                if !is_base_os_service(dep) && engine_names.binary_search(&dep.as_str()).is_err() {
                     errors.push(ManifestError::new(
                         0,
                         format!(
@@ -603,10 +824,12 @@ impl ServerManifest {
     pub fn parse(input: &str) -> Result<Self, ManifestError> {
         let mut server = ServerConfig::default();
         let mut denim = DenimConfig::default();
-        let mut engines: Vec<EngineSpec> = Vec::new();
-        let mut engine_indices: BTreeMap<String, usize> = BTreeMap::new();
+        let mut engines: Vec<EngineSpec> = Vec::with_capacity(8);
+        let mut engine_names: Vec<&str> = Vec::with_capacity(8);
+        let mut has_explicit_binary: Vec<bool> = Vec::with_capacity(8);
+        let mut engine_indices: Option<BTreeMap<&str, usize>> = None;
 
-        #[derive(Debug, Clone, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         enum Section {
             Root,
             Server,
@@ -620,68 +843,71 @@ impl ServerManifest {
 
         let mut section = Section::Root;
 
-        let ensure_engine = |name: &str,
-                             engines: &mut Vec<EngineSpec>,
-                             indices: &mut BTreeMap<String, usize>|
-         -> usize {
-            if let Some(&idx) = indices.get(name) {
-                idx
-            } else {
-                let idx = engines.len();
-                let default_pku = ((idx % 14) + 1) as u8;
-                engines.push(EngineSpec::new(
-                    name,
-                    format!("/programs/{}", name),
-                    default_pku,
-                ));
-                indices.insert(name.to_string(), idx);
-                idx
-            }
-        };
-
         for (zero_idx, raw_line) in input.lines().enumerate() {
             let line_no = zero_idx + 1;
-            let line = strip_comment(raw_line).trim();
+            let trimmed_raw = raw_line.trim();
+            if trimmed_raw.is_empty() || trimmed_raw.as_bytes()[0] == b'#' {
+                continue;
+            }
+            let line = strip_comment(trimmed_raw).trim();
             if line.is_empty() {
                 continue;
             }
 
-            if line.starts_with('[') && line.ends_with(']') {
+            if line.as_bytes()[0] == b'[' && line.as_bytes()[line.len() - 1] == b']' {
                 let header = line[1..line.len() - 1].trim();
                 if header == "server" {
                     section = Section::Server;
                 } else if header == "denim" {
                     section = Section::Denim;
                 } else if let Some(rest) = header.strip_prefix("engine.") {
-                    let parts: Vec<&str> = rest.split('.').collect();
-                    match parts.as_slice() {
-                        [name] if !name.is_empty() => {
-                            let idx = ensure_engine(name, &mut engines, &mut engine_indices);
-                            section = Section::Engine(idx);
+                    let (name, sub) = match rest.split_once('.') {
+                        Some((n, s)) => (n, Some(s)),
+                        None => (rest, None),
+                    };
+                    if name.is_empty() || has_control_or_c1(name) || name.bytes().any(|b| b == b' ' || b == b'\t') {
+                        return Err(ManifestError::new(
+                            line_no,
+                            format!("unsupported table header '[{}]'", header),
+                        ));
+                    }
+                    let existing = if let Some(ref map) = engine_indices {
+                        map.get(name).copied()
+                    } else {
+                        engine_names.iter().position(|&n| n == name)
+                    };
+                    let idx = if let Some(idx) = existing {
+                        idx
+                    } else {
+                        let idx = engines.len();
+                        let default_pku = ((idx % 14) + 1) as u8;
+                        engines.push(EngineSpec::new(name, String::new(), default_pku));
+                        engine_names.push(name);
+                        has_explicit_binary.push(false);
+                        if let Some(ref mut map) = engine_indices {
+                            map.insert(name, idx);
+                        } else if engines.len() >= 32 {
+                            let mut map = BTreeMap::new();
+                            for (i, &en) in engine_names.iter().enumerate() {
+                                map.insert(en, i);
+                            }
+                            engine_indices = Some(map);
                         }
-                        [name, "collar"] if !name.is_empty() => {
-                            let idx = ensure_engine(name, &mut engines, &mut engine_indices);
-                            section = Section::EngineCollar(idx);
-                        }
-                        [name, "healthcheck"] if !name.is_empty() => {
-                            let idx = ensure_engine(name, &mut engines, &mut engine_indices);
-                            section = Section::EngineHealthcheck(idx);
-                        }
-                        [name, "routes"] if !name.is_empty() => {
-                            let idx = ensure_engine(name, &mut engines, &mut engine_indices);
-                            section = Section::EngineRoutes(idx);
-                        }
-                        [name, "timers"] if !name.is_empty() => {
-                            let idx = ensure_engine(name, &mut engines, &mut engine_indices);
-                            section = Section::EngineTimers(idx);
-                        }
-                        _ => {
+                        idx
+                    };
+                    section = match sub {
+                        None => Section::Engine(idx),
+                        Some("collar") => Section::EngineCollar(idx),
+                        Some("healthcheck") => Section::EngineHealthcheck(idx),
+                        Some("routes") => Section::EngineRoutes(idx),
+                        Some("timers") => Section::EngineTimers(idx),
+                        Some(_) => {
                             return Err(ManifestError::new(
                                 line_no,
                                 format!("unsupported table header '[{}]'", header),
                             ));
                         }
-                    }
+                    };
                 } else {
                     return Err(ManifestError::new(
                         line_no,
@@ -694,20 +920,20 @@ impl ServerManifest {
             let (raw_key, raw_val) = split_key_value(line).ok_or_else(|| {
                 ManifestError::new(line_no, format!("expected key = value, got '{}'", line))
             })?;
-            let key = unquote_key(raw_key)?;
+            let key = unquote_key(raw_key, line_no)?;
             let val = raw_val.trim();
 
-            match &section {
+            match section {
                 Section::Root => {
                     return Err(ManifestError::new(
                         line_no,
                         format!("key '{}' outside of any [table]", key),
                     ));
                 }
-                Section::Server => match key.as_str() {
+                Section::Server => match key.as_ref() {
                     "hostname" => server.hostname = parse_string(val, line_no)?,
                     "profile" => {
-                        let s = parse_string(val, line_no)?;
+                        let s = parse_string_cow(val, line_no)?;
                         server.profile = ServerProfile::parse(&s).ok_or_else(|| {
                             ManifestError::new(line_no, format!("invalid profile '{}'", s))
                         })?;
@@ -728,16 +954,24 @@ impl ServerManifest {
                         ));
                     }
                 },
-                Section::Denim => match key.as_str() {
+                Section::Denim => match key.as_ref() {
                     "enabled" => denim.enabled = parse_bool(val, line_no)?,
                     "sweep_interval_ms" => denim.sweep_interval_ms = parse_u32(val, line_no)?,
                     "default_policy" => {
-                        let s = parse_string(val, line_no)?;
+                        let s = parse_string_cow(val, line_no)?;
                         denim.default_policy = DenimPolicy::parse(&s).ok_or_else(|| {
                             ManifestError::new(line_no, format!("invalid denim policy '{}'", s))
                         })?;
                     }
-                    "target_ratio_x10" => denim.target_ratio_x10 = parse_u32(val, line_no)? as u16,
+                    "target_ratio_x10" => {
+                        let n = parse_u32(val, line_no)?;
+                        denim.target_ratio_x10 = u16::try_from(n).map_err(|_| {
+                            ManifestError::new(
+                                line_no,
+                                format!("target_ratio_x10 {} exceeds u16::MAX", n),
+                            )
+                        })?;
+                    }
                     "max_slab_mib" => denim.max_slab_mib = parse_u32(val, line_no)?,
                     other => {
                         return Err(ManifestError::new(
@@ -747,11 +981,14 @@ impl ServerManifest {
                     }
                 },
                 Section::Engine(idx) => {
-                    let eng = &mut engines[*idx];
-                    match key.as_str() {
+                    let eng = &mut engines[idx];
+                    match key.as_ref() {
                         "description" => eng.description = parse_string(val, line_no)?,
                         "enabled" => eng.enabled = parse_bool(val, line_no)?,
-                        "binary" => eng.binary = parse_string(val, line_no)?,
+                        "binary" => {
+                            eng.binary = parse_string(val, line_no)?;
+                            has_explicit_binary[idx] = true;
+                        }
                         "pku_key" => {
                             let n = parse_u32(val, line_no)?;
                             if n > MAX_PKU_KEY as u32 {
@@ -763,7 +1000,7 @@ impl ServerManifest {
                             eng.pku_key = n as u8;
                         }
                         "denim_policy" => {
-                            let s = parse_string(val, line_no)?;
+                            let s = parse_string_cow(val, line_no)?;
                             eng.denim_policy = DenimPolicy::parse(&s).ok_or_else(|| {
                                 ManifestError::new(
                                     line_no,
@@ -773,7 +1010,7 @@ impl ServerManifest {
                         }
                         "ram_cap_mib" => eng.ram_cap_mib = parse_u32(val, line_no)?,
                         "restart" => {
-                            let s = parse_string(val, line_no)?;
+                            let s = parse_string_cow(val, line_no)?;
                             eng.restart = RestartPolicy::parse(&s).ok_or_else(|| {
                                 ManifestError::new(line_no, format!("invalid restart '{}'", s))
                             })?;
@@ -786,7 +1023,7 @@ impl ServerManifest {
                             eng.vpn_egress = if s.is_empty() { None } else { Some(s) };
                         }
                         "kill_switch" | "vpn_killswitch" => {
-                            let s = parse_string(val, line_no)?;
+                            let s = parse_string_cow(val, line_no)?;
                             eng.kill_switch = KillSwitchMode::parse(&s).ok_or_else(|| {
                                 ManifestError::new(line_no, format!("invalid kill_switch '{}'", s))
                             })?;
@@ -804,15 +1041,15 @@ impl ServerManifest {
                     }
                 }
                 Section::EngineCollar(idx) => {
-                    let eng = &mut engines[*idx];
-                    match key.as_str() {
+                    let eng = &mut engines[idx];
+                    match key.as_ref() {
                         "caps" | "capabilities" => eng.caps = parse_string_array(val, line_no)?,
                         "vpn_egress" => {
                             let s = parse_string(val, line_no)?;
                             eng.vpn_egress = if s.is_empty() { None } else { Some(s) };
                         }
                         "kill_switch" | "vpn_killswitch" => {
-                            let s = parse_string(val, line_no)?;
+                            let s = parse_string_cow(val, line_no)?;
                             eng.kill_switch = KillSwitchMode::parse(&s).ok_or_else(|| {
                                 ManifestError::new(
                                     line_no,
@@ -830,11 +1067,11 @@ impl ServerManifest {
                     }
                 }
                 Section::EngineHealthcheck(idx) => {
-                    let eng = &mut engines[*idx];
+                    let eng = &mut engines[idx];
                     let hc = eng.healthcheck.get_or_insert_with(HealthCheckSpec::default);
-                    match key.as_str() {
+                    match key.as_ref() {
                         "kind" => {
-                            let s = parse_string(val, line_no)?;
+                            let s = parse_string_cow(val, line_no)?;
                             hc.kind = HealthCheckKind::parse(&s).ok_or_else(|| {
                                 ManifestError::new(
                                     line_no,
@@ -845,7 +1082,15 @@ impl ServerManifest {
                         "target" => hc.target = parse_string(val, line_no)?,
                         "interval_secs" => hc.interval_secs = parse_u32(val, line_no)?,
                         "timeout_ms" => hc.timeout_ms = parse_u32(val, line_no)?,
-                        "retries" => hc.retries = parse_u32(val, line_no)? as u8,
+                        "retries" => {
+                            let n = parse_u32(val, line_no)?;
+                            hc.retries = u8::try_from(n).map_err(|_| {
+                                ManifestError::new(
+                                    line_no,
+                                    format!("healthcheck retries {} exceeds u8::MAX", n),
+                                )
+                            })?;
+                        }
                         other => {
                             return Err(ManifestError::new(
                                 line_no,
@@ -858,29 +1103,43 @@ impl ServerManifest {
                     }
                 }
                 Section::EngineRoutes(idx) => {
-                    let eng = &mut engines[*idx];
-                    let tbl = parse_inline_table(val, line_no)?;
-                    let upstream = tbl
-                        .get("upstream")
-                        .ok_or_else(|| {
-                            ManifestError::new(line_no, "route inline table missing 'upstream'")
-                        })?
-                        .clone();
-                    let tls = match tbl.get("tls") {
-                        Some(s) => TlsMode::parse(s).ok_or_else(|| {
-                            ManifestError::new(line_no, format!("invalid tls mode '{}'", s))
-                        })?,
-                        None => TlsMode::Acme,
-                    };
-                    let auth = match tbl.get("auth") {
-                        Some(s) => AuthMode::parse(s).ok_or_else(|| {
-                            ManifestError::new(line_no, format!("invalid auth mode '{}'", s))
-                        })?,
-                        None => AuthMode::Shibari,
-                    };
-                    let css_inject = tbl.get("css_inject").cloned().filter(|s| !s.is_empty());
+                    let eng = &mut engines[idx];
+                    let mut upstream: Option<String> = None;
+                    let mut tls = TlsMode::Acme;
+                    let mut auth = AuthMode::Shibari;
+                    let mut css_inject: Option<String> = None;
+                    visit_inline_table(val, line_no, |k, v| {
+                        match k {
+                            "upstream" => upstream = Some(v.into_owned()),
+                            "tls" => {
+                                tls = TlsMode::parse(&v).ok_or_else(|| {
+                                    ManifestError::new(line_no, format!("invalid tls mode '{}'", v))
+                                })?;
+                            }
+                            "auth" => {
+                                auth = AuthMode::parse(&v).ok_or_else(|| {
+                                    ManifestError::new(
+                                        line_no,
+                                        format!("invalid auth mode '{}'", v),
+                                    )
+                                })?;
+                            }
+                            "css_inject" => {
+                                css_inject = if v.is_empty() {
+                                    None
+                                } else {
+                                    Some(v.into_owned())
+                                };
+                            }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    let upstream = upstream.ok_or_else(|| {
+                        ManifestError::new(line_no, "route inline table missing 'upstream'")
+                    })?;
                     eng.routes.push(RouteSpec {
-                        host: key,
+                        host: key.into_owned(),
                         upstream,
                         tls,
                         auth,
@@ -888,34 +1147,49 @@ impl ServerManifest {
                     });
                 }
                 Section::EngineTimers(idx) => {
-                    let eng = &mut engines[*idx];
-                    let tbl = parse_inline_table(val, line_no)?;
-                    let sched_str = tbl.get("schedule").ok_or_else(|| {
+                    let eng = &mut engines[idx];
+                    let mut schedule: Option<TimerSchedule> = None;
+                    let mut command: Option<String> = None;
+                    let mut enabled = true;
+                    visit_inline_table(val, line_no, |k, v| {
+                        match k {
+                            "schedule" => {
+                                schedule = Some(TimerSchedule::parse(&v).ok_or_else(|| {
+                                    ManifestError::new(
+                                        line_no,
+                                        format!("invalid timer schedule '{}'", v),
+                                    )
+                                })?);
+                            }
+                            "command" => command = Some(v.into_owned()),
+                            "enabled" => enabled = parse_bool(&v, line_no)?,
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    let schedule = schedule.ok_or_else(|| {
                         ManifestError::new(line_no, "timer inline table missing 'schedule'")
                     })?;
-                    let schedule = TimerSchedule::parse(sched_str).ok_or_else(|| {
-                        ManifestError::new(
-                            line_no,
-                            format!("invalid timer schedule '{}'", sched_str),
-                        )
+                    let command = command.ok_or_else(|| {
+                        ManifestError::new(line_no, "timer inline table missing 'command'")
                     })?;
-                    let command = tbl
-                        .get("command")
-                        .ok_or_else(|| {
-                            ManifestError::new(line_no, "timer inline table missing 'command'")
-                        })?
-                        .clone();
-                    let enabled = match tbl.get("enabled") {
-                        Some(s) => parse_bool(s, line_no)?,
-                        None => true,
-                    };
                     eng.timers.push(TimerSpec {
-                        name: key,
+                        name: key.into_owned(),
                         schedule,
                         command,
                         enabled,
                     });
                 }
+            }
+        }
+
+        // Fill default `/programs/<name>` binary path only for engines that omitted `binary`
+        // (preserve explicit `binary = ""` so `validate()` rejects it).
+        for (eng, explicit) in engines.iter_mut().zip(has_explicit_binary.iter().copied()) {
+            if !explicit {
+                eng.binary.reserve("/programs/".len() + eng.name.len());
+                eng.binary.push_str("/programs/");
+                eng.binary.push_str(&eng.name);
             }
         }
 
@@ -926,77 +1200,71 @@ impl ServerManifest {
         })
     }
 
-    /// Serialize this manifest into canonical `/system/server.toml` format.
-    pub fn to_toml(&self) -> String {
-        let mut out = String::new();
-        out.push_str("# /system/server.toml — SexOS Server Edition Declarative Control Plane\n\n");
-        out.push_str("[server]\n");
-        out.push_str(&format!(
-            "hostname = \"{}\"\n",
-            escape_toml(&self.server.hostname)
-        ));
-        out.push_str(&format!(
-            "profile = \"{}\"\n",
-            self.server.profile.as_str()
-        ));
-        out.push_str(&format!(
-            "edition = \"{}\"\n",
-            escape_toml(&self.server.edition)
-        ));
-        out.push_str(&format!(
-            "ota_channel = \"{}\"\n",
-            escape_toml(&self.server.ota_channel)
-        ));
-        out.push_str(&format!(
-            "listen_addr = \"{}\"\n",
-            escape_toml(&self.server.listen_addr)
-        ));
-        out.push_str(&format!("ram_total_mib = {}\n", self.server.ram_total_mib));
-        out.push_str(&format!("swap_total_mib = {}\n", self.server.swap_total_mib));
+    fn write_toml_to<S: ByteSink>(&self, out: &mut S) {
+        out.write_str("# /system/server.toml — SexOS Server Edition Declarative Control Plane\n\n");
+        out.write_str("[server]\nhostname = \"");
+        out.write_toml_escaped(&self.server.hostname);
+        out.write_str("\"\nprofile = \"");
+        out.write_str(self.server.profile.as_str());
+        out.write_str("\"\nedition = \"");
+        out.write_toml_escaped(&self.server.edition);
+        out.write_str("\"\nota_channel = \"");
+        out.write_toml_escaped(&self.server.ota_channel);
+        out.write_str("\"\nlisten_addr = \"");
+        out.write_toml_escaped(&self.server.listen_addr);
+        out.write_str("\"\nram_total_mib = ");
+        out.write_u64(self.server.ram_total_mib as u64);
+        out.write_str("\nswap_total_mib = ");
+        out.write_u64(self.server.swap_total_mib as u64);
+        out.write_byte(b'\n');
         if let Some(ref tn) = self.server.mesh_tailnet {
-            out.push_str(&format!("mesh_tailnet = \"{}\"\n", escape_toml(tn)));
+            out.write_str("mesh_tailnet = \"");
+            out.write_toml_escaped(tn);
+            out.write_str("\"\n");
         }
 
-        out.push_str("\n[denim]\n");
-        out.push_str(&format!("enabled = {}\n", self.denim.enabled));
-        out.push_str(&format!(
-            "sweep_interval_ms = {}\n",
-            self.denim.sweep_interval_ms
-        ));
-        out.push_str(&format!(
-            "default_policy = \"{}\"\n",
-            self.denim.default_policy.as_str()
-        ));
-        out.push_str(&format!(
-            "target_ratio_x10 = {}\n",
-            self.denim.target_ratio_x10
-        ));
-        out.push_str(&format!("max_slab_mib = {}\n", self.denim.max_slab_mib));
+        out.write_str("\n[denim]\nenabled = ");
+        out.write_bool(self.denim.enabled);
+        out.write_str("\nsweep_interval_ms = ");
+        out.write_u64(self.denim.sweep_interval_ms as u64);
+        out.write_str("\ndefault_policy = \"");
+        out.write_str(self.denim.default_policy.as_str());
+        out.write_str("\"\ntarget_ratio_x10 = ");
+        out.write_u64(self.denim.target_ratio_x10 as u64);
+        out.write_str("\nmax_slab_mib = ");
+        out.write_u64(self.denim.max_slab_mib as u64);
+        out.write_byte(b'\n');
 
         for eng in &self.engines {
-            out.push_str(&format!("\n[engine.{}]\n", eng.name));
+            out.write_str("\n[engine.");
+            out.write_str(&eng.name);
+            out.write_str("]\n");
             if !eng.description.is_empty() {
-                out.push_str(&format!(
-                    "description = \"{}\"\n",
-                    escape_toml(&eng.description)
-                ));
+                out.write_str("description = \"");
+                out.write_toml_escaped(&eng.description);
+                out.write_str("\"\n");
             }
-            out.push_str(&format!("enabled = {}\n", eng.enabled));
-            out.push_str(&format!("binary = \"{}\"\n", escape_toml(&eng.binary)));
-            out.push_str(&format!("pku_key = {}\n", eng.pku_key));
-            out.push_str(&format!(
-                "denim_policy = \"{}\"\n",
-                eng.denim_policy.as_str()
-            ));
-            out.push_str(&format!("ram_cap_mib = {}\n", eng.ram_cap_mib));
-            out.push_str(&format!("restart = \"{}\"\n", eng.restart.as_str()));
-            out.push_str(&format!("backoff_ms = {}\n", eng.backoff_ms));
-            out.push_str(&format!("max_restarts = {}\n", eng.max_restarts));
+            out.write_str("enabled = ");
+            out.write_bool(eng.enabled);
+            out.write_str("\nbinary = \"");
+            out.write_toml_escaped(&eng.binary);
+            out.write_str("\"\npku_key = ");
+            out.write_u64(eng.pku_key as u64);
+            out.write_str("\ndenim_policy = \"");
+            out.write_str(eng.denim_policy.as_str());
+            out.write_str("\"\nram_cap_mib = ");
+            out.write_u64(eng.ram_cap_mib as u64);
+            out.write_str("\nrestart = \"");
+            out.write_str(eng.restart.as_str());
+            out.write_str("\"\nbackoff_ms = ");
+            out.write_u64(eng.backoff_ms as u64);
+            out.write_str("\nmax_restarts = ");
+            out.write_u64(eng.max_restarts as u64);
+            out.write_byte(b'\n');
             if !eng.depends_on.is_empty() {
-                out.push_str(&format!(
-                    "depends_on = {}\n",
-                    format_string_array(&eng.depends_on)
-                ));
+                out.write_str("depends_on = ");
+                out.write_toml_str_array(&eng.depends_on);
+                out.write_byte(b'\n');
             }
 
             // [engine.<name>.collar]
@@ -1005,67 +1273,101 @@ impl ServerManifest {
                 || eng.kill_switch != KillSwitchMode::Off
                 || eng.dns_leak_guard
             {
-                out.push_str(&format!("\n[engine.{}.collar]\n", eng.name));
+                out.write_str("\n[engine.");
+                out.write_str(&eng.name);
+                out.write_str(".collar]\n");
                 if !eng.caps.is_empty() {
-                    out.push_str(&format!(
-                        "capabilities = {}\n",
-                        format_string_array(&eng.caps)
-                    ));
+                    out.write_str("capabilities = ");
+                    out.write_toml_str_array(&eng.caps);
+                    out.write_byte(b'\n');
                 }
                 if let Some(ref region) = eng.vpn_egress {
-                    out.push_str(&format!("vpn_egress = \"{}\"\n", escape_toml(region)));
+                    out.write_str("vpn_egress = \"");
+                    out.write_toml_escaped(region);
+                    out.write_str("\"\n");
                 }
-                out.push_str(&format!(
-                    "vpn_killswitch = \"{}\"\n",
-                    eng.kill_switch.as_str()
-                ));
-                out.push_str(&format!("dns_leak_guard = {}\n", eng.dns_leak_guard));
+                out.write_str("vpn_killswitch = \"");
+                out.write_str(eng.kill_switch.as_str());
+                out.write_str("\"\ndns_leak_guard = ");
+                out.write_bool(eng.dns_leak_guard);
+                out.write_byte(b'\n');
             }
 
             // [engine.<name>.healthcheck]
             if let Some(ref hc) = eng.healthcheck {
-                out.push_str(&format!("\n[engine.{}.healthcheck]\n", eng.name));
-                out.push_str(&format!("kind = \"{}\"\n", hc.kind.as_str()));
-                out.push_str(&format!("target = \"{}\"\n", escape_toml(&hc.target)));
-                out.push_str(&format!("interval_secs = {}\n", hc.interval_secs));
-                out.push_str(&format!("timeout_ms = {}\n", hc.timeout_ms));
-                out.push_str(&format!("retries = {}\n", hc.retries));
+                out.write_str("\n[engine.");
+                out.write_str(&eng.name);
+                out.write_str(".healthcheck]\nkind = \"");
+                out.write_str(hc.kind.as_str());
+                out.write_str("\"\ntarget = \"");
+                out.write_toml_escaped(&hc.target);
+                out.write_str("\"\ninterval_secs = ");
+                out.write_u64(hc.interval_secs as u64);
+                out.write_str("\ntimeout_ms = ");
+                out.write_u64(hc.timeout_ms as u64);
+                out.write_str("\nretries = ");
+                out.write_u64(hc.retries as u64);
+                out.write_byte(b'\n');
             }
 
             // [engine.<name>.timers]
             if !eng.timers.is_empty() {
-                out.push_str(&format!("\n[engine.{}.timers]\n", eng.name));
+                out.write_str("\n[engine.");
+                out.write_str(&eng.name);
+                out.write_str(".timers]\n");
                 for t in &eng.timers {
-                    out.push_str(&format!(
-                        "\"{}\" = {{ schedule = \"{}\", command = \"{}\", enabled = {} }}\n",
-                        escape_toml(&t.name),
-                        escape_toml(&t.schedule.as_toml_value()),
-                        escape_toml(&t.command),
-                        t.enabled
-                    ));
+                    out.write_byte(b'"');
+                    out.write_toml_escaped(&t.name);
+                    out.write_str("\" = { schedule = \"");
+                    match &t.schedule {
+                        TimerSchedule::Cron(expr) => {
+                            out.write_str("cron:");
+                            out.write_toml_escaped(expr);
+                        }
+                        TimerSchedule::IntervalSecs(secs) => {
+                            out.write_str("every:");
+                            out.write_u64(*secs);
+                            out.write_byte(b's');
+                        }
+                    }
+                    out.write_str("\", command = \"");
+                    out.write_toml_escaped(&t.command);
+                    out.write_str("\", enabled = ");
+                    out.write_bool(t.enabled);
+                    out.write_str(" }\n");
                 }
             }
 
             // [engine.<name>.routes]
             if !eng.routes.is_empty() {
-                out.push_str(&format!("\n[engine.{}.routes]\n", eng.name));
+                out.write_str("\n[engine.");
+                out.write_str(&eng.name);
+                out.write_str(".routes]\n");
                 for r in &eng.routes {
-                    let mut fields = vec![
-                        format!("upstream = \"{}\"", escape_toml(&r.upstream)),
-                        format!("tls = \"{}\"", r.tls.as_str()),
-                        format!("auth = \"{}\"", r.auth.as_str()),
-                    ];
+                    out.write_byte(b'"');
+                    out.write_toml_escaped(&r.host);
+                    out.write_str("\" = { upstream = \"");
+                    out.write_toml_escaped(&r.upstream);
+                    out.write_str("\", tls = \"");
+                    out.write_str(r.tls.as_str());
+                    out.write_str("\", auth = \"");
+                    out.write_str(r.auth.as_str());
+                    out.write_byte(b'"');
                     if let Some(ref css) = r.css_inject {
-                        fields.push(format!("css_inject = \"{}\"", escape_toml(css)));
+                        out.write_str(", css_inject = \"");
+                        out.write_toml_escaped(css);
+                        out.write_byte(b'"');
                     }
-                    out.push_str(&format!(
-                        "\"{}\" = {{ {} }}\n",
-                        escape_toml(&r.host),
-                        fields.join(", ")
-                    ));
+                    out.write_str(" }\n");
                 }
             }
         }
+    }
+
+    /// Serialize this manifest into canonical `/system/server.toml` format.
+    pub fn to_toml(&self) -> String {
+        let mut out = String::with_capacity(512 + self.engines.len() * 640);
+        self.write_toml_to(&mut out);
         out
     }
 
@@ -1616,82 +1918,180 @@ impl ServerManifest {
 // Minimal zero-dep TOML lexical helpers (`no_std` + `alloc`)
 // ============================================================================
 
+#[inline]
 fn strip_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
     let mut in_quotes = false;
     let mut escaped = false;
-    for (i, ch) in line.char_indices() {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         if escaped {
             escaped = false;
-            continue;
+        } else if b == b'\\' && in_quotes {
+            escaped = true;
+        } else if b == b'"' {
+            in_quotes = !in_quotes;
+        } else if b == b'#' && !in_quotes {
+            return &line[..i];
         }
-        match ch {
-            '\\' if in_quotes => escaped = true,
-            '"' => in_quotes = !in_quotes,
-            '#' if !in_quotes => return &line[..i],
-            _ => {}
-        }
+        i += 1;
     }
     line
 }
 
+#[inline]
 fn split_key_value(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
     let mut in_quotes = false;
     let mut escaped = false;
-    for (i, ch) in line.char_indices() {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         if escaped {
             escaped = false;
-            continue;
+        } else if b == b'\\' && in_quotes {
+            escaped = true;
+        } else if b == b'"' {
+            in_quotes = !in_quotes;
+        } else if b == b'=' && !in_quotes {
+            return Some((line[..i].trim(), line[i + 1..].trim()));
         }
-        match ch {
-            '\\' if in_quotes => escaped = true,
-            '"' => in_quotes = !in_quotes,
-            '=' if !in_quotes => return Some((line[..i].trim(), line[i + 1..].trim())),
-            _ => {}
-        }
+        i += 1;
     }
     None
 }
 
-fn unquote_key(raw: &str) -> Result<String, ManifestError> {
+#[inline]
+fn unquote_key<'a>(raw: &'a str, line_no: usize) -> Result<Cow<'a, str>, ManifestError> {
     let t = raw.trim();
-    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
-        parse_string(t, 0)
+    let b = t.as_bytes();
+    if b.len() >= 2 && b[0] == b'"' && b[b.len() - 1] == b'"' {
+        parse_string_cow(t, line_no)
     } else {
-        Ok(t.to_string())
+        Ok(Cow::Borrowed(t))
     }
 }
 
-fn parse_string(raw: &str, line_no: usize) -> Result<String, ManifestError> {
+#[inline]
+fn hex_val(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+fn parse_string_cow<'a>(raw: &'a str, line_no: usize) -> Result<Cow<'a, str>, ManifestError> {
     let t = raw.trim();
-    if !(t.starts_with('"') && t.ends_with('"') && t.len() >= 2) {
+    let tb = t.as_bytes();
+    if !(tb.len() >= 2 && tb[0] == b'"' && tb[tb.len() - 1] == b'"') {
         return Err(ManifestError::new(
             line_no,
             format!("expected quoted string, got '{}'", t),
         ));
     }
     let inner = &t[1..t.len() - 1];
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some(other) => out.push(other),
-                None => {
-                    return Err(ManifestError::new(line_no, "trailing backslash in string"));
-                }
-            }
-        } else {
-            out.push(c);
+    let ib = inner.as_bytes();
+
+    // Fast path: scan for backslashes or forbidden raw control characters.
+    let mut has_escape = false;
+    for &b in ib {
+        if b == b'\\' {
+            has_escape = true;
+            break;
+        }
+        if (b < 0x20 && b != b'\t') || b == 0x7F {
+            return Err(ManifestError::new(
+                line_no,
+                format!("unescaped control character 0x{:02x} in string", b),
+            ));
         }
     }
-    Ok(out)
+    if !has_escape {
+        return Ok(Cow::Borrowed(inner));
+    }
+
+    let mut out = String::with_capacity(inner.len());
+    let mut i = 0usize;
+    let mut chunk_start = 0usize;
+    while i < ib.len() {
+        let b = ib[i];
+        if (b < 0x20 && b != b'\t') || b == 0x7F {
+            return Err(ManifestError::new(
+                line_no,
+                format!("unescaped control character 0x{:02x} in string", b),
+            ));
+        }
+        if b == b'\\' {
+            if chunk_start < i {
+                out.push_str(&inner[chunk_start..i]);
+            }
+            i += 1;
+            if i >= ib.len() {
+                return Err(ManifestError::new(line_no, "trailing backslash in string"));
+            }
+            match ib[i] {
+                b'"' => {
+                    out.push('"');
+                    i += 1;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 1;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 1;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 1;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 1;
+                }
+                b'u' => {
+                    if i + 4 >= ib.len() {
+                        return Err(ManifestError::new(line_no, "truncated \\uXXXX escape"));
+                    }
+                    let cp = (hex_val(ib[i + 1])
+                        .zip(hex_val(ib[i + 2]))
+                        .zip(hex_val(ib[i + 3]))
+                        .zip(hex_val(ib[i + 4])))
+                    .map(|(((h0, h1), h2), h3)| (h0 << 12) | (h1 << 8) | (h2 << 4) | h3)
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| {
+                        ManifestError::new(line_no, "invalid \\uXXXX unicode escape in string")
+                    })?;
+                    out.push(cp);
+                    i += 5;
+                }
+                _ => {
+                    let ch = inner[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            chunk_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if chunk_start < ib.len() {
+        out.push_str(&inner[chunk_start..]);
+    }
+    Ok(Cow::Owned(out))
 }
 
+#[inline]
+fn parse_string(raw: &str, line_no: usize) -> Result<String, ManifestError> {
+    parse_string_cow(raw, line_no).map(Cow::into_owned)
+}
+
+#[inline]
 fn parse_bool(raw: &str, line_no: usize) -> Result<bool, ManifestError> {
     match raw.trim() {
         "true" => Ok(true),
@@ -1704,15 +2104,47 @@ fn parse_bool(raw: &str, line_no: usize) -> Result<bool, ManifestError> {
 }
 
 fn parse_u32(raw: &str, line_no: usize) -> Result<u32, ManifestError> {
-    let cleaned: String = raw.trim().chars().filter(|&c| c != '_').collect();
-    cleaned.parse::<u32>().map_err(|_| {
-        ManifestError::new(line_no, format!("expected unsigned integer, got '{}'", raw))
-    })
+    let bytes = raw.trim().as_bytes();
+    if bytes.is_empty() || bytes[0] == b'_' || bytes[bytes.len() - 1] == b'_' {
+        return Err(ManifestError::new(
+            line_no,
+            format!("expected unsigned integer, got '{}'", raw),
+        ));
+    }
+    let mut acc = 0u32;
+    let mut prev_underscore = false;
+    for &b in bytes {
+        if b == b'_' {
+            if prev_underscore {
+                return Err(ManifestError::new(
+                    line_no,
+                    format!("expected unsigned integer, got '{}'", raw),
+                ));
+            }
+            prev_underscore = true;
+            continue;
+        }
+        prev_underscore = false;
+        if !b.is_ascii_digit() {
+            return Err(ManifestError::new(
+                line_no,
+                format!("expected unsigned integer, got '{}'", raw),
+            ));
+        }
+        acc = acc
+            .checked_mul(10)
+            .and_then(|v| v.checked_add((b - b'0') as u32))
+            .ok_or_else(|| {
+                ManifestError::new(line_no, format!("unsigned integer overflow '{}'", raw))
+            })?;
+    }
+    Ok(acc)
 }
 
 fn parse_string_array(raw: &str, line_no: usize) -> Result<Vec<String>, ManifestError> {
     let t = raw.trim();
-    if !(t.starts_with('[') && t.ends_with(']')) {
+    let tb = t.as_bytes();
+    if !(tb.len() >= 2 && tb[0] == b'[' && tb[tb.len() - 1] == b']') {
         return Err(ManifestError::new(
             line_no,
             format!("expected array [...], got '{}'", t),
@@ -1722,8 +2154,8 @@ fn parse_string_array(raw: &str, line_no: usize) -> Result<Vec<String>, Manifest
     if inner.is_empty() {
         return Ok(Vec::new());
     }
-    let mut items = Vec::new();
-    for part in split_top_level(inner, ',') {
+    let mut items = Vec::with_capacity(4);
+    for part in SplitTopLevel::new(inner, b',') {
         let p = part.trim();
         if p.is_empty() {
             continue;
@@ -1733,23 +2165,23 @@ fn parse_string_array(raw: &str, line_no: usize) -> Result<Vec<String>, Manifest
     Ok(items)
 }
 
-fn parse_inline_table(
-    raw: &str,
-    line_no: usize,
-) -> Result<BTreeMap<String, String>, ManifestError> {
+fn visit_inline_table<'a, F>(raw: &'a str, line_no: usize, mut f: F) -> Result<(), ManifestError>
+where
+    F: FnMut(&str, Cow<'a, str>) -> Result<(), ManifestError>,
+{
     let t = raw.trim();
-    if !(t.starts_with('{') && t.ends_with('}')) {
+    let tb = t.as_bytes();
+    if !(tb.len() >= 2 && tb[0] == b'{' && tb[tb.len() - 1] == b'}') {
         return Err(ManifestError::new(
             line_no,
             format!("expected inline table {{ ... }}, got '{}'", t),
         ));
     }
     let inner = t[1..t.len() - 1].trim();
-    let mut map = BTreeMap::new();
     if inner.is_empty() {
-        return Ok(map);
+        return Ok(());
     }
-    for part in split_top_level(inner, ',') {
+    for part in SplitTopLevel::new(inner, b',') {
         let p = part.trim();
         if p.is_empty() {
             continue;
@@ -1757,69 +2189,70 @@ fn parse_inline_table(
         let (k, v) = split_key_value(p).ok_or_else(|| {
             ManifestError::new(line_no, format!("invalid inline table field '{}'", p))
         })?;
-        let key = unquote_key(k)?;
-        let val = if v.starts_with('"') && v.ends_with('"') {
-            parse_string(v, line_no)?
+        let key = unquote_key(k, line_no)?;
+        let vb = v.as_bytes();
+        let val = if vb.len() >= 2 && vb[0] == b'"' && vb[vb.len() - 1] == b'"' {
+            parse_string_cow(v, line_no)?
         } else {
-            v.trim().to_string()
+            Cow::Borrowed(v.trim())
         };
-        map.insert(key, val);
+        f(key.as_ref(), val)?;
     }
-    Ok(map)
+    Ok(())
 }
 
-fn split_top_level(s: &str, sep: char) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut in_quotes = false;
-    let mut escaped = false;
-    let mut depth = 0usize;
-    for (i, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
+struct SplitTopLevel<'a> {
+    s: &'a str,
+    pos: usize,
+    sep: u8,
+    done: bool,
+}
+
+impl<'a> SplitTopLevel<'a> {
+    #[inline]
+    fn new(s: &'a str, sep: u8) -> Self {
+        Self {
+            s,
+            pos: 0,
+            sep,
+            done: false,
         }
-        match ch {
-            '\\' if in_quotes => escaped = true,
-            '"' => in_quotes = !in_quotes,
-            '[' | '{' if !in_quotes => depth += 1,
-            ']' | '}' if !in_quotes => depth = depth.saturating_sub(1),
-            c if c == sep && !in_quotes && depth == 0 => {
-                out.push(&s[start..i]);
-                start = i + ch.len_utf8();
+    }
+}
+
+impl<'a> Iterator for SplitTopLevel<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let bytes = self.s.as_bytes();
+        let start = self.pos;
+        let mut i = start;
+        let mut in_quotes = false;
+        let mut escaped = false;
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' && in_quotes {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = !in_quotes;
+            } else if !in_quotes && (b == b'[' || b == b'{') {
+                depth += 1;
+            } else if !in_quotes && (b == b']' || b == b'}') {
+                depth = depth.saturating_sub(1);
+            } else if b == self.sep && !in_quotes && depth == 0 {
+                self.pos = i + 1;
+                return Some(&self.s[start..i]);
             }
-            _ => {}
+            i += 1;
         }
+        self.done = true;
+        Some(&self.s[start..])
     }
-    out.push(&s[start..]);
-    out
-}
-
-fn escape_toml(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn format_string_array(items: &[String]) -> String {
-    let mut out = String::from("[");
-    for (i, item) in items.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push('"');
-        out.push_str(&escape_toml(item));
-        out.push('"');
-    }
-    out.push(']');
-    out
 }
