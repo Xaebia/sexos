@@ -56,12 +56,17 @@ impl fmt::Display for Av1Error {
 
 impl core::error::Error for Av1Error {}
 
-/// Zero-panic MSB-first bitreader over an immutable byte slice.
+/// Zero-panic MSB-first bitreader with a 64-bit bit accumulator over an immutable byte slice.
 #[derive(Clone, Debug)]
 pub struct BitReader<'a> {
     data: &'a [u8],
+    /// Index of the next unread byte in `data` to load into `buf`.
     byte_pos: usize,
-    bit_offset: u8,
+    /// Unread bits left-aligned (MSB-first) in the top `buf_bits` bits of `buf`.
+    /// Invariant: the bottom `64 - buf_bits` bits are always zero.
+    buf: u64,
+    /// Number of valid unread bits currently buffered in `buf` (`0..=64`).
+    buf_bits: u32,
 }
 
 impl<'a> BitReader<'a> {
@@ -71,7 +76,8 @@ impl<'a> BitReader<'a> {
         Self {
             data,
             byte_pos: 0,
-            bit_offset: 0,
+            buf: 0,
+            buf_bits: 0,
         }
     }
 
@@ -81,7 +87,7 @@ impl<'a> BitReader<'a> {
         let rem_bytes = self.data.len().saturating_sub(self.byte_pos) as u64;
         rem_bytes
             .saturating_mul(8)
-            .saturating_sub(self.bit_offset as u64)
+            .saturating_add(self.buf_bits as u64)
     }
 
     /// Returns the current bit offset from the start of the buffer.
@@ -89,104 +95,164 @@ impl<'a> BitReader<'a> {
     pub const fn bit_position(&self) -> u64 {
         (self.byte_pos as u64)
             .saturating_mul(8)
-            .saturating_add(self.bit_offset as u64)
+            .saturating_sub(self.buf_bits as u64)
     }
 
     /// Returns `true` if the reader is currently aligned to a byte boundary.
     #[inline]
     pub const fn is_byte_aligned(&self) -> bool {
-        self.bit_offset == 0
+        (self.buf_bits & 7) == 0
+    }
+
+    /// Refills `buf` up to 64 bits (at least 57 bits when 8+ bytes remain).
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.buf_bits > 56 {
+            return;
+        }
+        let rem = &self.data[self.byte_pos..];
+        if rem.len() >= 8 {
+            let raw = u64::from_be_bytes([
+                rem[0], rem[1], rem[2], rem[3], rem[4], rem[5], rem[6], rem[7],
+            ]);
+            let free_bits = 64 - self.buf_bits;
+            let trail = free_bits & 7;
+            let free_bytes = free_bits >> 3;
+            self.buf |= (raw >> self.buf_bits) & (!0u64 << trail);
+            self.buf_bits += free_bytes << 3;
+            self.byte_pos += free_bytes as usize;
+        } else {
+            self.refill_slow();
+        }
+    }
+
+    #[cold]
+    fn refill_slow(&mut self) {
+        while self.buf_bits <= 56 && self.byte_pos < self.data.len() {
+            let byte = u64::from(self.data[self.byte_pos]);
+            self.buf |= byte << (56 - self.buf_bits);
+            self.buf_bits += 8;
+            self.byte_pos += 1;
+        }
     }
 
     /// Reads a single bit as a `bool`.
     #[inline]
     pub fn read_bit(&mut self) -> Result<bool, Av1Error> {
-        let byte = *self
-            .data
-            .get(self.byte_pos)
-            .ok_or(Av1Error::TruncatedBitstream)?;
-        let shift = 7 - self.bit_offset;
-        let bit = ((byte >> shift) & 1) != 0;
-        self.bit_offset += 1;
-        if self.bit_offset == 8 {
-            self.bit_offset = 0;
-            self.byte_pos += 1;
+        if self.buf_bits == 0 {
+            self.refill();
+            if self.buf_bits == 0 {
+                return Err(Av1Error::TruncatedBitstream);
+            }
         }
+        let bit = (self.buf >> 63) != 0;
+        self.buf <<= 1;
+        self.buf_bits -= 1;
         Ok(bit)
     }
 
     /// Reads `n` bits (`0..=32`) in MSB-first order into a `u32`.
+    #[inline]
     pub fn read_bits(&mut self, n: u8) -> Result<u32, Av1Error> {
         if n == 0 {
             return Ok(0);
         }
-        if n > 32 || u64::from(n) > self.bits_remaining() {
+        if n > 32 {
             return Err(Av1Error::TruncatedBitstream);
         }
-        let mut acc: u32 = 0;
-        let mut remaining = n;
-        while remaining > 0 {
-            let byte = *self
-                .data
-                .get(self.byte_pos)
-                .ok_or(Av1Error::TruncatedBitstream)?;
-            let avail = 8 - self.bit_offset;
-            let take = remaining.min(avail);
-            let shift = avail - take;
-            let mask: u8 = if take == 8 {
-                0xFF
-            } else {
-                (1u8 << take) - 1
-            };
-            let chunk = (byte >> shift) & mask;
-            acc = (acc << take) | u32::from(chunk);
-            self.bit_offset += take;
-            if self.bit_offset == 8 {
-                self.bit_offset = 0;
-                self.byte_pos += 1;
+        let count = u32::from(n);
+        if self.buf_bits < count {
+            self.refill();
+            if self.buf_bits < count {
+                return Err(Av1Error::TruncatedBitstream);
             }
-            remaining -= take;
         }
-        Ok(acc)
+        let value = (self.buf >> (64 - count)) as u32;
+        self.buf <<= count;
+        self.buf_bits -= count;
+        Ok(value)
     }
 
     /// Skips `n` bits without reading their values.
+    #[inline]
     pub fn skip_bits(&mut self, n: u64) -> Result<(), Av1Error> {
+        if n <= u64::from(self.buf_bits) {
+            let count = n as u32;
+            self.buf = if count == 64 { 0 } else { self.buf << count };
+            self.buf_bits -= count;
+            return Ok(());
+        }
         if n > self.bits_remaining() {
             return Err(Av1Error::TruncatedBitstream);
         }
-        let total_bits = u64::from(self.bit_offset)
-            .checked_add(n)
-            .ok_or(Av1Error::ArithmeticOverflow)?;
+        let rem = n - u64::from(self.buf_bits);
         let advance_bytes =
-            usize::try_from(total_bits / 8).map_err(|_| Av1Error::ArithmeticOverflow)?;
-        self.byte_pos = self
+            usize::try_from(rem / 8).map_err(|_| Av1Error::ArithmeticOverflow)?;
+        let new_byte_pos = self
             .byte_pos
             .checked_add(advance_bytes)
             .ok_or(Av1Error::ArithmeticOverflow)?;
-        self.bit_offset = (total_bits % 8) as u8;
+        let bit_skip = (rem % 8) as u32;
+        self.buf = 0;
+        self.buf_bits = 0;
+        self.byte_pos = new_byte_pos;
+        if bit_skip != 0 {
+            self.refill();
+            self.buf <<= bit_skip;
+            self.buf_bits -= bit_skip;
+        }
         Ok(())
     }
 
     /// Reads an AV1 unsigned variable-length code (`uvlc()`, AV1 §4.10.3).
+    #[inline]
     pub fn read_uvlc(&mut self) -> Result<u32, Av1Error> {
-        let mut leading_zeros: u8 = 0;
-        loop {
-            let done = self.read_bit()?;
-            if done {
-                break;
+        let lz = self.buf.leading_zeros();
+        if lz < 32 {
+            let total_bits = (lz << 1) + 1;
+            if total_bits <= self.buf_bits {
+                let val = (self.buf >> (64 - total_bits)) - 1;
+                self.buf <<= total_bits;
+                self.buf_bits -= total_bits;
+                return Ok(val as u32);
             }
-            leading_zeros = leading_zeros.saturating_add(1);
-            if leading_zeros >= 32 {
-                // Per AV1 §4.10.3, leadingZeros >= 32 returns (1 << 32) - 1.
+        }
+        self.read_uvlc_slow()
+    }
+
+    #[cold]
+    fn read_uvlc_slow(&mut self) -> Result<u32, Av1Error> {
+        if self.buf_bits < 32 && self.byte_pos < self.data.len() {
+            self.refill();
+        }
+        if self.buf_bits == 0 {
+            return Err(Av1Error::TruncatedBitstream);
+        }
+        let lz = self.buf.leading_zeros();
+        if lz >= self.buf_bits {
+            if self.buf_bits >= 32 {
+                self.buf <<= 32;
+                self.buf_bits -= 32;
                 return Ok(u32::MAX);
             }
+            self.buf = 0;
+            self.buf_bits = 0;
+            return Err(Av1Error::TruncatedBitstream);
         }
-        if leading_zeros == 0 {
+        if lz >= 32 {
+            // Per AV1 §4.10.3, leadingZeros >= 32 returns (1 << 32) - 1.
+            self.buf <<= 32;
+            self.buf_bits -= 32;
+            return Ok(u32::MAX);
+        }
+        let prefix = lz + 1;
+        self.buf <<= prefix;
+        self.buf_bits -= prefix;
+        if lz == 0 {
             return Ok(0);
         }
-        let value = self.read_bits(leading_zeros)?;
-        let base = 1u32 << leading_zeros;
+        let value = self.read_bits(lz as u8)?;
+        let base = 1u32 << lz;
         Ok(value.wrapping_add(base).wrapping_sub(1))
     }
 }
@@ -195,12 +261,35 @@ impl<'a> BitReader<'a> {
 ///
 /// Returns `(value, bytes_consumed)`. Rejects encodings longer than 8 bytes
 /// or values exceeding `u32::MAX`.
+#[inline]
 pub fn decode_leb128(data: &[u8]) -> Result<(u32, usize), Av1Error> {
-    let mut value: u64 = 0;
-    for i in 0..MAX_LEB128_BYTES {
+    let b0 = *data.first().ok_or(Av1Error::TruncatedBitstream)?;
+    if b0 < 0x80 {
+        return Ok((u32::from(b0), 1));
+    }
+    let b1 = *data.get(1).ok_or(Av1Error::TruncatedBitstream)?;
+    if b1 < 0x80 {
+        return Ok((u32::from(b0 & 0x7F) | (u32::from(b1) << 7), 2));
+    }
+    let b2 = *data.get(2).ok_or(Av1Error::TruncatedBitstream)?;
+    if b2 < 0x80 {
+        return Ok((
+            u32::from(b0 & 0x7F) | (u32::from(b1 & 0x7F) << 7) | (u32::from(b2) << 14),
+            3,
+        ));
+    }
+    decode_leb128_slow(data, b0, b1, b2)
+}
+
+#[cold]
+fn decode_leb128_slow(data: &[u8], b0: u8, b1: u8, b2: u8) -> Result<(u32, usize), Av1Error> {
+    let mut value = u64::from(b0 & 0x7F)
+        | (u64::from(b1 & 0x7F) << 7)
+        | (u64::from(b2 & 0x7F) << 14);
+    for i in 3..MAX_LEB128_BYTES {
         let byte = *data.get(i).ok_or(Av1Error::TruncatedBitstream)?;
         value |= u64::from(byte & 0x7F) << (i * 7);
-        if (byte & 0x80) == 0 {
+        if byte < 0x80 {
             if value > u64::from(u32::MAX) {
                 return Err(Av1Error::InvalidLeb128);
             }
@@ -328,6 +417,7 @@ pub struct ObuUnit<'a> {
 }
 
 /// Parses a single AV1 OBU header (including optional extension and LEB128 size).
+#[inline]
 pub fn parse_obu_header(data: &[u8]) -> Result<ObuHeader, Av1Error> {
     let first = *data.first().ok_or(Av1Error::TruncatedBitstream)?;
     if (first & 0x80) != 0 {
@@ -351,11 +441,9 @@ pub fn parse_obu_header(data: &[u8]) -> Result<ObuHeader, Av1Error> {
     };
 
     let payload_size = if has_size_field {
-        let rest = data.get(header_size..).ok_or(Av1Error::TruncatedBitstream)?;
+        let rest = &data[header_size..];
         let (size, leb_len) = decode_leb128(rest)?;
-        header_size = header_size
-            .checked_add(leb_len)
-            .ok_or(Av1Error::ArithmeticOverflow)?;
+        header_size += leb_len;
         Some(size)
     } else {
         None
@@ -371,45 +459,53 @@ pub fn parse_obu_header(data: &[u8]) -> Result<ObuHeader, Av1Error> {
     })
 }
 
+#[inline]
+fn next_obu<'a>(data: &'a [u8], offset: usize) -> Result<ObuUnit<'a>, Av1Error> {
+    let slice = &data[offset..];
+    let header = parse_obu_header(slice)?;
+    let payload_start = header.header_size;
+    let payload_end = match header.payload_size {
+        Some(sz) => {
+            let sz_usize = usize::try_from(sz).map_err(|_| Av1Error::ObuSizeExceedsInput)?;
+            let end = payload_start
+                .checked_add(sz_usize)
+                .ok_or(Av1Error::ArithmeticOverflow)?;
+            if end > slice.len() {
+                return Err(Av1Error::ObuSizeExceedsInput);
+            }
+            end
+        }
+        None => slice.len(),
+    };
+    Ok(ObuUnit {
+        header,
+        payload: &slice[payload_start..payload_end],
+        offset,
+        total_size: payload_end,
+    })
+}
+
 /// Parses a sequence of AV1 OBUs from a low-overhead bitstream.
 pub fn parse_obu_stream(data: &[u8]) -> Result<Vec<ObuUnit<'_>>, Av1Error> {
     if data.is_empty() {
         return Err(Av1Error::EmptyInput);
     }
-    let mut units = Vec::new();
-    let mut offset: usize = 0;
+    let first = next_obu(data, 0)?;
+    let mut offset = first.total_size;
+    if offset >= data.len() {
+        return Ok(vec![first]);
+    }
+
+    let est = (data.len() / 64).clamp(8, 256);
+    let mut units = Vec::with_capacity(est);
+    units.push(first);
 
     while offset < data.len() {
-        let slice = data.get(offset..).ok_or(Av1Error::TruncatedBitstream)?;
-        let header = parse_obu_header(slice)?;
-        let payload_start = header.header_size;
-        let payload_end = match header.payload_size {
-            Some(sz) => {
-                let sz_usize = usize::try_from(sz).map_err(|_| Av1Error::ObuSizeExceedsInput)?;
-                let end = payload_start
-                    .checked_add(sz_usize)
-                    .ok_or(Av1Error::ArithmeticOverflow)?;
-                if end > slice.len() {
-                    return Err(Av1Error::ObuSizeExceedsInput);
-                }
-                end
-            }
-            None => slice.len(),
-        };
-
-        let payload = slice
-            .get(payload_start..payload_end)
-            .ok_or(Av1Error::ObuSizeExceedsInput)?;
-        units.push(ObuUnit {
-            header,
-            payload,
-            offset,
-            total_size: payload_end,
-        });
-
+        let unit = next_obu(data, offset)?;
         offset = offset
-            .checked_add(payload_end)
+            .checked_add(unit.total_size)
             .ok_or(Av1Error::ArithmeticOverflow)?;
+        units.push(unit);
     }
 
     Ok(units)
@@ -729,12 +825,13 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<Av1SequenceHeader, Av1Err
     }
     let mut br = BitReader::new(payload);
 
-    let seq_profile = br.read_bits(3)? as u8;
+    let head5 = br.read_bits(5)?;
+    let seq_profile = (head5 >> 2) as u8;
     if seq_profile > 2 {
         return Err(Av1Error::InvalidProfile(seq_profile));
     }
-    let still_picture = br.read_bit()?;
-    let reduced_still_picture_header = br.read_bit()?;
+    let still_picture = (head5 & 0x02) != 0;
+    let reduced_still_picture_header = (head5 & 0x01) != 0;
 
     let mut timing_info_present = false;
     let mut decoder_model_info_present = false;
@@ -772,8 +869,8 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<Av1SequenceHeader, Av1Err
         let mut op0_tier: u8 = 0;
 
         for i in 0..=operating_points_cnt_minus_1 {
-            let _operating_point_idc = br.read_bits(12)?;
-            let level = br.read_bits(5)? as u8;
+            let op_and_level = br.read_bits(17)?;
+            let level = (op_and_level & 0x1F) as u8;
             let tier = if level > 7 {
                 br.read_bits(1)? as u8
             } else {
@@ -803,8 +900,9 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<Av1SequenceHeader, Av1Err
         seq_tier = op0_tier;
     }
 
-    let frame_width_bits_minus_1 = br.read_bits(4)? as u8;
-    let frame_height_bits_minus_1 = br.read_bits(4)? as u8;
+    let wh_bits = br.read_bits(8)?;
+    let frame_width_bits_minus_1 = (wh_bits >> 4) as u8;
+    let frame_height_bits_minus_1 = (wh_bits & 0x0F) as u8;
     let max_frame_width_minus_1 = br.read_bits(frame_width_bits_minus_1 + 1)?;
     let max_frame_height_minus_1 = br.read_bits(frame_height_bits_minus_1 + 1)?;
     let max_frame_width = max_frame_width_minus_1
@@ -820,27 +918,23 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<Av1SequenceHeader, Av1Err
     if !reduced_still_picture_header {
         frame_id_numbers_present = br.read_bit()?;
         if frame_id_numbers_present {
-            delta_frame_id_length_minus_2 = br.read_bits(4)? as u8;
-            additional_frame_id_length_minus_1 = br.read_bits(3)? as u8;
+            let fid_bits = br.read_bits(7)?;
+            delta_frame_id_length_minus_2 = (fid_bits >> 3) as u8;
+            additional_frame_id_length_minus_1 = (fid_bits & 0x07) as u8;
         }
     }
 
-    let use_128x128_superblock = br.read_bit()?;
-    let _enable_filter_intra = br.read_bit()?;
-    let _enable_intra_edge_filter = br.read_bit()?;
+    let sb_and_intra = br.read_bits(3)?;
+    let use_128x128_superblock = (sb_and_intra & 0x04) != 0;
 
     let mut enable_order_hint = false;
     let mut order_hint_bits: u8 = 0;
 
     if !reduced_still_picture_header {
-        let _enable_interintra_compound = br.read_bit()?;
-        let _enable_masked_compound = br.read_bit()?;
-        let _enable_warped_motion = br.read_bit()?;
-        let _enable_dual_filter = br.read_bit()?;
-        enable_order_hint = br.read_bit()?;
+        let inter_flags = br.read_bits(5)?;
+        enable_order_hint = (inter_flags & 1) != 0;
         if enable_order_hint {
-            let _enable_jnt_comp = br.read_bit()?;
-            let _enable_ref_frame_mvs = br.read_bit()?;
+            br.skip_bits(2)?;
         }
         let seq_choose_screen_content_tools = br.read_bit()?;
         let seq_force_screen_content_tools = if seq_choose_screen_content_tools {
@@ -851,7 +945,7 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<Av1SequenceHeader, Av1Err
         if seq_force_screen_content_tools > 0 {
             let seq_choose_integer_mv = br.read_bit()?;
             if !seq_choose_integer_mv {
-                let _seq_force_integer_mv = br.read_bits(1)?;
+                br.skip_bits(1)?;
             }
         }
         if enable_order_hint {
@@ -860,9 +954,7 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<Av1SequenceHeader, Av1Err
         }
     }
 
-    let _enable_superres = br.read_bit()?;
-    let _enable_cdef = br.read_bit()?;
-    let _enable_restoration = br.read_bit()?;
+    br.skip_bits(3)?;
 
     let color_config = parse_color_config(&mut br, seq_profile)?;
     let film_grain_params_present = br.read_bit()?;
@@ -890,6 +982,7 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<Av1SequenceHeader, Av1Err
     })
 }
 
+#[inline]
 fn parse_color_config(br: &mut BitReader<'_>, seq_profile: u8) -> Result<Av1ColorConfig, Av1Error> {
     let high_bitdepth = br.read_bit()?;
     let bit_depth = if seq_profile == 2 && high_bitdepth {
@@ -910,9 +1003,10 @@ fn parse_color_config(br: &mut BitReader<'_>, seq_profile: u8) -> Result<Av1Colo
     let color_description_present = br.read_bit()?;
     let (color_primaries, transfer_characteristics, matrix_coefficients) =
         if color_description_present {
-            let cp = ColorPrimaries::from_raw(br.read_bits(8)? as u8);
-            let tc = TransferCharacteristics::from_raw(br.read_bits(8)? as u8);
-            let mc = Av1MatrixCoefficients::from_raw(br.read_bits(8)? as u8);
+            let cicp = br.read_bits(24)?;
+            let cp = ColorPrimaries::from_raw((cicp >> 16) as u8);
+            let tc = TransferCharacteristics::from_raw((cicp >> 8) as u8);
+            let mc = Av1MatrixCoefficients::from_raw(cicp as u8);
             (cp, tc, mc)
         } else {
             (
@@ -1043,6 +1137,7 @@ impl Av1FrameHeader {
 
 /// Parses the prefix of an AV1 `OBU_FRAME_HEADER` or `OBU_FRAME` payload to
 /// extract frame type, display flags, and keyframe status (AV1 §5.9.2).
+#[inline]
 pub fn parse_frame_header(
     payload: &[u8],
     seq: &Av1SequenceHeader,
@@ -1057,8 +1152,42 @@ pub fn parse_frame_header(
             error_resilient_mode: true,
         });
     }
-    if payload.is_empty() {
-        return Err(Av1Error::TruncatedBitstream);
+    let first = *payload.first().ok_or(Av1Error::TruncatedBitstream)?;
+
+    // Fast path: without decoder-model presentation times, the entire prefix fits in `payload[0]`.
+    if !(seq.decoder_model_info_present && !seq.equal_picture_interval) {
+        if (first & 0x80) != 0 {
+            return Ok(Av1FrameHeader {
+                show_existing_frame: true,
+                frame_to_show_map_idx: Some((first >> 4) & 0x07),
+                frame_type: Av1FrameType::InterFrame,
+                show_frame: true,
+                showable_frame: false,
+                error_resilient_mode: false,
+            });
+        }
+        let frame_type = Av1FrameType::from_raw((first >> 5) & 0x03);
+        let show_frame = (first & 0x10) != 0;
+        let (showable_frame, err_mask) = if show_frame {
+            (frame_type != Av1FrameType::KeyFrame, 0x08u8)
+        } else {
+            ((first & 0x08) != 0, 0x04u8)
+        };
+        let error_resilient_mode = if frame_type == Av1FrameType::SwitchFrame
+            || (frame_type == Av1FrameType::KeyFrame && show_frame)
+        {
+            true
+        } else {
+            (first & err_mask) != 0
+        };
+        return Ok(Av1FrameHeader {
+            show_existing_frame: false,
+            frame_to_show_map_idx: None,
+            frame_type,
+            show_frame,
+            showable_frame,
+            error_resilient_mode,
+        });
     }
 
     let mut br = BitReader::new(payload);
@@ -1077,7 +1206,7 @@ pub fn parse_frame_header(
 
     let frame_type = Av1FrameType::from_raw(br.read_bits(2)? as u8);
     let show_frame = br.read_bit()?;
-    if show_frame && seq.decoder_model_info_present && !seq.equal_picture_interval {
+    if show_frame {
         br.skip_bits(u64::from(seq.frame_presentation_time_length))?;
     }
     let showable_frame = if show_frame {
@@ -1110,23 +1239,44 @@ pub fn inspect_av1_stream(
     stream: &[u8],
     active_seq: Option<&Av1SequenceHeader>,
 ) -> Result<(Option<Av1SequenceHeader>, Option<Av1FrameHeader>), Av1Error> {
-    let units = parse_obu_stream(stream)?;
+    if stream.is_empty() {
+        return Err(Av1Error::EmptyInput);
+    }
     let mut seq = active_seq.copied();
     let mut frame_hdr = None;
+    let mut deferred_err: Option<Av1Error> = None;
+    let mut offset: usize = 0;
 
-    for unit in units {
-        match unit.header.obu_type {
-            ObuType::SequenceHeader => {
-                seq = Some(parse_sequence_header(unit.payload)?);
-            }
-            ObuType::FrameHeader | ObuType::Frame => {
-                if frame_hdr.is_none() {
-                    let s = seq.as_ref().ok_or(Av1Error::MissingSequenceHeader)?;
-                    frame_hdr = Some(parse_frame_header(unit.payload, s)?);
+    while offset < stream.len() {
+        let unit = next_obu(stream, offset)?;
+        offset = offset
+            .checked_add(unit.total_size)
+            .ok_or(Av1Error::ArithmeticOverflow)?;
+
+        if deferred_err.is_none() {
+            match unit.header.obu_type {
+                ObuType::SequenceHeader => match parse_sequence_header(unit.payload) {
+                    Ok(s) => seq = Some(s),
+                    Err(e) => deferred_err = Some(e),
+                },
+                ObuType::FrameHeader | ObuType::Frame => {
+                    if frame_hdr.is_none() {
+                        match seq.as_ref() {
+                            Some(s) => match parse_frame_header(unit.payload, s) {
+                                Ok(fh) => frame_hdr = Some(fh),
+                                Err(e) => deferred_err = Some(e),
+                            },
+                            None => deferred_err = Some(Av1Error::MissingSequenceHeader),
+                        }
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
+    }
+
+    if let Some(e) = deferred_err {
+        return Err(e);
     }
 
     Ok((seq, frame_hdr))
@@ -1175,15 +1325,13 @@ pub fn parse_vp9_superframe(data: &[u8]) -> Result<Vp9Superframe<'_>, Av1Error> 
             let mut frames = Vec::with_capacity(frame_count);
             let mut offset: usize = 0;
 
-            for i in 0..frame_count {
-                let entry_start = i * bytes_per_size;
-                let entry = index_entries
-                    .get(entry_start..entry_start + bytes_per_size)
-                    .ok_or(Av1Error::TruncatedVp9Superframe)?;
-                let mut frame_size: u64 = 0;
-                for (b_idx, &b) in entry.iter().enumerate() {
-                    frame_size |= u64::from(b) << (b_idx * 8);
-                }
+            for entry in index_entries.chunks_exact(bytes_per_size) {
+                let frame_size: u32 = match bytes_per_size {
+                    1 => u32::from(entry[0]),
+                    2 => u32::from(u16::from_le_bytes([entry[0], entry[1]])),
+                    3 => u32::from_le_bytes([entry[0], entry[1], entry[2], 0]),
+                    _ => u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]),
+                };
                 let frame_size_usize =
                     usize::try_from(frame_size).map_err(|_| Av1Error::TruncatedVp9Superframe)?;
                 let next_offset = offset
@@ -1192,10 +1340,7 @@ pub fn parse_vp9_superframe(data: &[u8]) -> Result<Vp9Superframe<'_>, Av1Error> 
                 if next_offset > payload_end {
                     return Err(Av1Error::TruncatedVp9Superframe);
                 }
-                let frame = data
-                    .get(offset..next_offset)
-                    .ok_or(Av1Error::TruncatedVp9Superframe)?;
-                frames.push(frame);
+                frames.push(&data[offset..next_offset]);
                 offset = next_offset;
             }
 
@@ -1213,28 +1358,26 @@ pub fn parse_vp9_superframe(data: &[u8]) -> Result<Vp9Superframe<'_>, Av1Error> 
 }
 
 /// Inspects a single VP9 frame's uncompressed header to determine keyframe status.
+#[inline]
 pub fn vp9_frame_is_keyframe(frame: &[u8]) -> Result<bool, Av1Error> {
-    if frame.is_empty() {
-        return Err(Av1Error::EmptyInput);
-    }
-    let mut br = BitReader::new(frame);
-    let frame_marker = br.read_bits(2)?;
+    let b = *frame.first().ok_or(Av1Error::EmptyInput)?;
+    let frame_marker = b >> 6;
     if frame_marker != 0b10 {
         return Err(Av1Error::InvalidVp9Superframe("invalid VP9 frame_marker"));
     }
-    let profile_low = br.read_bits(1)?;
-    let profile_high = br.read_bits(1)?;
+    let profile_low = (b >> 5) & 1;
+    let profile_high = (b >> 4) & 1;
     let profile = (profile_high << 1) | profile_low;
-    if profile == 3 {
-        let _reserved_zero = br.read_bit()?;
-    }
-    let show_existing_frame = br.read_bit()?;
-    if show_existing_frame {
+    let (show_existing_mask, frame_type_mask) = if profile == 3 {
+        (0x04u8, 0x02u8)
+    } else {
+        (0x08u8, 0x04u8)
+    };
+    if (b & show_existing_mask) != 0 {
         return Ok(false);
     }
-    let frame_type = br.read_bits(1)?;
     // 0 == KEY_FRAME, 1 == NON_KEY_FRAME
-    Ok(frame_type == 0)
+    Ok((b & frame_type_mask) == 0)
 }
 
 #[cfg(test)]
