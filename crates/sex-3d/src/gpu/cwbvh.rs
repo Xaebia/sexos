@@ -89,55 +89,80 @@ pub struct Cwbvh {
 
 /// Maximum triangles per leaf slot (8 slots * 3 tris = 24 <= 31 fits in 5-bit `tri_offset`).
 const MAX_LEAF_TRIS: usize = 3;
-const SAH_BINS: usize = 12;
+const SAH_BINS: usize = 8;
+/// Conservative upper-bound multiplier (PBRT `1 + 2*gamma(3)`) preventing ULP
+/// false misses on coplanar/flat quantized AABBs and FMA slab rounding.
+const ROBUST_TFAR_SCALE: f32 = 1.0 + 8.0 * f32::EPSILON;
 
-#[derive(Clone, Debug)]
+/// Compact 32-byte binary BVH node.
+/// Internal nodes have `count == 0` and children at `(first, first + 1)`.
+/// Leaf nodes have `count > 0` and primitives at `prims[first..first + count]`.
+#[derive(Clone, Copy, Debug)]
 struct Bvh2Node {
     bounds: Aabb,
-    /// For internal nodes: `(left, right)`. For leaves: `None`.
-    children: Option<(usize, usize)>,
-    /// For leaves: range into `prim_indices`.
-    first_prim: usize,
-    prim_count: usize,
+    first: u32,
+    count: u32,
 }
 
+impl Bvh2Node {
+    const EMPTY: Self = Self { bounds: Aabb::EMPTY, first: 0, count: 0 };
+    #[inline(always)]
+    fn is_inner(self) -> bool {
+        self.count == 0
+    }
+}
+
+/// Contiguous primitive record swapped in-place during BVH2 construction
+/// (eliminates index-array gather indirection).
 #[derive(Clone, Copy)]
 struct PrimInfo {
     bounds: Aabb,
-    centroid: Vec3,
+    /// `bounds.min + bounds.max` (2x centroid — avoids per-primitive `* 0.5`).
+    centroid2: Vec3,
     orig_idx: u32,
 }
 
-#[inline]
+#[inline(always)]
+fn half_area(b: Aabb) -> f32 {
+    let d = b.max - b.min;
+    d.x * d.y + d.y * d.z + d.z * d.x
+}
+
+#[inline(always)]
 fn tri_aabb(t: &GpuTri) -> Aabb {
     let v0 = Vec3::from_array(t.v0);
     let v1 = v0 + Vec3::from_array(t.e1);
     let v2 = v0 + Vec3::from_array(t.e2);
-    let mut b = Aabb::EMPTY;
-    b.grow(v0);
-    b.grow(v1);
-    b.grow(v2);
-    b
+    Aabb { min: v0.min(v1).min(v2), max: v0.max(v1).max(v2) }
 }
 
-#[inline]
+#[inline(always)]
 fn exp_to_step(e: u8) -> f32 {
+    // Note: when `e == 0`, `(0u32 << 23)` is exact `+0.0_f32` with zero branch.
+    f32::from_bits((e as u32) << 23)
+}
+
+/// Exact power-of-2 reciprocal `1.0 / exp_to_step(e)` via IEEE-754 exponent negation.
+#[inline(always)]
+fn exp_to_inv_step(e: u8) -> f32 {
     if e == 0 {
         0.0
+    } else if e <= 253 {
+        f32::from_bits(((254 - e) as u32) << 23)
     } else {
-        f32::from_bits((e as u32) << 23)
+        1.0 / exp_to_step(e)
     }
 }
 
-/// Choose the smallest IEEE-754 biased exponent `e` such that
-/// `p_min + 255.0 * 2^(e - 127) >= p_max`.
+/// Choose the smallest IEEE-754 biased exponent `e` such that BOTH
+/// `255.0 * step >= p_max - p_min` and `p_min + 255.0 * step >= p_max`.
 #[inline]
 fn compute_quant_exp(p_min: f32, p_max: f32) -> u8 {
     let extent = p_max - p_min;
     if extent <= 0.0 || !extent.is_finite() {
         return 0;
     }
-    let scale = extent / 255.0;
+    let scale = extent * (1.0 / 255.0);
     let mut e = if scale <= f32::MIN_POSITIVE {
         1u8
     } else {
@@ -150,156 +175,638 @@ fn compute_quant_exp(p_min: f32, p_max: f32) -> u8 {
             exp.saturating_add(1).min(254)
         }
     };
-    // Guard against FP rounding when `p_min` is large relative to `extent`.
-    while e < 254 && p_min + 255.0 * exp_to_step(e) < p_max {
+    // Guard against FP rounding for both dequantized `(p + 255*step)` and FMA `(255*step >= extent)`.
+    while e < 254 {
+        let span = 255.0 * exp_to_step(e);
+        if span >= extent && p_min + span >= p_max {
+            break;
+        }
         e += 1;
     }
     e
 }
 
 /// Conservatively quantize `[lo, hi]` onto `p + q * step`:
-/// guarantees `p + qlo * step <= lo` and `p + qhi * step >= hi`.
-#[inline]
-fn quantize_bounds_axis(p: f32, step: f32, lo: f32, hi: f32) -> (u8, u8) {
+/// guarantees BOTH exact-offset (`qlo * step <= lo - p`, `qhi * step >= hi - p`)
+/// and dequantized (`p + qlo * step <= lo`, `p + qhi * step >= hi`) enclosure.
+#[inline(always)]
+fn quantize_bounds_axis(p: f32, step: f32, inv_step: f32, lo: f32, hi: f32) -> (u8, u8) {
     if step == 0.0 {
         return (0, 0);
     }
-    let inv_step = 1.0 / step;
-    let mut qlo = ((lo - p) * inv_step).floor().clamp(0.0, 255.0) as u8;
-    let mut qhi = ((hi - p) * inv_step).ceil().clamp(0.0, 255.0) as u8;
-    while qlo > 0 && p + (qlo as f32) * step > lo {
+    let dlo = lo - p;
+    let dhi = hi - p;
+    let mut qlo = (dlo * inv_step).floor().clamp(0.0, 255.0) as u8;
+    let mut qhi = (dhi * inv_step).ceil().clamp(0.0, 255.0) as u8;
+    while qlo > 0 && ((qlo as f32) * step > dlo || p + (qlo as f32) * step > lo) {
         qlo -= 1;
     }
-    while qhi < 255 && p + (qhi as f32) * step < hi {
+    while qhi < 255 && ((qhi as f32) * step < dhi || p + (qhi as f32) * step < hi) {
         qhi += 1;
     }
     (qlo, qhi)
 }
 
-fn build_bvh2(prims: &[PrimInfo], indices: &mut [usize], start: usize, end: usize, nodes: &mut Vec<Bvh2Node>) -> usize {
+#[inline]
+fn compute_range_bounds(prims: &[PrimInfo]) -> (Aabb, Aabb) {
+    let mut b = Aabb::EMPTY;
+    let mut cb = Aabb::EMPTY;
+    for p in prims {
+        b = b.union(p.bounds);
+        cb.grow(p.centroid2);
+    }
+    (b, cb)
+}
+
+#[derive(Clone, Copy)]
+struct SahBin {
+    bounds: Aabb,
+    count: u32,
+}
+
+impl SahBin {
+    const EMPTY: Self = Self { bounds: Aabb::EMPTY, count: 0 };
+}
+
+fn build_bvh2_node(
+    prims: &mut [PrimInfo],
+    start: usize,
+    end: usize,
+    bounds: Aabb,
+    centroid_bounds: Aabb,
+    node_idx: usize,
+    nodes: &mut Vec<Bvh2Node>,
+) {
     let count = end - start;
-    let mut bounds = Aabb::EMPTY;
-    let mut centroid_bounds = Aabb::EMPTY;
-    for &idx in &indices[start..end] {
-        bounds = bounds.union(prims[idx].bounds);
-        centroid_bounds.grow(prims[idx].centroid);
-    }
-
-    let node_idx = nodes.len();
-    nodes.push(Bvh2Node { bounds, children: None, first_prim: start, prim_count: count });
-
     if count <= MAX_LEAF_TRIS {
-        return node_idx;
+        nodes[node_idx] = Bvh2Node { bounds, first: start as u32, count: count as u32 };
+        return;
     }
 
-    // Binned SAH across all 3 axes.
-    let mut best_cost = f32::INFINITY;
-    let mut best_axis = 0usize;
-    let mut best_split_bin = 0usize;
     let cb_size = centroid_bounds.size();
 
-    for axis in 0..3 {
-        let extent = cb_size[axis];
-        if extent <= 1e-12 {
-            continue;
+    // Fast path for tiny internal nodes (4..=6 tris): CWBVH8 collapses these into
+    // a single 8-wide node anyway, so splitting the longest centroid axis at its
+    // midpoint avoids 24-bin SAH setup while preserving CWBVH8 quality.
+    let (best_axis, split_pos, has_split) = if count <= 6 {
+        let axis = if cb_size.x >= cb_size.y && cb_size.x >= cb_size.z {
+            0
+        } else if cb_size.y >= cb_size.z {
+            1
+        } else {
+            2
+        };
+        if cb_size[axis] > 1e-12 {
+            let pos = 0.5 * (centroid_bounds.min[axis] + centroid_bounds.max[axis]);
+            (axis, pos, true)
+        } else {
+            (0, 0.0, false)
         }
-        let min_c = centroid_bounds.min[axis];
-        let inv_ext = SAH_BINS as f32 / extent;
+    } else {
+        // Single-pass 3-axis binned SAH across contiguous `prims[start..end]`.
+        let scale_x = if cb_size.x > 1e-12 { SAH_BINS as f32 / cb_size.x } else { 0.0 };
+        let scale_y = if cb_size.y > 1e-12 { SAH_BINS as f32 / cb_size.y } else { 0.0 };
+        let scale_z = if cb_size.z > 1e-12 { SAH_BINS as f32 / cb_size.z } else { 0.0 };
 
-        let mut bin_bounds = [Aabb::EMPTY; SAH_BINS];
-        let mut bin_counts = [0usize; SAH_BINS];
+        if scale_x == 0.0 && scale_y == 0.0 && scale_z == 0.0 {
+            (0, 0.0, false)
+        } else {
+            let min_cx = centroid_bounds.min.x;
+            let min_cy = centroid_bounds.min.y;
+            let min_cz = centroid_bounds.min.z;
 
-        for &idx in &indices[start..end] {
-            let b = (((prims[idx].centroid[axis] - min_c) * inv_ext) as usize).min(SAH_BINS - 1);
-            bin_counts[b] += 1;
-            bin_bounds[b] = bin_bounds[b].union(prims[idx].bounds);
+            let mut bins = [[SahBin::EMPTY; SAH_BINS]; 3];
+
+            for p in &prims[start..end] {
+                let bx = (((p.centroid2.x - min_cx) * scale_x) as usize).min(SAH_BINS - 1);
+                let bin_x = &mut bins[0][bx];
+                bin_x.count += 1;
+                bin_x.bounds = bin_x.bounds.union(p.bounds);
+
+                let by = (((p.centroid2.y - min_cy) * scale_y) as usize).min(SAH_BINS - 1);
+                let bin_y = &mut bins[1][by];
+                bin_y.count += 1;
+                bin_y.bounds = bin_y.bounds.union(p.bounds);
+
+                let bz = (((p.centroid2.z - min_cz) * scale_z) as usize).min(SAH_BINS - 1);
+                let bin_z = &mut bins[2][bz];
+                bin_z.count += 1;
+                bin_z.bounds = bin_z.bounds.union(p.bounds);
+            }
+
+            let mut best_cost = f32::INFINITY;
+            let mut b_axis = 0usize;
+            let mut b_bin = 0usize;
+            let scales = [scale_x, scale_y, scale_z];
+
+            for axis in 0..3 {
+                if scales[axis] == 0.0 {
+                    continue;
+                }
+                let ax_bins = &bins[axis];
+                let mut left_area = [0.0f32; SAH_BINS - 1];
+                let mut left_count = [0u32; SAH_BINS - 1];
+                let mut acc_b = Aabb::EMPTY;
+                let mut acc_c = 0u32;
+                for i in 0..(SAH_BINS - 1) {
+                    let bin = ax_bins[i];
+                    if bin.count > 0 {
+                        acc_b = acc_b.union(bin.bounds);
+                        acc_c += bin.count;
+                    }
+                    left_area[i] = if acc_c > 0 { half_area(acc_b) } else { 0.0 };
+                    left_count[i] = acc_c;
+                }
+
+                let mut right_b = Aabb::EMPTY;
+                let mut right_c = 0u32;
+                for i in (1..SAH_BINS).rev() {
+                    let bin = ax_bins[i];
+                    if bin.count > 0 {
+                        right_b = right_b.union(bin.bounds);
+                        right_c += bin.count;
+                    }
+                    let l_c = left_count[i - 1];
+                    if l_c > 0 && right_c > 0 {
+                        let cost =
+                            left_area[i - 1] * (l_c as f32) + half_area(right_b) * (right_c as f32);
+                        if cost < best_cost {
+                            best_cost = cost;
+                            b_axis = axis;
+                            b_bin = i;
+                        }
+                    }
+                }
+            }
+
+            if best_cost.is_finite() {
+                let pos = centroid_bounds.min[b_axis]
+                    + (b_bin as f32) * (cb_size[b_axis] * (1.0 / SAH_BINS as f32));
+                (b_axis, pos, true)
+            } else {
+                (0, 0.0, false)
+            }
         }
+    };
 
-        // Prefix/suffix sweeps for SAH evaluation.
-        let mut left_area = [0.0f32; SAH_BINS - 1];
-        let mut left_count = [0usize; SAH_BINS - 1];
-        let mut acc_b = Aabb::EMPTY;
-        let mut acc_c = 0usize;
-        for i in 0..(SAH_BINS - 1) {
-            acc_b = acc_b.union(bin_bounds[i]);
-            acc_c += bin_counts[i];
-            left_area[i] = acc_b.surface_area();
-            left_count[i] = acc_c;
+    // Two-sided Hoare partition in-place (50% fewer swaps than one-sided partition)
+    // while simultaneously accumulating exact child bounds & centroid bounds.
+    let (mid, left_bounds, left_cbounds, right_bounds, right_cbounds) = if has_split {
+        let mut lb = Aabb::EMPTY;
+        let mut lcb = Aabb::EMPTY;
+        let mut rb = Aabb::EMPTY;
+        let mut rcb = Aabb::EMPTY;
+        let mut i = start;
+        let mut j = end;
+        loop {
+            while i < j && prims[i].centroid2[best_axis] < split_pos {
+                let p = prims[i];
+                lb = lb.union(p.bounds);
+                lcb.grow(p.centroid2);
+                i += 1;
+            }
+            while i < j && prims[j - 1].centroid2[best_axis] >= split_pos {
+                j -= 1;
+                let q = prims[j];
+                rb = rb.union(q.bounds);
+                rcb.grow(q.centroid2);
+            }
+            if i >= j {
+                break;
+            }
+            j -= 1;
+            prims.swap(i, j);
+            let p = prims[i];
+            lb = lb.union(p.bounds);
+            lcb.grow(p.centroid2);
+            i += 1;
+            let q = prims[j];
+            rb = rb.union(q.bounds);
+            rcb.grow(q.centroid2);
         }
+        if i == start || i == end {
+            let m = start + count / 2;
+            let (lb2, lcb2) = compute_range_bounds(&prims[start..m]);
+            let (rb2, rcb2) = compute_range_bounds(&prims[m..end]);
+            (m, lb2, lcb2, rb2, rcb2)
+        } else {
+            (i, lb, lcb, rb, rcb)
+        }
+    } else {
+        let m = start + count / 2;
+        let (lb2, lcb2) = compute_range_bounds(&prims[start..m]);
+        let (rb2, rcb2) = compute_range_bounds(&prims[m..end]);
+        (m, lb2, lcb2, rb2, rcb2)
+    };
 
-        let mut right_b = Aabb::EMPTY;
-        let mut right_c = 0usize;
-        for i in (1..SAH_BINS).rev() {
-            right_b = right_b.union(bin_bounds[i]);
-            right_c += bin_counts[i];
-            let l_c = left_count[i - 1];
-            if l_c > 0 && right_c > 0 {
-                let cost = left_area[i - 1] * (l_c as f32) + right_b.surface_area() * (right_c as f32);
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_axis = axis;
-                    best_split_bin = i;
+    // Allocate left & right children contiguously at (left_idx, left_idx + 1).
+    let left_idx = nodes.len();
+    nodes.push(Bvh2Node::EMPTY);
+    nodes.push(Bvh2Node::EMPTY);
+    nodes[node_idx] = Bvh2Node { bounds, first: left_idx as u32, count: 0 };
+
+    build_bvh2_node(prims, start, mid, left_bounds, left_cbounds, left_idx, nodes);
+    build_bvh2_node(prims, mid, end, right_bounds, right_cbounds, left_idx + 1, nodes);
+}
+
+/// Octant alignment score for placing a child centered at `delta = child_c2 - parent_c2`
+/// into spatial octant slot `s in 0..8` (Ylitie et al. 2017, Section 3.3).
+#[inline(always)]
+fn octant_score(delta: Vec3, s: usize) -> f32 {
+    let sx = if (s & 1) != 0 { delta.x } else { -delta.x };
+    let sy = if (s & 2) != 0 { delta.y } else { -delta.y };
+    let sz = if (s & 4) != 0 { delta.z } else { -delta.z };
+    sx + sy + sz
+}
+
+/// Assign `count <= 8` BVH2 children to spatial octant slots `0..8` so Ylitie
+/// XOR-octant traversal visits children front-to-back without runtime sorting.
+#[inline]
+fn assign_octant_slots(
+    raw_slots: &[u32; 8],
+    count: usize,
+    bvh2: &[Bvh2Node],
+    parent_bounds: Aabb,
+) -> [u32; 8] {
+    let mut ordered = [u32::MAX; 8];
+    let mut deltas = [Vec3::ZERO; 8];
+    let parent_c2 = parent_bounds.min + parent_bounds.max;
+    let mut used_mask: u8 = 0;
+
+    // 1. Greedy placement into preferred octant (or highest-scoring free octant on collision).
+    for i in 0..count {
+        let bvh2_idx = raw_slots[i];
+        let cb = bvh2[bvh2_idx as usize].bounds;
+        let d = (cb.min + cb.max) - parent_c2;
+        let pref = ((d.x >= 0.0) as usize)
+            | (((d.y >= 0.0) as usize) << 1)
+            | (((d.z >= 0.0) as usize) << 2);
+
+        let slot = if (used_mask & (1u8 << pref)) == 0 {
+            pref
+        } else {
+            let mut free = !used_mask;
+            let mut best_s = free.trailing_zeros() as usize;
+            let mut best_sc = f32::NEG_INFINITY;
+            while free != 0 {
+                let s = free.trailing_zeros() as usize;
+                free &= free - 1;
+                let sc = octant_score(d, s);
+                if sc > best_sc {
+                    best_sc = sc;
+                    best_s = s;
+                }
+            }
+            best_s
+        };
+        ordered[slot] = bvh2_idx;
+        deltas[slot] = d;
+        used_mask |= 1u8 << slot;
+    }
+
+    // 2. Single 2-opt pairwise swap pass to resolve greedy collisions cleanly.
+    if count >= 2 {
+        for s1 in 0..7 {
+            if ordered[s1] == u32::MAX {
+                continue;
+            }
+            for s2 in (s1 + 1)..8 {
+                if ordered[s2] == u32::MAX {
+                    continue;
+                }
+                let cur = octant_score(deltas[s1], s1) + octant_score(deltas[s2], s2);
+                let swp = octant_score(deltas[s1], s2) + octant_score(deltas[s2], s1);
+                if swp > cur {
+                    ordered.swap(s1, s2);
+                    deltas.swap(s1, s2);
                 }
             }
         }
     }
 
-    let mid = if best_cost.is_finite() {
-        let min_c = centroid_bounds.min[best_axis];
-        let inv_ext = SAH_BINS as f32 / cb_size[best_axis];
-        let mut i = start;
-        let mut j = end;
-        while i < j {
-            let b = (((prims[indices[i]].centroid[best_axis] - min_c) * inv_ext) as usize).min(SAH_BINS - 1);
-            if b < best_split_bin {
-                i += 1;
-            } else {
-                j -= 1;
-                indices.swap(i, j);
+    ordered
+}
+
+/// Permute an 8-bit slot mask so bit `k = s ^ oct` represents slot `s`
+/// (`k = 0` nearest octant, `k = 7` farthest octant) in 3 branchless butterfly ops.
+#[inline(always)]
+fn permute_octant_mask(mut mask: u8, oct: usize) -> u8 {
+    if (oct & 1) != 0 {
+        mask = ((mask & 0x55) << 1) | ((mask & 0xAA) >> 1);
+    }
+    if (oct & 2) != 0 {
+        mask = ((mask & 0x33) << 2) | ((mask & 0xCC) >> 2);
+    }
+    if (oct & 4) != 0 {
+        mask = mask.rotate_left(4);
+    }
+    mask
+}
+
+/// Pack 8 boolean bytes (`0` or `1`) into an 8-bit bitmask via SWAR multiply-shift
+/// with zero loop-carried scalar dependencies (lets LLVM NEON-vectorize 8-lane tests).
+#[inline(always)]
+fn pack_hit_bytes(hit: [u8; 8]) -> u8 {
+    (u64::from_le_bytes(hit).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
+}
+
+/// Branchless SWAR non-zero byte mask for `node.meta: [u8; 8]`.
+#[inline(always)]
+fn occupied_mask(meta: [u8; 8]) -> u8 {
+    let m = u64::from_le_bytes(meta);
+    let nz_hi = ((m & 0x7F7F_7F7F_7F7F_7F7F).wrapping_add(0x7F7F_7F7F_7F7F_7F7F) | m)
+        & 0x8080_8080_8080_8080;
+    ((nz_hi >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
+}
+
+#[inline(always)]
+fn vec3_is_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+/// Exact fallback slab test for a single axis when `dir` is near-zero or FMA
+/// scaled coordinates would risk overflow. Branchless for `dir == 0.0` so
+/// axis-aligned orthographic rays stay fully auto-vectorized.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn slab_axis_exact(
+    qlo: &[u8; 8],
+    qhi: &[u8; 8],
+    p: f32,
+    step: f32,
+    origin: f32,
+    dir: f32,
+    inv_d: f32,
+    zero_d: bool,
+    dir_neg: bool,
+    t_near: &mut [f32; 8],
+    t_far: &mut [f32; 8],
+    valid: &mut [u8; 8],
+) {
+    let max_bound = p.abs().max((255.0_f32 * step).abs());
+    let max_diff = max_bound + origin.abs();
+    if !zero_d && max_bound < 1e34 && max_diff < 1e34 && (max_diff * inv_d.abs()) < 1e34 {
+        let (qn, qf) = if dir_neg { (qhi, qlo) } else { (qlo, qhi) };
+        for s in 0..8 {
+            let t0 = ((qn[s] as f32).mul_add(step, p) - origin) * inv_d;
+            let t1 = ((qf[s] as f32).mul_add(step, p) - origin) * inv_d;
+            t_near[s] = t_near[s].max(t0);
+            t_far[s] = t_far[s].min(t1);
+        }
+    } else if dir == 0.0 {
+        if max_bound < 1e34 {
+            for s in 0..8 {
+                let lo = (qlo[s] as f32).mul_add(step, p);
+                let hi = (qhi[s] as f32).mul_add(step, p);
+                valid[s] &= ((origin >= lo) & (origin <= hi)) as u8;
+            }
+        } else {
+            let p64 = p as f64;
+            let s64 = step as f64;
+            let o64 = origin as f64;
+            for s in 0..8 {
+                let lo = p64 + (qlo[s] as f64) * s64;
+                let hi = p64 + (qhi[s] as f64) * s64;
+                valid[s] &= ((o64 >= lo) & (o64 <= hi)) as u8;
             }
         }
-        if i == start || i == end {
-            start + count / 2
-        } else {
-            i
-        }
     } else {
-        // Fallback midpoint split when all centroids coincide (guarantees leaves <= 3).
-        start + count / 2
-    };
+        // Tiny non-zero direction or extreme coordinate range: evaluate in f64 without overflow.
+        let p64 = p as f64;
+        let s64 = step as f64;
+        let o64 = origin as f64;
+        let inv64 = 1.0 / (dir as f64);
+        let (qn, qf) = if dir < 0.0 { (qhi, qlo) } else { (qlo, qhi) };
+        for s in 0..8 {
+            let t0 = (((p64 + (qn[s] as f64) * s64) - o64) * inv64) as f32;
+            let t1 = (((p64 + (qf[s] as f64) * s64) - o64) * inv64) as f32;
+            t_near[s] = t_near[s].max(t0);
+            t_far[s] = t_far[s].min(t1);
+        }
+    }
+}
 
-    let left = build_bvh2(prims, indices, start, mid, nodes);
-    let right = build_bvh2(prims, indices, mid, end, nodes);
-    nodes[node_idx].children = Some((left, right));
-    nodes[node_idx].prim_count = 0;
-    node_idx
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn intersect_node_exact(
+    node: &CwbvhNode,
+    sx: f32,
+    sy: f32,
+    sz: f32,
+    origin: Vec3,
+    dir: Vec3,
+    inv_x: f32,
+    inv_y: f32,
+    inv_z: f32,
+    zero_x: bool,
+    zero_y: bool,
+    zero_z: bool,
+    dir_neg_x: bool,
+    dir_neg_y: bool,
+    dir_neg_z: bool,
+    best_t: f32,
+    t_near: &mut [f32; 8],
+) -> u8 {
+    *t_near = [0.0f32; 8];
+    let mut t_far = [f32::INFINITY; 8];
+    let mut valid = [1u8; 8];
+    slab_axis_exact(
+        &node.qlo_x,
+        &node.qhi_x,
+        node.p[0],
+        sx,
+        origin.x,
+        dir.x,
+        inv_x,
+        zero_x,
+        dir_neg_x,
+        t_near,
+        &mut t_far,
+        &mut valid,
+    );
+    slab_axis_exact(
+        &node.qlo_y,
+        &node.qhi_y,
+        node.p[1],
+        sy,
+        origin.y,
+        dir.y,
+        inv_y,
+        zero_y,
+        dir_neg_y,
+        t_near,
+        &mut t_far,
+        &mut valid,
+    );
+    slab_axis_exact(
+        &node.qlo_z,
+        &node.qhi_z,
+        node.p[2],
+        sz,
+        origin.z,
+        dir.z,
+        inv_z,
+        zero_z,
+        dir_neg_z,
+        t_near,
+        &mut t_far,
+        &mut valid,
+    );
+    let best_t_lim = best_t * ROBUST_TFAR_SCALE;
+    let mut hit = [0u8; 8];
+    for s in 0..8 {
+        hit[s] = valid[s]
+            & (((t_near[s] <= t_far[s] * ROBUST_TFAR_SCALE) & (t_near[s] <= best_t_lim)) as u8);
+    }
+    pack_hit_bytes(hit) & occupied_mask(node.meta)
+}
+
+/// Pure 8-lane branchless FMA quantized child AABB slab test for the fast path.
+///
+/// Dequantizes each bound (`fma(q, step, p)`) *before* subtracting `origin` so
+/// Sterbenz's Lemma avoids catastrophic cancellation when a ray starts near a
+/// child located far from its parent quantization origin `p`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn intersect_node_fma(
+    node: &CwbvhNode,
+    origin: Vec3,
+    inv_x: f32,
+    inv_y: f32,
+    inv_z: f32,
+    dir_neg_x: bool,
+    dir_neg_y: bool,
+    dir_neg_z: bool,
+    best_t: f32,
+    t_near: &mut [f32; 8],
+) -> u8 {
+    let sx = exp_to_step(node.e[0]);
+    let sy = exp_to_step(node.e[1]);
+    let sz = exp_to_step(node.e[2]);
+    let px = node.p[0];
+    let py = node.p[1];
+    let pz = node.p[2];
+    let ox = origin.x;
+    let oy = origin.y;
+    let oz = origin.z;
+
+    let (qnx, qfx) =
+        if dir_neg_x { (&node.qhi_x, &node.qlo_x) } else { (&node.qlo_x, &node.qhi_x) };
+    let (qny, qfy) =
+        if dir_neg_y { (&node.qhi_y, &node.qlo_y) } else { (&node.qlo_y, &node.qhi_y) };
+    let (qnz, qfz) =
+        if dir_neg_z { (&node.qhi_z, &node.qlo_z) } else { (&node.qlo_z, &node.qhi_z) };
+
+    let best_t_lim = best_t * ROBUST_TFAR_SCALE;
+    let mut hit = [0u8; 8];
+    for s in 0..8 {
+        let tx0 = ((qnx[s] as f32).mul_add(sx, px) - ox) * inv_x;
+        let tx1 = ((qfx[s] as f32).mul_add(sx, px) - ox) * inv_x;
+        let ty0 = ((qny[s] as f32).mul_add(sy, py) - oy) * inv_y;
+        let ty1 = ((qfy[s] as f32).mul_add(sy, py) - oy) * inv_y;
+        let tz0 = ((qnz[s] as f32).mul_add(sz, pz) - oz) * inv_z;
+        let tz1 = ((qfz[s] as f32).mul_add(sz, pz) - oz) * inv_z;
+        let tn = tx0.max(ty0).max(tz0).max(0.0);
+        let tf = tx1.min(ty1).min(tz1);
+        t_near[s] = tn;
+        hit[s] = ((tn <= tf * ROBUST_TFAR_SCALE) & (tn <= best_t_lim)) as u8;
+    }
+    pack_hit_bytes(hit) & occupied_mask(node.meta)
+}
+
+const TRAVERSAL_STACK_CAP: usize = 32;
+
+#[inline(always)]
+fn push_trav_stack(
+    stack: &mut [(u32, f32); TRAVERSAL_STACK_CAP],
+    sp: &mut usize,
+    spill: &mut Vec<(u32, f32)>,
+    idx: u32,
+    t_near: f32,
+) {
+    if *sp < TRAVERSAL_STACK_CAP {
+        stack[*sp] = (idx, t_near);
+        *sp += 1;
+    } else {
+        spill.push((idx, t_near));
+    }
+}
+
+#[inline(always)]
+fn pop_trav_stack(
+    stack: &[(u32, f32); TRAVERSAL_STACK_CAP],
+    sp: &mut usize,
+    spill: &mut Vec<(u32, f32)>,
+) -> Option<(u32, f32)> {
+    if *sp == TRAVERSAL_STACK_CAP && !spill.is_empty() {
+        return spill.pop();
+    }
+    if *sp > 0 {
+        *sp -= 1;
+        Some(stack[*sp])
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn push_occ_stack(
+    stack: &mut [u32; TRAVERSAL_STACK_CAP],
+    sp: &mut usize,
+    spill: &mut Vec<u32>,
+    idx: u32,
+) {
+    if *sp < TRAVERSAL_STACK_CAP {
+        stack[*sp] = idx;
+        *sp += 1;
+    } else {
+        spill.push(idx);
+    }
+}
+
+#[inline(always)]
+fn pop_occ_stack(
+    stack: &[u32; TRAVERSAL_STACK_CAP],
+    sp: &mut usize,
+    spill: &mut Vec<u32>,
+) -> Option<u32> {
+    if *sp == TRAVERSAL_STACK_CAP && !spill.is_empty() {
+        return spill.pop();
+    }
+    if *sp > 0 {
+        *sp -= 1;
+        Some(stack[*sp])
+    } else {
+        None
+    }
 }
 
 impl Cwbvh {
-    /// Build a compressed 8-wide BVH from GPU triangles via binary SAH construction
-    /// followed by greedy highest-SAH 8-way tree collapse and conservative 8-bit
-    /// AABB quantization.
+    /// Build a compressed 8-wide BVH from GPU triangles via single-pass binned SAH
+    /// binary construction followed by greedy highest-SAH 8-way tree collapse,
+    /// Ylitie octant child-slot assignment, and conservative 8-bit AABB quantization.
     pub fn build(tris: Vec<GpuTri>) -> (Cwbvh, CwbvhBuildStats) {
         let tri_count = tris.len();
         if tri_count == 0 {
             return (Cwbvh::default(), CwbvhBuildStats::default());
         }
 
-        let prims: Vec<PrimInfo> = tris
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let bounds = tri_aabb(t);
-                PrimInfo { bounds, centroid: bounds.center(), orig_idx: i as u32 }
-            })
-            .collect();
+        let mut prims = Vec::with_capacity(tri_count);
+        let mut root_bounds = Aabb::EMPTY;
+        let mut root_cbounds = Aabb::EMPTY;
+        for (i, t) in tris.iter().enumerate() {
+            let bounds = tri_aabb(t);
+            let centroid2 = bounds.min + bounds.max;
+            root_bounds = root_bounds.union(bounds);
+            root_cbounds.grow(centroid2);
+            prims.push(PrimInfo { bounds, centroid2, orig_idx: i as u32 });
+        }
 
-        let mut prim_indices: Vec<usize> = (0..tri_count).collect();
-        let mut bvh2_nodes = Vec::with_capacity(tri_count * 2);
-        let root_bvh2 = build_bvh2(&prims, &mut prim_indices, 0, tri_count, &mut bvh2_nodes);
-        let root_bounds = bvh2_nodes[root_bvh2].bounds;
+        let mut bvh2_nodes = Vec::with_capacity((tri_count * 2).max(1));
+        bvh2_nodes.push(Bvh2Node::EMPTY);
+        build_bvh2_node(&mut prims, 0, tri_count, root_bounds, root_cbounds, 0, &mut bvh2_nodes);
 
-        let mut cwbvh_nodes = Vec::with_capacity((bvh2_nodes.len() / 6).max(1));
+        let mut cwbvh_nodes = Vec::with_capacity((bvh2_nodes.len() / 5).max(1));
         let mut packed_tris = Vec::with_capacity(tri_count);
         let mut orig_tri_indices = Vec::with_capacity(tri_count);
 
@@ -309,60 +816,78 @@ impl Cwbvh {
         let mut total_children = 0usize;
         let mut max_depth = 0usize;
 
-        struct CollapseCtx<'a> {
-            bvh2: &'a [Bvh2Node],
-            prims: &'a [PrimInfo],
-            prim_indices: &'a [usize],
-            src_tris: &'a [GpuTri],
-            nodes: &'a mut Vec<CwbvhNode>,
-            packed_tris: &'a mut Vec<GpuTri>,
-            orig_tri_indices: &'a mut Vec<u32>,
-            total_children: &'a mut usize,
-            max_depth: &'a mut usize,
-        }
+        // Iterative DFS collapse stack: `(bvh2_idx, dst_cwbvh_idx, depth)`.
+        let mut work_stack: Vec<(u32, usize, usize)> = Vec::with_capacity(64);
+        work_stack.push((0, 0, 1));
 
-        fn collapse_node(ctx: &mut CollapseCtx<'_>, bvh2_idx: usize, dst_idx: usize, depth: usize) {
-            if depth > *ctx.max_depth {
-                *ctx.max_depth = depth;
+        while let Some((bvh2_idx, dst_idx, depth)) = work_stack.pop() {
+            if depth > max_depth {
+                max_depth = depth;
             }
-            let parent_bounds = ctx.bvh2[bvh2_idx].bounds;
+            let parent = bvh2_nodes[bvh2_idx as usize];
+            let parent_bounds = parent.bounds;
 
-            // Gather up to 8 children by greedily expanding the internal child
-            // with the largest surface area (highest SAH traversal probability).
-            let mut slots: Vec<usize> = Vec::with_capacity(8);
-            match ctx.bvh2[bvh2_idx].children {
-                Some((l, r)) => {
-                    slots.push(l);
-                    slots.push(r);
-                }
-                None => {
-                    // Single-leaf root (<= 3 triangles in the entire scene).
-                    slots.push(bvh2_idx);
-                }
+            // Gather up to 8 children on the stack (zero heap allocation!) by
+            // greedily expanding the internal child with the largest half surface area.
+            let mut raw_slots = [0u32; 8];
+            let mut slot_areas = [0.0f32; 8];
+            let mut slot_inner = [false; 8];
+            let mut slot_count: usize;
+
+            if parent.is_inner() {
+                let l = parent.first;
+                let r = l + 1;
+                let ln = bvh2_nodes[l as usize];
+                let rn = bvh2_nodes[r as usize];
+                raw_slots[0] = l;
+                slot_inner[0] = ln.is_inner();
+                slot_areas[0] = if slot_inner[0] { half_area(ln.bounds) } else { -1.0 };
+                raw_slots[1] = r;
+                slot_inner[1] = rn.is_inner();
+                slot_areas[1] = if slot_inner[1] { half_area(rn.bounds) } else { -1.0 };
+                slot_count = 2;
+            } else {
+                // Single-leaf root (<= 3 triangles in the entire scene).
+                raw_slots[0] = bvh2_idx;
+                slot_inner[0] = false;
+                slot_areas[0] = -1.0;
+                slot_count = 1;
             }
 
-            while slots.len() < 8 {
-                let mut best_pos = None;
+            while slot_count < 8 {
+                let mut best_pos = usize::MAX;
                 let mut best_area = -1.0f32;
-                for (pos, &child_bvh2) in slots.iter().enumerate() {
-                    if ctx.bvh2[child_bvh2].children.is_some() {
-                        let area = ctx.bvh2[child_bvh2].bounds.surface_area();
-                        if area > best_area {
-                            best_area = area;
-                            best_pos = Some(pos);
-                        }
+                for pos in 0..slot_count {
+                    if slot_inner[pos] && slot_areas[pos] > best_area {
+                        best_area = slot_areas[pos];
+                        best_pos = pos;
                     }
                 }
-                let Some(pos) = best_pos else { break };
-                let expand_idx = slots[pos];
-                let (l, r) = ctx.bvh2[expand_idx].children.unwrap();
-                slots[pos] = l;
-                slots.push(r);
+                if best_pos == usize::MAX {
+                    break;
+                }
+                let expand_node = bvh2_nodes[raw_slots[best_pos] as usize];
+                let l = expand_node.first;
+                let r = l + 1;
+                let ln = bvh2_nodes[l as usize];
+                let rn = bvh2_nodes[r as usize];
+
+                raw_slots[best_pos] = l;
+                slot_inner[best_pos] = ln.is_inner();
+                slot_areas[best_pos] = if slot_inner[best_pos] { half_area(ln.bounds) } else { -1.0 };
+
+                raw_slots[slot_count] = r;
+                slot_inner[slot_count] = rn.is_inner();
+                slot_areas[slot_count] = if slot_inner[slot_count] { half_area(rn.bounds) } else { -1.0 };
+                slot_count += 1;
             }
 
-            *ctx.total_children += slots.len();
+            total_children += slot_count;
 
-            // Compute parent quantization grid.
+            // Assign children to spatial octants 0..8 (Ylitie et al. 2017, Sec. 3.3).
+            let ordered_slots = assign_octant_slots(&raw_slots, slot_count, &bvh2_nodes, parent_bounds);
+
+            // Compute parent quantization grid & exact power-of-2 reciprocal steps once.
             let p = parent_bounds.min.to_array();
             let e = [
                 compute_quant_exp(parent_bounds.min.x, parent_bounds.max.x),
@@ -370,13 +895,18 @@ impl Cwbvh {
                 compute_quant_exp(parent_bounds.min.z, parent_bounds.max.z),
             ];
             let step = [exp_to_step(e[0]), exp_to_step(e[1]), exp_to_step(e[2])];
+            let inv_step = [exp_to_inv_step(e[0]), exp_to_inv_step(e[1]), exp_to_inv_step(e[2])];
 
-            // Count inner children and reserve contiguous slots in `ctx.nodes`.
-            let inner_count = slots.iter().filter(|&&c| ctx.bvh2[c].children.is_some()).count();
-            let child_base_idx = ctx.nodes.len() as u32;
-            ctx.nodes.resize(ctx.nodes.len() + inner_count, CwbvhNode::default());
+            let mut inner_count = 0usize;
+            for &c in &ordered_slots {
+                if c != u32::MAX && bvh2_nodes[c as usize].is_inner() {
+                    inner_count += 1;
+                }
+            }
+            let child_base_idx = cwbvh_nodes.len() as u32;
+            cwbvh_nodes.resize(cwbvh_nodes.len() + inner_count, CwbvhNode::default());
 
-            let tri_base_idx = ctx.packed_tris.len() as u32;
+            let tri_base_idx = packed_tris.len() as u32;
 
             let mut node = CwbvhNode {
                 p,
@@ -393,14 +923,19 @@ impl Cwbvh {
                 qhi_z: [0; 8],
             };
 
-            let mut inner_tasks: [(usize, usize); 8] = [(0, 0); 8];
+            let mut inner_tasks = [(0u32, 0usize); 8];
             let mut inner_cursor = 0usize;
 
-            for (s, &child_bvh2) in slots.iter().enumerate() {
-                let cb = ctx.bvh2[child_bvh2].bounds;
-                let (qx0, qx1) = quantize_bounds_axis(p[0], step[0], cb.min.x, cb.max.x);
-                let (qy0, qy1) = quantize_bounds_axis(p[1], step[1], cb.min.y, cb.max.y);
-                let (qz0, qz1) = quantize_bounds_axis(p[2], step[2], cb.min.z, cb.max.z);
+            for s in 0..8 {
+                let child_bvh2 = ordered_slots[s];
+                if child_bvh2 == u32::MAX {
+                    continue;
+                }
+                let child = bvh2_nodes[child_bvh2 as usize];
+                let cb = child.bounds;
+                let (qx0, qx1) = quantize_bounds_axis(p[0], step[0], inv_step[0], cb.min.x, cb.max.x);
+                let (qy0, qy1) = quantize_bounds_axis(p[1], step[1], inv_step[1], cb.min.y, cb.max.y);
+                let (qz0, qz1) = quantize_bounds_axis(p[2], step[2], inv_step[2], cb.min.z, cb.max.z);
                 node.qlo_x[s] = qx0;
                 node.qlo_y[s] = qy0;
                 node.qlo_z[s] = qz0;
@@ -408,52 +943,43 @@ impl Cwbvh {
                 node.qhi_y[s] = qy1;
                 node.qhi_z[s] = qz1;
 
-                if ctx.bvh2[child_bvh2].children.is_some() {
+                if child.is_inner() {
                     node.imask |= 1u8 << s;
                     node.meta[s] = 0x20 | (inner_cursor as u8);
                     inner_tasks[inner_cursor] = (child_bvh2, child_base_idx as usize + inner_cursor);
                     inner_cursor += 1;
                 } else {
-                    let tri_offset = (ctx.packed_tris.len() as u32 - tri_base_idx) as u8;
-                    let first = ctx.bvh2[child_bvh2].first_prim;
-                    let count = ctx.bvh2[child_bvh2].prim_count;
+                    let tri_offset = (packed_tris.len() as u32 - tri_base_idx) as u8;
+                    let first = child.first as usize;
+                    let count = child.count as usize;
                     debug_assert!(count >= 1 && count <= MAX_LEAF_TRIS);
                     debug_assert!(tri_offset <= 31);
-                    for &pidx in &ctx.prim_indices[first..first + count] {
-                        let orig = ctx.prims[pidx].orig_idx;
-                        ctx.packed_tris.push(ctx.src_tris[orig as usize]);
-                        ctx.orig_tri_indices.push(orig);
+                    for pinfo in &prims[first..first + count] {
+                        let orig = pinfo.orig_idx;
+                        packed_tris.push(tris[orig as usize]);
+                        orig_tri_indices.push(orig);
                     }
                     node.meta[s] = ((count as u8) << 5) | (tri_offset & 0x1F);
                 }
             }
 
-            ctx.nodes[dst_idx] = node;
+            cwbvh_nodes[dst_idx] = node;
 
-            for &(child_bvh2, child_dst) in &inner_tasks[..inner_cursor] {
-                collapse_node(ctx, child_bvh2, child_dst, depth + 1);
+            // Push in reverse so child 0..inner_cursor are collapsed in depth-first pre-order
+            // (preserving cache-friendly subtree locality).
+            for &(child_bvh2, child_dst) in inner_tasks[..inner_cursor].iter().rev() {
+                work_stack.push((child_bvh2, child_dst, depth + 1));
             }
         }
-
-        let mut ctx = CollapseCtx {
-            bvh2: &bvh2_nodes,
-            prims: &prims,
-            prim_indices: &prim_indices,
-            src_tris: &tris,
-            nodes: &mut cwbvh_nodes,
-            packed_tris: &mut packed_tris,
-            orig_tri_indices: &mut orig_tri_indices,
-            total_children: &mut total_children,
-            max_depth: &mut max_depth,
-        };
-        collapse_node(&mut ctx, root_bvh2, 0, 1);
 
         let bvh2_node_count = bvh2_nodes.len();
         let cwbvh_node_count = cwbvh_nodes.len();
         let bvh2_bytes = bvh2_node_count * std::mem::size_of::<GpuBvhNode>();
         let cwbvh_bytes = cwbvh_node_count * std::mem::size_of::<CwbvhNode>();
-        let compression_ratio_vs_bvh2 = if cwbvh_bytes > 0 { bvh2_bytes as f32 / cwbvh_bytes as f32 } else { 1.0 };
-        let avg_children_per_node = if cwbvh_node_count > 0 { total_children as f32 / cwbvh_node_count as f32 } else { 0.0 };
+        let compression_ratio_vs_bvh2 =
+            if cwbvh_bytes > 0 { bvh2_bytes as f32 / cwbvh_bytes as f32 } else { 1.0 };
+        let avg_children_per_node =
+            if cwbvh_node_count > 0 { total_children as f32 / cwbvh_node_count as f32 } else { 0.0 };
 
         let stats = CwbvhBuildStats {
             tri_count,
@@ -469,129 +995,418 @@ impl Cwbvh {
         (Cwbvh { nodes: cwbvh_nodes, tris: packed_tris, orig_tri_indices, bounds: root_bounds }, stats)
     }
 
-    /// Intersect a ray against the compressed 8-wide BVH using quantized AABB
-    /// dequantization, front-to-back child ordering, and Möller-Trumbore leaf tests.
+    /// Intersect a ray against the compressed 8-wide BVH using Ylitie et al. (HPG 2017)
+    /// octant-ordered bitmask 8-wide FMA traversal and deferred-division Möller-Trumbore.
     ///
     /// Returns `Some((t, tri_idx, u, v))` where `tri_idx` is the index into
     /// `self.tris` (and `self.orig_tri_indices[tri_idx]` is the original input index).
     pub fn intersect(&self, origin: Vec3, dir: Vec3, tmax: f32) -> Option<(f32, u32, f32, f32)> {
-        if self.nodes.is_empty() {
+        if self.nodes.is_empty()
+            || !vec3_is_finite(origin)
+            || !vec3_is_finite(dir)
+            || !(tmax > 1e-6)
+            || (dir.x == 0.0 && dir.y == 0.0 && dir.z == 0.0)
+        {
             return None;
         }
-        let inv_dir = Vec3::new(safe_inv(dir.x), safe_inv(dir.y), safe_inv(dir.z));
+        let dir_neg_x = dir.x < 0.0;
+        let dir_neg_y = dir.y < 0.0;
+        let dir_neg_z = dir.z < 0.0;
+        let zero_x = dir.x.abs() < 1e-12;
+        let zero_y = dir.y.abs() < 1e-12;
+        let zero_z = dir.z.abs() < 1e-12;
+        let any_zero = zero_x | zero_y | zero_z;
+        let inv_x = if zero_x { 0.0 } else { 1.0 / dir.x };
+        let inv_y = if zero_y { 0.0 } else { 1.0 / dir.y };
+        let inv_z = if zero_z { 0.0 } else { 1.0 / dir.z };
+
+        // Hoist FMA finite-range safety check ONCE per ray against scene bounds so the
+        // hot per-node loop needs zero per-node finiteness/zero-dir branches.
+        let bounds_finite = vec3_is_finite(self.bounds.min) && vec3_is_finite(self.bounds.max);
+        let max_abs_b = self.bounds.min.abs().max(self.bounds.max.abs());
+        let max_coord = (self.bounds.min - origin).abs().max((self.bounds.max - origin).abs());
+        let max_ext = self.bounds.size().abs();
+        let safe_fma = !any_zero
+            && bounds_finite
+            && max_abs_b.max_elem() < 1e33
+            && max_ext.max_elem() < 1e33
+            && (max_coord.x * inv_x.abs()).max(max_ext.x * inv_x.abs()) < 1e32
+            && (max_coord.y * inv_y.abs()).max(max_ext.y * inv_y.abs()) < 1e32
+            && (max_coord.z * inv_z.abs()).max(max_ext.z * inv_z.abs()) < 1e32;
+
+        if safe_fma {
+            self.intersect_inner::<true>(
+                origin, dir, tmax, inv_x, inv_y, inv_z, false, false, false, dir_neg_x, dir_neg_y,
+                dir_neg_z,
+            )
+        } else {
+            self.intersect_inner::<false>(
+                origin, dir, tmax, inv_x, inv_y, inv_z, zero_x, zero_y, zero_z, dir_neg_x,
+                dir_neg_y, dir_neg_z,
+            )
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn intersect_inner<const FAST_FMA: bool>(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        tmax: f32,
+        inv_x: f32,
+        inv_y: f32,
+        inv_z: f32,
+        zero_x: bool,
+        zero_y: bool,
+        zero_z: bool,
+        dir_neg_x: bool,
+        dir_neg_y: bool,
+        dir_neg_z: bool,
+    ) -> Option<(f32, u32, f32, f32)> {
+        let oct = (dir_neg_x as usize) | ((dir_neg_y as usize) << 1) | ((dir_neg_z as usize) << 2);
         let mut best_t = tmax;
         let mut best_hit: Option<(f32, u32, f32, f32)> = None;
 
-        let mut stack: Vec<(u32, f32)> = Vec::with_capacity(64);
-        stack.push((0, 0.0));
+        let mut stack = [(0u32, 0.0f32); TRAVERSAL_STACK_CAP];
+        let mut sp = 0usize;
+        let mut spill: Vec<(u32, f32)> = Vec::new();
+        let mut node_idx = 0u32;
 
-        while let Some((node_idx, node_t_near)) = stack.pop() {
-            if node_t_near > best_t {
-                continue;
-            }
+        loop {
             let node = &self.nodes[node_idx as usize];
-            let sx = exp_to_step(node.e[0]);
-            let sy = exp_to_step(node.e[1]);
-            let sz = exp_to_step(node.e[2]);
+            let mut t_near = [0.0f32; 8];
+            let raw_hitmask = if FAST_FMA {
+                intersect_node_fma(
+                    node, origin, inv_x, inv_y, inv_z, dir_neg_x, dir_neg_y, dir_neg_z, best_t,
+                    &mut t_near,
+                )
+            } else {
+                intersect_node_exact(
+                    node,
+                    exp_to_step(node.e[0]),
+                    exp_to_step(node.e[1]),
+                    exp_to_step(node.e[2]),
+                    origin,
+                    dir,
+                    inv_x,
+                    inv_y,
+                    inv_z,
+                    zero_x,
+                    zero_y,
+                    zero_z,
+                    dir_neg_x,
+                    dir_neg_y,
+                    dir_neg_z,
+                    best_t,
+                    &mut t_near,
+                )
+            };
 
-            let mut inner_hits: [(u32, f32); 8] = [(0, 0.0); 8];
-            let mut inner_hit_count = 0usize;
-
-            for s in 0..8 {
-                let m = node.meta[s];
-                if m == 0 {
-                    continue;
+            if raw_hitmask != 0 {
+                // 1. Test leaf children first in near-to-far octant order to tighten `best_t`.
+                let mut leaf_ord = permute_octant_mask(raw_hitmask & !node.imask, oct);
+                while leaf_ord != 0 {
+                    let k = leaf_ord.trailing_zeros() as usize;
+                    leaf_ord &= leaf_ord - 1;
+                    let s = k ^ oct;
+                    if t_near[s] > best_t * ROBUST_TFAR_SCALE {
+                        continue;
+                    }
+                    let m = node.meta[s];
+                    let tri_count = (m >> 5) as usize;
+                    let start = node.tri_base_idx as usize + (m & 0x1F) as usize;
+                    for ti in start..(start + tri_count) {
+                        if let Some((t, u, v)) =
+                            intersect_tri_mt(origin, dir, &self.tris[ti], best_t)
+                        {
+                            best_t = t;
+                            best_hit = Some((t, ti as u32, u, v));
+                        }
+                    }
                 }
-                let lo_x = node.p[0] + (node.qlo_x[s] as f32) * sx;
-                let hi_x = node.p[0] + (node.qhi_x[s] as f32) * sx;
-                let lo_y = node.p[1] + (node.qlo_y[s] as f32) * sy;
-                let hi_y = node.p[1] + (node.qhi_y[s] as f32) * sy;
-                let lo_z = node.p[2] + (node.qlo_z[s] as f32) * sz;
-                let hi_z = node.p[2] + (node.qhi_z[s] as f32) * sz;
 
-                let tx0 = (lo_x - origin.x) * inv_dir.x;
-                let tx1 = (hi_x - origin.x) * inv_dir.x;
-                let ty0 = (lo_y - origin.y) * inv_dir.y;
-                let ty1 = (hi_y - origin.y) * inv_dir.y;
-                let tz0 = (lo_z - origin.z) * inv_dir.z;
-                let tz1 = (hi_z - origin.z) * inv_dir.z;
-
-                let tmin = tx0.min(tx1).max(ty0.min(ty1)).max(tz0.min(tz1)).max(0.0);
-                let tfar = tx0.max(tx1).min(ty0.max(ty1)).min(tz0.max(tz1)).min(best_t);
-
-                if tmin <= tfar {
-                    if (node.imask & (1u8 << s)) == 0 {
-                        // Leaf slot: test all packed triangles immediately to tighten `best_t`.
-                        let tri_count = (m >> 5) as u32;
-                        let tri_offset = (m & 0x1F) as u32;
-                        let start = node.tri_base_idx + tri_offset;
-                        for ti in start..(start + tri_count) {
-                            if let Some((t, u, v)) = intersect_tri_mt(origin, dir, &self.tris[ti as usize], best_t) {
-                                best_t = t;
-                                best_hit = Some((t, ti, u, v));
-                            }
+                // 2. Descend into inner children in octant order with exact-nearest tail descent.
+                let inner_ord = permute_octant_mask(raw_hitmask & node.imask, oct);
+                if inner_ord != 0 {
+                    let best_t_lim = best_t * ROBUST_TFAR_SCALE;
+                    let k0 = inner_ord.trailing_zeros() as usize;
+                    let rem = inner_ord & (inner_ord - 1);
+                    if rem == 0 {
+                        let s0 = k0 ^ oct;
+                        if t_near[s0] <= best_t_lim {
+                            node_idx = node.child_base_idx + (node.meta[s0] & 0x1F) as u32;
+                            continue;
+                        }
+                    } else if rem & (rem - 1) == 0 {
+                        let s0 = k0 ^ oct;
+                        let s1 = (rem.trailing_zeros() as usize) ^ oct;
+                        let t0 = t_near[s0];
+                        let t1 = t_near[s1];
+                        let (near_s, near_t, far_s, far_t) =
+                            if t0 <= t1 { (s0, t0, s1, t1) } else { (s1, t1, s0, t0) };
+                        if far_t <= best_t_lim {
+                            let far_idx = node.child_base_idx + (node.meta[far_s] & 0x1F) as u32;
+                            push_trav_stack(&mut stack, &mut sp, &mut spill, far_idx, far_t);
+                        }
+                        if near_t <= best_t_lim {
+                            node_idx = node.child_base_idx + (node.meta[near_s] & 0x1F) as u32;
+                            continue;
                         }
                     } else {
-                        let child_idx = node.child_base_idx + (m & 0x1F) as u32;
-                        inner_hits[inner_hit_count] = (child_idx, tmin);
-                        inner_hit_count += 1;
+                        // 3..8 inner hits: pick exact closest `t_near` to tail-descend immediately,
+                        // and push the remaining hits in Ylitie far-to-near octant order (zero sort!).
+                        let mut best_k = k0;
+                        let mut best_tn = t_near[k0 ^ oct];
+                        let mut scan = rem;
+                        while scan != 0 {
+                            let k = scan.trailing_zeros() as usize;
+                            scan &= scan - 1;
+                            let tn = t_near[k ^ oct];
+                            if tn < best_tn {
+                                best_tn = tn;
+                                best_k = k;
+                            }
+                        }
+                        let mut push_mask = inner_ord & !(1u8 << best_k);
+                        while push_mask != 0 {
+                            let k = (7 - push_mask.leading_zeros()) as usize;
+                            push_mask &= !(1u8 << k);
+                            let s = k ^ oct;
+                            let ts = t_near[s];
+                            if ts <= best_t_lim {
+                                let cidx = node.child_base_idx + (node.meta[s] & 0x1F) as u32;
+                                push_trav_stack(&mut stack, &mut sp, &mut spill, cidx, ts);
+                            }
+                        }
+                        if best_tn <= best_t_lim {
+                            let bs = best_k ^ oct;
+                            node_idx = node.child_base_idx + (node.meta[bs] & 0x1F) as u32;
+                            continue;
+                        }
                     }
                 }
             }
 
-            // Sort inner hits descending by `tmin` so the nearest child is popped first.
-            if inner_hit_count > 1 {
-                for i in 1..inner_hit_count {
-                    let key = inner_hits[i];
-                    let mut j = i;
-                    while j > 0 && inner_hits[j - 1].1 < key.1 {
-                        inner_hits[j] = inner_hits[j - 1];
-                        j -= 1;
+            // Pop next unculled inner node from stack.
+            let best_t_lim = best_t * ROBUST_TFAR_SCALE;
+            loop {
+                if let Some((idx, tn)) = pop_trav_stack(&stack, &mut sp, &mut spill) {
+                    if tn <= best_t_lim {
+                        node_idx = idx;
+                        break;
                     }
-                    inner_hits[j] = key;
-                }
-            }
-            for &(child_idx, tmin) in &inner_hits[..inner_hit_count] {
-                if tmin <= best_t {
-                    stack.push((child_idx, tmin));
+                } else {
+                    return best_hit;
                 }
             }
         }
+    }
 
-        best_hit
+    /// Fast any-hit shadow / occlusion query against the compressed 8-wide BVH.
+    ///
+    /// Returns `true` immediately on the first triangle intersection with `1e-6 < t < tmax`,
+    /// using division-free Möller-Trumbore tests and octant-ordered bitmask traversal.
+    pub fn occluded(&self, origin: Vec3, dir: Vec3, tmax: f32) -> bool {
+        if self.nodes.is_empty()
+            || !vec3_is_finite(origin)
+            || !vec3_is_finite(dir)
+            || !(tmax > 1e-6)
+            || (dir.x == 0.0 && dir.y == 0.0 && dir.z == 0.0)
+        {
+            return false;
+        }
+        let dir_neg_x = dir.x < 0.0;
+        let dir_neg_y = dir.y < 0.0;
+        let dir_neg_z = dir.z < 0.0;
+        let zero_x = dir.x.abs() < 1e-12;
+        let zero_y = dir.y.abs() < 1e-12;
+        let zero_z = dir.z.abs() < 1e-12;
+        let any_zero = zero_x | zero_y | zero_z;
+        let inv_x = if zero_x { 0.0 } else { 1.0 / dir.x };
+        let inv_y = if zero_y { 0.0 } else { 1.0 / dir.y };
+        let inv_z = if zero_z { 0.0 } else { 1.0 / dir.z };
+
+        let bounds_finite = vec3_is_finite(self.bounds.min) && vec3_is_finite(self.bounds.max);
+        let max_abs_b = self.bounds.min.abs().max(self.bounds.max.abs());
+        let max_coord = (self.bounds.min - origin).abs().max((self.bounds.max - origin).abs());
+        let max_ext = self.bounds.size().abs();
+        let safe_fma = !any_zero
+            && bounds_finite
+            && max_abs_b.max_elem() < 1e33
+            && max_ext.max_elem() < 1e33
+            && (max_coord.x * inv_x.abs()).max(max_ext.x * inv_x.abs()) < 1e32
+            && (max_coord.y * inv_y.abs()).max(max_ext.y * inv_y.abs()) < 1e32
+            && (max_coord.z * inv_z.abs()).max(max_ext.z * inv_z.abs()) < 1e32;
+
+        if safe_fma {
+            self.occluded_inner::<true>(
+                origin, dir, tmax, inv_x, inv_y, inv_z, false, false, false, dir_neg_x, dir_neg_y,
+                dir_neg_z,
+            )
+        } else {
+            self.occluded_inner::<false>(
+                origin, dir, tmax, inv_x, inv_y, inv_z, zero_x, zero_y, zero_z, dir_neg_x,
+                dir_neg_y, dir_neg_z,
+            )
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn occluded_inner<const FAST_FMA: bool>(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        tmax: f32,
+        inv_x: f32,
+        inv_y: f32,
+        inv_z: f32,
+        zero_x: bool,
+        zero_y: bool,
+        zero_z: bool,
+        dir_neg_x: bool,
+        dir_neg_y: bool,
+        dir_neg_z: bool,
+    ) -> bool {
+        let oct = (dir_neg_x as usize) | ((dir_neg_y as usize) << 1) | ((dir_neg_z as usize) << 2);
+        let mut stack = [0u32; TRAVERSAL_STACK_CAP];
+        let mut sp = 0usize;
+        let mut spill: Vec<u32> = Vec::new();
+        let mut node_idx = 0u32;
+
+        loop {
+            let node = &self.nodes[node_idx as usize];
+            let mut t_near = [0.0f32; 8];
+            let raw_hitmask = if FAST_FMA {
+                intersect_node_fma(
+                    node, origin, inv_x, inv_y, inv_z, dir_neg_x, dir_neg_y, dir_neg_z, tmax,
+                    &mut t_near,
+                )
+            } else {
+                intersect_node_exact(
+                    node,
+                    exp_to_step(node.e[0]),
+                    exp_to_step(node.e[1]),
+                    exp_to_step(node.e[2]),
+                    origin,
+                    dir,
+                    inv_x,
+                    inv_y,
+                    inv_z,
+                    zero_x,
+                    zero_y,
+                    zero_z,
+                    dir_neg_x,
+                    dir_neg_y,
+                    dir_neg_z,
+                    tmax,
+                    &mut t_near,
+                )
+            };
+
+            if raw_hitmask != 0 {
+                // Leaf hits first — immediate early exit on any hit.
+                let mut leaf_mask = raw_hitmask & !node.imask;
+                while leaf_mask != 0 {
+                    let s = leaf_mask.trailing_zeros() as usize;
+                    leaf_mask &= leaf_mask - 1;
+                    let m = node.meta[s];
+                    let tri_count = (m >> 5) as usize;
+                    let start = node.tri_base_idx as usize + (m & 0x1F) as usize;
+                    for ti in start..(start + tri_count) {
+                        if intersect_tri_any(origin, dir, &self.tris[ti], tmax) {
+                            return true;
+                        }
+                    }
+                }
+
+                // Inner hits in octant order with tail-call descent.
+                let inner_ord = permute_octant_mask(raw_hitmask & node.imask, oct);
+                if inner_ord != 0 {
+                    let k0 = inner_ord.trailing_zeros() as usize;
+                    let mut push_mask = inner_ord & (inner_ord - 1);
+                    while push_mask != 0 {
+                        let k = (7 - push_mask.leading_zeros()) as usize;
+                        push_mask &= !(1u8 << k);
+                        let s = k ^ oct;
+                        let cidx = node.child_base_idx + (node.meta[s] & 0x1F) as u32;
+                        push_occ_stack(&mut stack, &mut sp, &mut spill, cidx);
+                    }
+                    let s0 = k0 ^ oct;
+                    node_idx = node.child_base_idx + (node.meta[s0] & 0x1F) as u32;
+                    continue;
+                }
+            }
+
+            if let Some(idx) = pop_occ_stack(&stack, &mut sp, &mut spill) {
+                node_idx = idx;
+            } else {
+                return false;
+            }
+        }
     }
 }
 
-#[inline]
-fn safe_inv(d: f32) -> f32 {
-    if d.abs() > 1e-30 { 1.0 / d } else { 1e30_f32.copysign(d) }
+/// Branchless-sign, division-free Möller-Trumbore any-hit test for shadow / occlusion rays.
+#[inline(always)]
+fn intersect_tri_any(origin: Vec3, dir: Vec3, tri: &GpuTri, tmax: f32) -> bool {
+    let v0 = Vec3::from_array(tri.v0);
+    let e1 = Vec3::from_array(tri.e1);
+    let e2 = Vec3::from_array(tri.e2);
+    let pvec = dir.cross(e2);
+    let det = e1.dot(pvec);
+    let abs_det = det.abs();
+    if !(abs_det >= 1e-10) {
+        return false;
+    }
+    let sign = 1.0_f32.copysign(det);
+    let tvec = origin - v0;
+    let u = tvec.dot(pvec) * sign;
+    if !(u >= 0.0 && u <= abs_det) {
+        return false;
+    }
+    let qvec = tvec.cross(e1);
+    let v = dir.dot(qvec) * sign;
+    if !(v >= 0.0 && u + v <= abs_det) {
+        return false;
+    }
+    let t = e2.dot(qvec) * sign;
+    t > 1e-6 * abs_det && t < tmax * abs_det
 }
 
 /// Möller-Trumbore ray-triangle intersection matching `GpuTri` (`v0`, `e1`, `e2`).
+/// Uses branchless sign handling and deferred division so missed triangles never execute `fdiv`.
 /// Returns `Some((t, u, v))` if `1e-6 < t < tmax`.
-#[inline]
+#[inline(always)]
 pub fn intersect_tri_mt(origin: Vec3, dir: Vec3, tri: &GpuTri, tmax: f32) -> Option<(f32, f32, f32)> {
     let v0 = Vec3::from_array(tri.v0);
     let e1 = Vec3::from_array(tri.e1);
     let e2 = Vec3::from_array(tri.e2);
     let pvec = dir.cross(e2);
     let det = e1.dot(pvec);
-    if det.abs() < 1e-10 {
+    let abs_det = det.abs();
+    if !(abs_det >= 1e-10) {
         return None;
     }
-    let inv_det = 1.0 / det;
+    let sign = 1.0_f32.copysign(det);
     let tvec = origin - v0;
-    let u = tvec.dot(pvec) * inv_det;
-    if !(0.0..=1.0).contains(&u) {
+    let u = tvec.dot(pvec) * sign;
+    if !(u >= 0.0 && u <= abs_det) {
         return None;
     }
     let qvec = tvec.cross(e1);
-    let v = dir.dot(qvec) * inv_det;
-    if v < 0.0 || u + v > 1.0 {
+    let v = dir.dot(qvec) * sign;
+    if !(v >= 0.0 && u + v <= abs_det) {
         return None;
     }
-    let t = e2.dot(qvec) * inv_det;
-    if t > 1e-6 && t < tmax { Some((t, u, v)) } else { None }
+    let t = e2.dot(qvec) * sign;
+    if t > 1e-6 * abs_det && t < tmax * abs_det {
+        let inv_det = 1.0 / abs_det;
+        Some((t * inv_det, u * inv_det, v * inv_det))
+    } else {
+        None
+    }
 }
 
 // ============================================================================
@@ -908,16 +1723,35 @@ pub struct DirtyPageRange {
     pub byte_len: usize,
 }
 
+#[inline(always)]
+fn page_aabb(verts: &[Vec3]) -> Aabb {
+    let mut b = Aabb::EMPTY;
+    for &v in verts {
+        b.grow(v);
+    }
+    b
+}
+
+#[inline(always)]
+fn aabb_intersects_sphere(b: Aabb, center: Vec3, r2: f32) -> bool {
+    let dx = (b.min.x - center.x).max(0.0).max(center.x - b.max.x);
+    let dy = (b.min.y - center.y).max(0.0).max(center.y - b.max.y);
+    let dz = (b.min.z - center.z).max(0.0).max(center.z - b.max.z);
+    dx * dx + dy * dy + dz * dz < r2
+}
+
 /// Paged copy-on-write persistent sculpt mesh.
 ///
 /// Vertex positions and normals live in fixed-size `PAGE_VERTS` (`3 KB`)
-/// `Arc<[Vec3; PAGE_VERTS]>` pages. Sculpt strokes only clone and mutate the
-/// pages whose vertices fall inside the brush sphere (`Arc::make_mut`), leaving
-/// all untouched pages pointer-shared across undo snapshots.
+/// `Arc<[Vec3; PAGE_VERTS]>` pages, accompanied by compact per-page AABBs for
+/// O(1) spatial brush culling. Sculpt strokes only clone and mutate the pages
+/// whose vertices fall inside the brush sphere (`Arc::make_mut`), leaving all
+/// untouched pages pointer-shared across undo snapshots.
 #[derive(Clone, Debug)]
 pub struct CowMesh {
     positions: Vec<Arc<[Vec3; PAGE_VERTS]>>,
     normals: Vec<Arc<[Vec3; PAGE_VERTS]>>,
+    page_bounds: Vec<Aabb>,
     vertex_count: usize,
     faces: Arc<Vec<Face>>,
     dirty_bitmap: Vec<u64>,
@@ -929,17 +1763,33 @@ impl CowMesh {
         let vertex_count = mesh.positions.len();
         let mesh_normals = mesh.vertex_normals();
         let page_count = vertex_count.div_ceil(PAGE_VERTS);
+        let full_pages = vertex_count / PAGE_VERTS;
+        let tail_count = vertex_count % PAGE_VERTS;
 
         let mut positions = Vec::with_capacity(page_count);
         let mut normals = Vec::with_capacity(page_count);
+        let mut page_bounds = Vec::with_capacity(page_count);
 
-        for p in 0..page_count {
+        for p in 0..full_pages {
             let start = p * PAGE_VERTS;
-            let count = (vertex_count - start).min(PAGE_VERTS);
+            let src_p = &mesh.positions[start..start + PAGE_VERTS];
+            let src_n = &mesh_normals[start..start + PAGE_VERTS];
             let mut pos_arr = [Vec3::ZERO; PAGE_VERTS];
             let mut nrm_arr = [Vec3::ZERO; PAGE_VERTS];
-            pos_arr[..count].copy_from_slice(&mesh.positions[start..start + count]);
-            nrm_arr[..count].copy_from_slice(&mesh_normals[start..start + count]);
+            pos_arr.copy_from_slice(src_p);
+            nrm_arr.copy_from_slice(src_n);
+            page_bounds.push(page_aabb(&pos_arr));
+            positions.push(Arc::new(pos_arr));
+            normals.push(Arc::new(nrm_arr));
+        }
+
+        if tail_count > 0 {
+            let start = full_pages * PAGE_VERTS;
+            let mut pos_arr = [Vec3::ZERO; PAGE_VERTS];
+            let mut nrm_arr = [Vec3::ZERO; PAGE_VERTS];
+            pos_arr[..tail_count].copy_from_slice(&mesh.positions[start..vertex_count]);
+            nrm_arr[..tail_count].copy_from_slice(&mesh_normals[start..vertex_count]);
+            page_bounds.push(page_aabb(&pos_arr[..tail_count]));
             positions.push(Arc::new(pos_arr));
             normals.push(Arc::new(nrm_arr));
         }
@@ -948,6 +1798,7 @@ impl CowMesh {
         Self {
             positions,
             normals,
+            page_bounds,
             vertex_count,
             faces: Arc::new(mesh.faces.clone()),
             dirty_bitmap: vec![0u64; bitmap_words],
@@ -957,10 +1808,13 @@ impl CowMesh {
     /// Materialize a flat [`Mesh`] from the current copy-on-write pages.
     pub fn to_mesh(&self) -> Mesh {
         let mut out_pos = Vec::with_capacity(self.vertex_count);
-        for (p, page) in self.positions.iter().enumerate() {
-            let start = p * PAGE_VERTS;
-            let count = (self.vertex_count - start).min(PAGE_VERTS);
-            out_pos.extend_from_slice(&page[..count]);
+        let full_pages = self.vertex_count / PAGE_VERTS;
+        let tail_count = self.vertex_count % PAGE_VERTS;
+        for page in &self.positions[..full_pages] {
+            out_pos.extend_from_slice(&page[..]);
+        }
+        if tail_count > 0 {
+            out_pos.extend_from_slice(&self.positions[full_pages][..tail_count]);
         }
         Mesh { positions: out_pos, faces: (*self.faces).clone(), ..Default::default() }
     }
@@ -997,8 +1851,8 @@ impl CowMesh {
 
     #[inline]
     fn mark_page_dirty(&mut self, page_index: usize) {
-        let word = page_index / 64;
-        let bit = page_index % 64;
+        let word = page_index >> 6;
+        let bit = page_index & 63;
         if word < self.dirty_bitmap.len() {
             self.dirty_bitmap[word] |= 1u64 << bit;
         }
@@ -1006,7 +1860,8 @@ impl CowMesh {
 
     /// Apply a smooth-falloff spherical sculpt brush.
     ///
-    /// Only pages containing at least one vertex inside `radius` are copied via
+    /// Rejects non-overlapping pages in O(1) via per-page AABBs; only pages
+    /// containing at least one vertex inside `radius` are copied via
     /// `Arc::make_mut` and marked dirty for incremental GPU upload.
     /// Returns the number of modified vertices.
     pub fn apply_sculpt_brush(&mut self, center: Vec3, radius: f32, delta: Vec3) -> usize {
@@ -1015,34 +1870,48 @@ impl CowMesh {
         }
         let r2 = radius * radius;
         let inv_r = 1.0 / radius;
-        let delta_dir = delta.normalize();
+        let nrm_step = delta.normalize() * 0.25;
         let mut modified = 0usize;
+        let page_count = self.positions.len();
 
-        for p in 0..self.positions.len() {
-            let start = p * PAGE_VERTS;
-            let count = (self.vertex_count - start).min(PAGE_VERTS);
-
-            // Read-only pre-check: avoid triggering copy-on-write on untouched pages!
-            let touched = self.positions[p][..count].iter().any(|&v| (v - center).length_squared() < r2);
-            if !touched {
+        for p in 0..page_count {
+            // O(1) spatial page-AABB rejection avoids touching cold 3 KB vertex pages!
+            if !aabb_intersects_sphere(self.page_bounds[p], center, r2) {
                 continue;
             }
 
+            let start = p * PAGE_VERTS;
+            let count = (self.vertex_count - start).min(PAGE_VERTS);
+
+            // Read-only pre-check finds the first touched vertex so we never
+            // trigger CoW on untouched pages and skip already-checked prefix verts.
+            let Some(first_hit) = self.positions[p][..count]
+                .iter()
+                .position(|&v| (v - center).length_squared() < r2)
+            else {
+                continue;
+            };
+
             let pos_page = Arc::make_mut(&mut self.positions[p]);
             let nrm_page = Arc::make_mut(&mut self.normals[p]);
-            for i in 0..count {
-                let d2 = (pos_page[i] - center).length_squared();
+            for (pos, nrm) in
+                pos_page[first_hit..count].iter_mut().zip(&mut nrm_page[first_hit..count])
+            {
+                let d2 = (*pos - center).length_squared();
                 if d2 < r2 {
                     let t = 1.0 - d2.sqrt() * inv_r;
                     let w = t * t * (3.0 - 2.0 * t);
-                    pos_page[i] += delta * w;
-                    let updated_n = nrm_page[i] + delta_dir * (0.25 * w);
-                    if updated_n.length_squared() > 1e-12 {
-                        nrm_page[i] = updated_n.normalize();
+                    *pos += delta * w;
+                    let updated_n = *nrm + nrm_step * w;
+                    let nlen2 = updated_n.length_squared();
+                    if nlen2 > 1e-12 {
+                        *nrm = updated_n * (1.0 / nlen2.sqrt());
                     }
                     modified += 1;
                 }
             }
+            // Keep per-page AABB exact even when vertices move inward.
+            self.page_bounds[p] = page_aabb(&pos_page[..count]);
             self.mark_page_dirty(p);
         }
 
@@ -1051,15 +1920,20 @@ impl CowMesh {
 
     /// Drain and return all dirty page ranges modified since the last call.
     pub fn take_dirty_pages(&mut self) -> Vec<DirtyPageRange> {
-        let mut ranges = Vec::new();
+        let dirty_count: usize = self.dirty_bitmap.iter().map(|w| w.count_ones() as usize).sum();
+        if dirty_count == 0 {
+            return Vec::new();
+        }
+        let mut ranges = Vec::with_capacity(dirty_count);
         let stride = std::mem::size_of::<Vec3>();
+        let page_count = self.positions.len();
         for (word_idx, word) in self.dirty_bitmap.iter_mut().enumerate() {
             let mut bits = *word;
             *word = 0;
             while bits != 0 {
                 let tz = bits.trailing_zeros() as usize;
-                let page_index = word_idx * 64 + tz;
-                if page_index < self.positions.len() {
+                let page_index = (word_idx << 6) + tz;
+                if page_index < page_count {
                     let vertex_offset = page_index * PAGE_VERTS;
                     let vertex_count = (self.vertex_count - vertex_offset).min(PAGE_VERTS);
                     ranges.push(DirtyPageRange {
@@ -1081,6 +1955,7 @@ impl CowMesh {
 struct CowMeshSnapshot {
     positions: Vec<Arc<[Vec3; PAGE_VERTS]>>,
     normals: Vec<Arc<[Vec3; PAGE_VERTS]>>,
+    page_bounds: Vec<Aabb>,
     vertex_count: usize,
 }
 
@@ -1115,6 +1990,7 @@ impl CowMeshUndoStack {
         self.snapshots.push(CowMeshSnapshot {
             positions: mesh.positions.clone(),
             normals: mesh.normals.clone(),
+            page_bounds: mesh.page_bounds.clone(),
             vertex_count: mesh.vertex_count,
         });
         self.cursor = self.snapshots.len() - 1;
@@ -1143,18 +2019,24 @@ impl CowMeshUndoStack {
     fn apply_cursor(&self, mesh: &mut CowMesh) {
         let snap = &self.snapshots[self.cursor];
         let page_count = snap.positions.len();
-        if mesh.dirty_bitmap.len() < page_count.div_ceil(64) {
-            mesh.dirty_bitmap.resize(page_count.div_ceil(64), 0);
+        let needed_words = page_count.div_ceil(64);
+        if mesh.dirty_bitmap.len() < needed_words {
+            mesh.dirty_bitmap.resize(needed_words, 0);
         }
-        for p in 0..page_count {
-            let same_pos = mesh.positions.get(p).is_some_and(|cur| Arc::ptr_eq(cur, &snap.positions[p]));
-            let same_nrm = mesh.normals.get(p).is_some_and(|cur| Arc::ptr_eq(cur, &snap.normals[p]));
-            if !same_pos || !same_nrm {
+        let shared_len = mesh.positions.len().min(page_count);
+        for p in 0..shared_len {
+            if !Arc::ptr_eq(&mesh.positions[p], &snap.positions[p])
+                || !Arc::ptr_eq(&mesh.normals[p], &snap.normals[p])
+            {
                 mesh.mark_page_dirty(p);
             }
         }
-        mesh.positions = snap.positions.clone();
-        mesh.normals = snap.normals.clone();
+        for p in shared_len..page_count {
+            mesh.mark_page_dirty(p);
+        }
+        mesh.positions.clone_from(&snap.positions);
+        mesh.normals.clone_from(&snap.normals);
+        mesh.page_bounds.clone_from(&snap.page_bounds);
         mesh.vertex_count = snap.vertex_count;
     }
 
