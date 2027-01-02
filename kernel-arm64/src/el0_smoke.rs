@@ -88,7 +88,7 @@ pub(crate) unsafe fn map_user_pages() {
 
 /// Physical (== link/identity) address of the user data page.
 pub fn user_data_pa() -> u64 {
-    unsafe { &raw const USER_DATA_PAGE as u64 }
+    &raw const USER_DATA_PAGE as u64
 }
 
 /// Pre-MMU setup: copy payload into the code page (identity addressing,

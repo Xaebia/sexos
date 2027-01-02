@@ -79,3 +79,17 @@ pub fn init_bsp() {
         serial::write_str("[sex.arm.gic] ppi30=on\n");
     }
 }
+
+/// Enable the virtual timer PPI 27 on core 0 (called only when CNTP traps
+/// under an EL1-only hypervisor such as macOS HVF and timer::init falls back
+/// to CNTV).
+pub fn enable_vtimer_ppi() {
+    unsafe {
+        let grp = read_volatile(gicr(0, GICR_IGROUPR0));
+        write_volatile(gicr(0, GICR_IGROUPR0), grp | (1 << INTID_VTIMER));
+        let prio = (HHDM_BASE + GICR_PA + GICR_IPRIORITYR + INTID_VTIMER as u64) as *mut u8;
+        write_volatile(prio, 0x80);
+        write_volatile(gicr(0, GICR_ISENABLER0), 1 << INTID_VTIMER);
+        dsb_sy();
+    }
+}
