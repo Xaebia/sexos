@@ -479,6 +479,22 @@ fn arena_adversarial_edge_cases_zeroing_overflow_and_cold_cursor() {
         Err(ArenaError::InvalidAlign(16384))
     );
 
+    // Synthetic ArenaAllocation written via slice_mut on a fresh chunk must still
+    // advance chunk_dirty_end so a subsequent alloc_zeroed never exposes dirty bytes.
+    let mut fresh_arena = HugePageArena::new(cfg).unwrap();
+    let synthetic = ArenaAllocation {
+        chunk_index: 0,
+        offset: 0,
+        len: 64,
+        vaddr: cfg.base_vaddr,
+    };
+    fresh_arena.slice_mut(&synthetic).unwrap().fill(0xFF);
+    let zeroed = fresh_arena.alloc_zeroed(64, DEFAULT_ALIGN).unwrap();
+    assert!(
+        fresh_arena.slice(&zeroed).unwrap().iter().all(|&b| b == 0),
+        "alloc_zeroed leaked bytes dirtied via synthetic slice_mut"
+    );
+
     // Zero-length allocations work at start and end of chunk
     let z0 = arena.alloc_raw(0, DEFAULT_ALIGN).unwrap();
     assert_eq!(arena.slice(&z0), Some(&[][..]));
@@ -819,6 +835,28 @@ fn pool_adversarial_atomicity_priority_sparse_ids_and_70_workers() {
     assert_eq!(m70.unique_pku_keys_used, 15);
     assert_eq!(m70.cold_rcgu_bytes_hinted, 140 * 256);
     assert!(p70.workers().iter().all(|w| w.jobs_completed == 2));
+
+    // 4. Saturated finish_ns == u64::MAX must complete cleanly (never misclassified as cycle)
+    let mut p_max = CompilerPool::new(one_w_cfg).unwrap();
+    let j_max = p_max.alloc_job_id();
+    p_max
+        .submit_job(CompileJob {
+            id: j_max,
+            crate_id: CrateId(42),
+            crate_name: String::from("saturated_work"),
+            kind: JobKind::EmitMeta,
+            deps: Vec::new(),
+            dep_meta_crates: Vec::new(),
+            estimated_arena_bytes: 512,
+            output_meta_bytes: 64,
+            output_object_bytes: 0,
+            estimated_work_ns: u64::MAX,
+        })
+        .unwrap();
+    let m_max = p_max.run_simulation().expect("u64::MAX work must not report cycle");
+    assert_eq!(m_max.jobs_completed, 1);
+    assert_eq!(m_max.total_simulated_wall_ns, u64::MAX);
+    assert_eq!(m_max.total_worker_busy_ns, u64::MAX);
 }
 
 #[test]

@@ -1047,7 +1047,9 @@ impl CompilerPool {
             self.dispatch_ready_inner(now, None)?;
 
             // Find earliest finishing active worker via O(W_busy) bitset scan.
-            let mut finish_time = u64::MAX;
+            // Use Option<u64> so saturated `finish_ns == u64::MAX` is never
+            // confused with an idle/cycled pool.
+            let mut next_finish: Option<u64> = None;
             for (word_idx, &word_val) in self.busy_worker_bits.iter().enumerate() {
                 let mut bits = word_val;
                 while bits != 0 {
@@ -1055,15 +1057,16 @@ impl CompilerPool {
                     bits &= bits - 1;
                     let w_idx = (word_idx << 6) + bit;
                     let t = self.worker_finish_ns[w_idx];
-                    if t < finish_time {
-                        finish_time = t;
-                    }
+                    next_finish = Some(match next_finish {
+                        Some(cur) => cur.min(t),
+                        None => t,
+                    });
                 }
             }
 
-            if finish_time == u64::MAX {
+            let Some(finish_time) = next_finish else {
                 return Err(PoolError::DependencyCycle);
-            }
+            };
             self.clock_ns = finish_time;
 
             // Collect all workers finishing at `finish_time` into the reused scratch Vec.

@@ -402,7 +402,12 @@ impl HugePageArena {
     pub fn slice_mut(&mut self, alloc: &ArenaAllocation) -> Option<&mut [u8]> {
         let chunk = self.chunks.get_mut(alloc.chunk_index)?;
         let end = alloc.offset.checked_add(alloc.len)?;
-        chunk.get_mut(alloc.offset..end)
+        let slice = chunk.get_mut(alloc.offset..end)?;
+        let dirty_slot = &mut self.chunk_dirty_end[alloc.chunk_index];
+        if end > *dirty_slot {
+            *dirty_slot = end;
+        }
+        Some(slice)
     }
 
     /// Records a completed buffer (e.g., `.rcgu.o`) as cold so Denim can compress
