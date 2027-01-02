@@ -161,6 +161,10 @@ pub struct Gicd {
     /// `GICD_CTLR.ARE_NS` (Affinity Routing Enable).
     pub affinity_routing: bool,
     spis: Vec<SpiState>,
+    /// Bit `idx` is set iff SPI `idx` is enabled, pending, and not active.
+    deliverable_mask: [u64; 16],
+    /// Bit `w` is set iff `deliverable_mask[w] != 0`.
+    deliverable_summary: u16,
 }
 
 impl Gicd {
@@ -170,9 +174,12 @@ impl Gicd {
             enable_group1_ns: true,
             affinity_routing: true,
             spis: vec![SpiState::new(); SPI_COUNT],
+            deliverable_mask: [0u64; 16],
+            deliverable_summary: 0,
         }
     }
 
+    #[inline(always)]
     fn spi_index(intid: u32) -> Result<usize, GicError> {
         if (SPI_MIN..=SPI_MAX).contains(&intid) {
             Ok((intid - SPI_MIN) as usize)
@@ -181,98 +188,141 @@ impl Gicd {
         }
     }
 
+    #[inline(always)]
+    fn sync_deliverable(&mut self, idx: usize) {
+        let line = self.spis[idx].line;
+        let ready = line.enabled && line.pending && !line.active;
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        if ready {
+            self.deliverable_mask[word] |= bit;
+            self.deliverable_summary |= 1u16 << word;
+        } else {
+            let updated = self.deliverable_mask[word] & !bit;
+            self.deliverable_mask[word] = updated;
+            if updated == 0 {
+                self.deliverable_summary &= !(1u16 << word);
+            }
+        }
+    }
+
+    #[inline]
     pub fn enable_spi(&mut self, intid: u32) -> Result<(), GicError> {
         let idx = Self::spi_index(intid)?;
         self.spis[idx].line.enabled = true;
+        self.sync_deliverable(idx);
         Ok(())
     }
 
+    #[inline]
     pub fn disable_spi(&mut self, intid: u32) -> Result<(), GicError> {
         let idx = Self::spi_index(intid)?;
         self.spis[idx].line.enabled = false;
+        self.sync_deliverable(idx);
         Ok(())
     }
 
+    #[inline]
     pub fn set_priority(&mut self, intid: u32, priority: u8) -> Result<(), GicError> {
         let idx = Self::spi_index(intid)?;
         self.spis[idx].line.priority = priority;
         Ok(())
     }
 
+    #[inline]
     pub fn priority(&self, intid: u32) -> Result<u8, GicError> {
         let idx = Self::spi_index(intid)?;
         Ok(self.spis[idx].line.priority)
     }
 
+    #[inline]
     pub fn set_target_cpu(&mut self, intid: u32, cpu_id: usize) -> Result<(), GicError> {
         let idx = Self::spi_index(intid)?;
         self.spis[idx].target_cpu = cpu_id;
         Ok(())
     }
 
+    #[inline]
     pub fn target_cpu(&self, intid: u32) -> Result<usize, GicError> {
         let idx = Self::spi_index(intid)?;
         Ok(self.spis[idx].target_cpu)
     }
 
+    #[inline]
     pub fn set_pending(&mut self, intid: u32) -> Result<(), GicError> {
         let idx = Self::spi_index(intid)?;
         self.spis[idx].line.pending = true;
+        self.sync_deliverable(idx);
         Ok(())
     }
 
+    #[inline]
     pub fn clear_pending(&mut self, intid: u32) -> Result<(), GicError> {
         let idx = Self::spi_index(intid)?;
         self.spis[idx].line.pending = false;
+        self.sync_deliverable(idx);
         Ok(())
     }
 
+    #[inline]
     pub fn state(&self, intid: u32) -> Result<SpiState, GicError> {
         let idx = Self::spi_index(intid)?;
         Ok(self.spis[idx])
     }
 
-    /// Find the highest-priority enabled, pending, non-active SPI routed to `cpu_id`.
-    fn highest_pending_for_cpu(&self, cpu_id: usize) -> Option<(u32, u8)> {
-        if !self.enable_group1_ns {
+    /// Find the highest-priority enabled, pending, non-active SPI routed to `cpu_id`
+    /// with priority strictly below `threshold`.
+    #[inline]
+    fn highest_pending_for_cpu_below(&self, cpu_id: usize, threshold: u8) -> Option<(u32, u8)> {
+        if !self.enable_group1_ns || self.deliverable_summary == 0 || threshold == 0 {
             return None;
         }
-        let mut best: Option<(u32, u8)> = None;
-        for (offset, spi) in self.spis.iter().enumerate() {
-            if spi.target_cpu == cpu_id
-                && spi.line.enabled
-                && spi.line.pending
-                && !spi.line.active
-            {
-                let intid = SPI_MIN + offset as u32;
-                let prio = spi.line.priority;
-                let better = match best {
-                    None => true,
-                    Some((best_id, best_prio)) => {
-                        prio < best_prio || (prio == best_prio && intid < best_id)
+        let mut best_prio = threshold;
+        let mut best_id = u32::MAX;
+        let mut summary = self.deliverable_summary;
+        while summary != 0 {
+            let word = summary.trailing_zeros() as usize;
+            summary &= summary - 1;
+            let mut bits = self.deliverable_mask[word];
+            let base = word << 6;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = base + bit;
+                let spi = self.spis[idx];
+                if spi.target_cpu == cpu_id && spi.line.priority < best_prio {
+                    best_prio = spi.line.priority;
+                    best_id = SPI_MIN + idx as u32;
+                    if best_prio == 0 {
+                        return Some((best_id, 0));
                     }
-                };
-                if better {
-                    best = Some((intid, prio));
                 }
             }
         }
-        best
+        if best_id != u32::MAX {
+            Some((best_id, best_prio))
+        } else {
+            None
+        }
     }
 
+    #[inline]
     fn activate_spi(&mut self, intid: u32) -> Result<(), GicError> {
         let idx = Self::spi_index(intid)?;
         self.spis[idx].line.pending = false;
         self.spis[idx].line.active = true;
+        self.sync_deliverable(idx);
         Ok(())
     }
 
+    #[inline]
     fn deactivate_spi(&mut self, intid: u32) -> Result<(), GicError> {
         let idx = Self::spi_index(intid)?;
         if !self.spis[idx].line.active {
             return Err(GicError::NotActive(intid));
         }
         self.spis[idx].line.active = false;
+        self.sync_deliverable(idx);
         Ok(())
     }
 }
@@ -292,6 +342,8 @@ pub struct Gicr {
     /// `GICR_WAKER.ProcessorSleep`.
     pub processor_sleep: bool,
     lines: [IrqLineState; PRIVATE_IRQ_COUNT],
+    /// Bit `idx` is set iff private IRQ `idx` is enabled, pending, and not active.
+    deliverable_mask: u32,
 }
 
 impl Gicr {
@@ -302,6 +354,7 @@ impl Gicr {
             affinity: (cpu_id as u32) & 0xFF,
             processor_sleep: false,
             lines: [IrqLineState::new(); PRIVATE_IRQ_COUNT],
+            deliverable_mask: 0,
         }
     }
 
@@ -316,6 +369,7 @@ impl Gicr {
             affinity,
             processor_sleep: false,
             lines: [IrqLineState::new(); PRIVATE_IRQ_COUNT],
+            deliverable_mask: 0,
         }
     }
 
@@ -335,6 +389,7 @@ impl Gicr {
         ((self.affinity >> 24) & 0xFF) as u8
     }
 
+    #[inline(always)]
     fn line_index(intid: u32) -> Result<usize, GicError> {
         if intid < PRIVATE_IRQ_COUNT as u32 {
             Ok(intid as usize)
@@ -343,83 +398,123 @@ impl Gicr {
         }
     }
 
+    #[inline(always)]
+    fn sync_deliverable(&mut self, idx: usize) {
+        let line = self.lines[idx];
+        let bit = 1u32 << idx;
+        if line.enabled && line.pending && !line.active {
+            self.deliverable_mask |= bit;
+        } else {
+            self.deliverable_mask &= !bit;
+        }
+    }
+
+    #[inline]
     pub fn enable_irq(&mut self, intid: u32) -> Result<(), GicError> {
         let idx = Self::line_index(intid)?;
         self.lines[idx].enabled = true;
+        self.sync_deliverable(idx);
         Ok(())
     }
 
+    #[inline]
     pub fn disable_irq(&mut self, intid: u32) -> Result<(), GicError> {
         let idx = Self::line_index(intid)?;
         self.lines[idx].enabled = false;
+        self.sync_deliverable(idx);
         Ok(())
     }
 
+    #[inline]
     pub fn set_priority(&mut self, intid: u32, priority: u8) -> Result<(), GicError> {
         let idx = Self::line_index(intid)?;
         self.lines[idx].priority = priority;
         Ok(())
     }
 
+    #[inline]
     pub fn priority(&self, intid: u32) -> Result<u8, GicError> {
         let idx = Self::line_index(intid)?;
         Ok(self.lines[idx].priority)
     }
 
+    #[inline]
     pub fn set_pending(&mut self, intid: u32) -> Result<(), GicError> {
         let idx = Self::line_index(intid)?;
         self.lines[idx].pending = true;
+        self.sync_deliverable(idx);
         Ok(())
     }
 
+    #[inline]
     pub fn clear_pending(&mut self, intid: u32) -> Result<(), GicError> {
         let idx = Self::line_index(intid)?;
         self.lines[idx].pending = false;
+        self.sync_deliverable(idx);
         Ok(())
     }
 
+    #[inline]
     pub fn state(&self, intid: u32) -> Result<IrqLineState, GicError> {
         let idx = Self::line_index(intid)?;
         Ok(self.lines[idx])
     }
 
-    /// Find the highest-priority enabled, pending, non-active SGI/PPI on this CPU.
-    fn highest_pending(&self) -> Option<(u32, u8)> {
-        if self.processor_sleep {
+    /// Find the highest-priority enabled, pending, non-active SGI/PPI on this CPU
+    /// with priority strictly below `threshold`.
+    #[inline]
+    fn highest_pending_below(&self, threshold: u8) -> Option<(u32, u8)> {
+        if self.processor_sleep || self.deliverable_mask == 0 || threshold == 0 {
             return None;
         }
-        let mut best: Option<(u32, u8)> = None;
-        for (idx, line) in self.lines.iter().enumerate() {
-            if line.enabled && line.pending && !line.active {
-                let intid = idx as u32;
-                let prio = line.priority;
-                let better = match best {
-                    None => true,
-                    Some((best_id, best_prio)) => {
-                        prio < best_prio || (prio == best_prio && intid < best_id)
-                    }
-                };
-                if better {
-                    best = Some((intid, prio));
+        let mut mask = self.deliverable_mask;
+        if (mask & (mask - 1)) == 0 {
+            let idx = mask.trailing_zeros() as usize;
+            let prio = self.lines[idx].priority;
+            return if prio < threshold {
+                Some((idx as u32, prio))
+            } else {
+                None
+            };
+        }
+        let mut best_prio = threshold;
+        let mut best_id = u32::MAX;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let prio = self.lines[idx].priority;
+            if prio < best_prio {
+                best_prio = prio;
+                best_id = idx as u32;
+                if best_prio == 0 {
+                    return Some((best_id, 0));
                 }
             }
         }
-        best
+        if best_id != u32::MAX {
+            Some((best_id, best_prio))
+        } else {
+            None
+        }
     }
 
+    #[inline]
     fn activate(&mut self, intid: u32) -> Result<(), GicError> {
         let idx = Self::line_index(intid)?;
         self.lines[idx].pending = false;
         self.lines[idx].active = true;
+        self.sync_deliverable(idx);
         Ok(())
     }
 
+    #[inline]
     fn deactivate(&mut self, intid: u32) -> Result<(), GicError> {
         let idx = Self::line_index(intid)?;
         if !self.lines[idx].active {
             return Err(GicError::NotActive(intid));
         }
         self.lines[idx].active = false;
+        self.sync_deliverable(idx);
         Ok(())
     }
 }
@@ -497,11 +592,21 @@ impl Sgi1r {
     }
 }
 
+/// Inline active-IRQ stack capacity before spilling to heap.
+const ICC_INLINE_STACK_CAP: usize = 16;
+
 /// Active interrupt entry tracked on a CPU's `ICC` running-priority stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ActiveIrq {
     intid: u32,
     priority: u8,
+}
+
+impl ActiveIrq {
+    const EMPTY: Self = Self {
+        intid: 0,
+        priority: IDLE_PRIORITY,
+    };
 }
 
 /// GICv3 CPU Interface (`ICC_*_EL1` system register state) for a single core.
@@ -512,8 +617,11 @@ pub struct Icc {
     pmr: u8,
     /// `ICC_IGRPEN1_EL1`: Group 1 interrupt enable.
     igrpen1: bool,
-    /// Stack of currently active interrupts (top = current running priority).
-    active_stack: Vec<ActiveIrq>,
+    /// Fast inline stack for up to 16 nested active interrupts (zero heap alloc).
+    inline_stack: [ActiveIrq; ICC_INLINE_STACK_CAP],
+    inline_len: usize,
+    /// Overflow stack only used when nesting exceeds `ICC_INLINE_STACK_CAP`.
+    overflow_stack: Vec<ActiveIrq>,
 }
 
 impl Icc {
@@ -522,61 +630,112 @@ impl Icc {
         Self {
             pmr: IDLE_PRIORITY,
             igrpen1: true,
-            active_stack: Vec::new(),
+            inline_stack: [ActiveIrq::EMPTY; ICC_INLINE_STACK_CAP],
+            inline_len: 0,
+            overflow_stack: Vec::new(),
         }
     }
 
     /// Read `ICC_PMR_EL1`.
+    #[inline]
     pub const fn pmr(&self) -> u8 {
         self.pmr
     }
 
     /// Write `ICC_PMR_EL1`.
+    #[inline]
     pub fn set_pmr(&mut self, pmr: u8) {
         self.pmr = pmr;
     }
 
     /// Read `ICC_IGRPEN1_EL1`.
+    #[inline]
     pub const fn group1_enabled(&self) -> bool {
         self.igrpen1
     }
 
     /// Write `ICC_IGRPEN1_EL1`.
+    #[inline]
     pub fn set_group1_enabled(&mut self, enabled: bool) {
         self.igrpen1 = enabled;
     }
 
     /// Read `ICC_RPR_EL1` (Running Priority Register).
     /// Returns `0xFF` (`IDLE_PRIORITY`) when no interrupt is active.
+    #[inline]
     pub fn running_priority(&self) -> u8 {
-        self.active_stack
-            .last()
-            .map(|entry| entry.priority)
-            .unwrap_or(IDLE_PRIORITY)
+        if let Some(entry) = self.overflow_stack.last() {
+            entry.priority
+        } else if self.inline_len > 0 {
+            self.inline_stack[self.inline_len - 1].priority
+        } else {
+            IDLE_PRIORITY
+        }
     }
 
     /// Number of currently active (nested) interrupts on this CPU.
+    #[inline]
     pub fn active_depth(&self) -> usize {
-        self.active_stack.len()
+        self.inline_len + self.overflow_stack.len()
     }
 
     /// Effective priority threshold: an interrupt must have `prio < threshold`.
+    #[inline(always)]
     fn effective_threshold(&self) -> u8 {
         let rpr = self.running_priority();
         if self.pmr < rpr { self.pmr } else { rpr }
     }
 
+    #[inline]
     fn push_active(&mut self, intid: u32, priority: u8) {
-        self.active_stack.push(ActiveIrq { intid, priority });
+        let entry = ActiveIrq { intid, priority };
+        if self.overflow_stack.is_empty() && self.inline_len < ICC_INLINE_STACK_CAP {
+            self.inline_stack[self.inline_len] = entry;
+            self.inline_len += 1;
+        } else {
+            self.overflow_stack.push(entry);
+        }
     }
 
+    #[inline]
     fn pop_active(&mut self, intid: u32) -> bool {
-        if let Some(pos) = self.active_stack.iter().rposition(|e| e.intid == intid) {
-            self.active_stack.remove(pos);
-            true
-        } else {
-            false
+        if !self.overflow_stack.is_empty() {
+            if let Some(top) = self.overflow_stack.last() {
+                if top.intid == intid {
+                    self.overflow_stack.pop();
+                    return true;
+                }
+            }
+            if let Some(pos) = self.overflow_stack.iter().rposition(|e| e.intid == intid) {
+                self.overflow_stack.remove(pos);
+                return true;
+            }
         }
+        if self.inline_len > 0 {
+            let last = self.inline_len - 1;
+            if self.inline_stack[last].intid == intid && self.overflow_stack.is_empty() {
+                self.inline_len = last;
+                return true;
+            }
+            let mut idx = self.inline_len;
+            while idx > 0 {
+                idx -= 1;
+                if self.inline_stack[idx].intid == intid {
+                    let mut i = idx;
+                    while i + 1 < self.inline_len {
+                        self.inline_stack[i] = self.inline_stack[i + 1];
+                        i += 1;
+                    }
+                    if !self.overflow_stack.is_empty() {
+                        self.inline_stack[self.inline_len - 1] = self.overflow_stack.remove(0);
+                    } else {
+                        self.inline_len -= 1;
+                    }
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -707,29 +866,28 @@ impl GicV3 {
     }
 
     /// Peek the highest-priority deliverable interrupt for `cpu_id` without acknowledging it.
+    #[inline]
     pub fn highest_pending_irq(&self, cpu_id: usize) -> Result<Option<(u32, u8)>, GicError> {
         let icc = self.icc(cpu_id)?;
         if !icc.group1_enabled() {
             return Ok(None);
         }
         let threshold = icc.effective_threshold();
-        let gicr_best = self.gicr(cpu_id)?.highest_pending();
-        let gicd_best = self.gicd.highest_pending_for_cpu(cpu_id);
-
-        let candidate = match (gicr_best, gicd_best) {
-            (None, None) => None,
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (Some((id_a, prio_a)), Some((id_b, prio_b))) => {
-                if prio_a < prio_b || (prio_a == prio_b && id_a < id_b) {
-                    Some((id_a, prio_a))
-                } else {
-                    Some((id_b, prio_b))
-                }
-            }
+        if threshold == 0 {
+            return Ok(None);
+        }
+        let gicr_best = self.gicr(cpu_id)?.highest_pending_below(threshold);
+        // Every GICR INTID (0..=31) is strictly less than every GICD SPI INTID (32..=1019),
+        // so an SPI can only beat a GICR candidate with strictly better (smaller) priority.
+        let spi_cutoff = match gicr_best {
+            Some((_, prio)) => prio,
+            None => threshold,
         };
-
-        Ok(candidate.filter(|&(_, prio)| prio < threshold))
+        if spi_cutoff == 0 {
+            return Ok(gicr_best);
+        }
+        let gicd_best = self.gicd.highest_pending_for_cpu_below(cpu_id, spi_cutoff);
+        Ok(gicd_best.or(gicr_best))
     }
 
     /// Read `ICC_IAR1_EL1` (Interrupt Acknowledge Register 1) on `cpu_id`.
@@ -737,22 +895,21 @@ impl GicV3 {
     /// Returns the highest-priority enabled pending interrupt strictly above
     /// `ICC_PMR_EL1` and the current running priority, transitioning it to active.
     /// Returns `INTID_SPURIOUS` (`1023`) when no interrupt is eligible.
+    #[inline]
     pub fn read_iar1(&mut self, cpu_id: usize) -> Result<u32, GicError> {
         let Some((intid, prio)) = self.highest_pending_irq(cpu_id)? else {
             return Ok(INTID_SPURIOUS);
         };
 
-        match classify_intid(intid) {
-            Some(IntKind::Sgi | IntKind::Ppi) => {
-                self.gicr_mut(cpu_id)?.activate(intid)?;
-            }
-            Some(IntKind::Spi) => {
-                self.gicd.activate_spi(intid)?;
-            }
-            _ => return Ok(INTID_SPURIOUS),
+        if intid < PRIVATE_IRQ_COUNT as u32 {
+            self.gicrs[cpu_id].activate(intid)?;
+        } else if intid <= SPI_MAX {
+            self.gicd.activate_spi(intid)?;
+        } else {
+            return Ok(INTID_SPURIOUS);
         }
 
-        self.icc_mut(cpu_id)?.push_active(intid, prio);
+        self.iccs[cpu_id].push_active(intid, prio);
         Ok(intid)
     }
 
@@ -760,23 +917,23 @@ impl GicV3 {
     ///
     /// Clears the active state of `intid` and drops its running priority.
     /// Spurious IDs (`1020..=1023`) are ignored as a no-op per GICv3 spec.
+    #[inline]
     pub fn write_eoir1(&mut self, cpu_id: usize, intid: u32) -> Result<(), GicError> {
         if cpu_id >= self.iccs.len() {
             return Err(GicError::InvalidCpu(cpu_id));
         }
-        match classify_intid(intid) {
-            Some(IntKind::Spurious) => Ok(()),
-            Some(IntKind::Sgi | IntKind::Ppi) => {
-                self.gicr_mut(cpu_id)?.deactivate(intid)?;
-                self.icc_mut(cpu_id)?.pop_active(intid);
-                Ok(())
-            }
-            Some(IntKind::Spi) => {
-                self.gicd.deactivate_spi(intid)?;
-                self.icc_mut(cpu_id)?.pop_active(intid);
-                Ok(())
-            }
-            None => Err(GicError::InvalidIntId(intid)),
+        if intid < PRIVATE_IRQ_COUNT as u32 {
+            self.gicrs[cpu_id].deactivate(intid)?;
+            self.iccs[cpu_id].pop_active(intid);
+            Ok(())
+        } else if intid <= SPI_MAX {
+            self.gicd.deactivate_spi(intid)?;
+            self.iccs[cpu_id].pop_active(intid);
+            Ok(())
+        } else if intid <= SPURIOUS_MAX {
+            Ok(())
+        } else {
+            Err(GicError::InvalidIntId(intid))
         }
     }
 
@@ -792,20 +949,29 @@ impl GicV3 {
         }
 
         let mut delivered = 0usize;
-        for (cpu_id, gicr) in self.gicrs.iter_mut().enumerate() {
-            let matched = if sgi.irm {
-                cpu_id != sender_cpu
-            } else {
-                let aff0 = gicr.aff0();
-                gicr.aff3() == sgi.aff3
-                    && gicr.aff2() == sgi.aff2
-                    && gicr.aff1() == sgi.aff1
+        if sgi.irm {
+            for (cpu_id, gicr) in self.gicrs.iter_mut().enumerate() {
+                if cpu_id != sender_cpu {
+                    gicr.set_pending(sgi.intid as u32)?;
+                    delivered += 1;
+                }
+            }
+        } else {
+            if sgi.target_list == 0 {
+                return Ok(0);
+            }
+            let expected_hi = ((sgi.aff3 as u32) << 16)
+                | ((sgi.aff2 as u32) << 8)
+                | (sgi.aff1 as u32);
+            for gicr in self.gicrs.iter_mut() {
+                let aff0 = gicr.affinity & 0xFF;
+                if (gicr.affinity >> 8) == expected_hi
                     && aff0 < 16
                     && ((sgi.target_list & (1u16 << aff0)) != 0)
-            };
-            if matched {
-                gicr.set_pending(sgi.intid as u32)?;
-                delivered += 1;
+                {
+                    gicr.set_pending(sgi.intid as u32)?;
+                    delivered += 1;
+                }
             }
         }
         Ok(delivered)
@@ -834,55 +1000,135 @@ impl TimerFreqHz {
         self.0
     }
 
-    /// Convert timer ticks to nanoseconds using overflow-safe `u128` integer math.
+    /// Convert timer ticks to nanoseconds using overflow-safe integer math.
     ///
-    /// Saturates at `u64::MAX` if the exact result exceeds `u64::MAX`.
+    /// Saturates at `u64::MAX` if the exact result exceeds `u64::MAX` (or if `freq == 0`
+    /// with `ticks > 0`).
+    #[inline]
     pub const fn ticks_to_ns(self, ticks: u64) -> u64 {
-        let num = (ticks as u128) * 1_000_000_000u128;
-        let ns = num / (self.0 as u128);
-        if ns > u64::MAX as u128 {
-            u64::MAX
-        } else {
-            ns as u64
+        if self.0 == 0 {
+            return if ticks == 0 { 0 } else { u64::MAX };
+        }
+        match self.0 {
+            // 1_000_000_000 / 24_000_000 = 125 / 3 (exact)
+            24_000_000 => {
+                if ticks <= u64::MAX / 125 {
+                    (ticks * 125) / 3
+                } else {
+                    let ns = ((ticks as u128) * 125u128) / 3u128;
+                    if ns > u64::MAX as u128 { u64::MAX } else { ns as u64 }
+                }
+            }
+            // 1_000_000_000 / 62_500_000 = 16 (exact)
+            62_500_000 => ticks.saturating_mul(16),
+            // 1_000_000_000 / 100_000_000 = 10 (exact)
+            100_000_000 => ticks.saturating_mul(10),
+            freq => {
+                let num = (ticks as u128) * 1_000_000_000u128;
+                if num <= u64::MAX as u128 {
+                    (num as u64) / freq
+                } else {
+                    let ns = num / (freq as u128);
+                    if ns > u64::MAX as u128 { u64::MAX } else { ns as u64 }
+                }
+            }
         }
     }
 
-    /// Convert nanoseconds to timer ticks using overflow-safe `u128` integer math.
+    /// Convert nanoseconds to timer ticks using overflow-safe integer math.
     ///
     /// Saturates at `u64::MAX` if the exact result exceeds `u64::MAX`.
+    #[inline]
     pub const fn ns_to_ticks(self, ns: u64) -> u64 {
-        let num = (ns as u128) * (self.0 as u128);
-        let ticks = num / 1_000_000_000u128;
-        if ticks > u64::MAX as u128 {
-            u64::MAX
-        } else {
-            ticks as u64
+        match self.0 {
+            // 24_000_000 / 1_000_000_000 = 3 / 125 (exact)
+            24_000_000 => {
+                if ns <= u64::MAX / 3 {
+                    (ns * 3) / 125
+                } else {
+                    let ticks = ((ns as u128) * 3u128) / 125u128;
+                    if ticks > u64::MAX as u128 { u64::MAX } else { ticks as u64 }
+                }
+            }
+            // 62_500_000 / 1_000_000_000 = 1 / 16 (exact)
+            62_500_000 => ns >> 4,
+            // 100_000_000 / 1_000_000_000 = 1 / 10 (exact)
+            100_000_000 => ns / 10,
+            freq => {
+                let num = (ns as u128) * (freq as u128);
+                if num <= u64::MAX as u128 {
+                    (num as u64) / 1_000_000_000u64
+                } else {
+                    let ticks = num / 1_000_000_000u128;
+                    if ticks > u64::MAX as u128 { u64::MAX } else { ticks as u64 }
+                }
+            }
         }
     }
 
-    /// Convert timer ticks to microseconds using overflow-safe `u128` integer math.
+    /// Convert timer ticks to microseconds using overflow-safe integer math.
     ///
-    /// Saturates at `u64::MAX` if the exact result exceeds `u64::MAX`.
+    /// Saturates at `u64::MAX` if the exact result exceeds `u64::MAX` (or if `freq == 0`
+    /// with `ticks > 0`).
+    #[inline]
     pub const fn ticks_to_us(self, ticks: u64) -> u64 {
-        let num = (ticks as u128) * 1_000_000u128;
-        let us = num / (self.0 as u128);
-        if us > u64::MAX as u128 {
-            u64::MAX
-        } else {
-            us as u64
+        if self.0 == 0 {
+            return if ticks == 0 { 0 } else { u64::MAX };
+        }
+        match self.0 {
+            // 1_000_000 / 24_000_000 = 1 / 24 (exact)
+            24_000_000 => ticks / 24,
+            // 1_000_000 / 62_500_000 = 2 / 125 (exact)
+            62_500_000 => {
+                if ticks <= u64::MAX / 2 {
+                    (ticks << 1) / 125
+                } else {
+                    let us = ((ticks as u128) << 1) / 125u128;
+                    if us > u64::MAX as u128 { u64::MAX } else { us as u64 }
+                }
+            }
+            // 1_000_000 / 100_000_000 = 1 / 100 (exact)
+            100_000_000 => ticks / 100,
+            freq => {
+                let num = (ticks as u128) * 1_000_000u128;
+                if num <= u64::MAX as u128 {
+                    (num as u64) / freq
+                } else {
+                    let us = num / (freq as u128);
+                    if us > u64::MAX as u128 { u64::MAX } else { us as u64 }
+                }
+            }
         }
     }
 
-    /// Convert microseconds to timer ticks using overflow-safe `u128` integer math.
+    /// Convert microseconds to timer ticks using overflow-safe integer math.
     ///
     /// Saturates at `u64::MAX` if the exact result exceeds `u64::MAX`.
+    #[inline]
     pub const fn us_to_ticks(self, us: u64) -> u64 {
-        let num = (us as u128) * (self.0 as u128);
-        let ticks = num / 1_000_000u128;
-        if ticks > u64::MAX as u128 {
-            u64::MAX
-        } else {
-            ticks as u64
+        match self.0 {
+            // 24_000_000 / 1_000_000 = 24 (exact)
+            24_000_000 => us.saturating_mul(24),
+            // 62_500_000 / 1_000_000 = 125 / 2 (exact)
+            62_500_000 => {
+                if us <= u64::MAX / 125 {
+                    (us * 125) >> 1
+                } else {
+                    let ticks = ((us as u128) * 125u128) >> 1;
+                    if ticks > u64::MAX as u128 { u64::MAX } else { ticks as u64 }
+                }
+            }
+            // 100_000_000 / 1_000_000 = 100 (exact)
+            100_000_000 => us.saturating_mul(100),
+            freq => {
+                let num = (us as u128) * (freq as u128);
+                if num <= u64::MAX as u128 {
+                    (num as u64) / 1_000_000u64
+                } else {
+                    let ticks = num / 1_000_000u128;
+                    if ticks > u64::MAX as u128 { u64::MAX } else { ticks as u64 }
+                }
+            }
         }
     }
 }

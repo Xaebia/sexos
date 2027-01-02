@@ -354,11 +354,15 @@ impl FdtNode {
     }
 
     /// Returns `true` if `compatible` contains `target`.
+    #[inline]
     pub fn is_compatible(&self, target: &str) -> bool {
-        self.compatible().into_iter().any(|c| c == target)
+        self.prop("compatible")
+            .map(|p| slice_str_list_contains(&p.value, target))
+            .unwrap_or(false)
     }
 
     /// Returns `true` if the node has `status = "disabled"` or `"fail*"`.
+    #[inline]
     pub fn is_disabled(&self) -> bool {
         match self.prop_str("status") {
             Some("disabled") => true,
@@ -368,11 +372,13 @@ impl FdtNode {
     }
 
     /// Returns `#address-cells` for children of this node (defaults to `2` per spec).
+    #[inline]
     pub fn address_cells(&self) -> u32 {
         self.prop_u32("#address-cells").unwrap_or(2)
     }
 
     /// Returns `#size-cells` for children of this node (defaults to `1` per spec).
+    #[inline]
     pub fn size_cells(&self) -> u32 {
         self.prop_u32("#size-cells").unwrap_or(1)
     }
@@ -386,29 +392,7 @@ impl FdtNode {
         let Some(prop) = self.prop("reg") else {
             return Ok(Vec::new());
         };
-        if parent_addr_cells == 0 || parent_addr_cells > 2 || parent_size_cells > 2 {
-            return Err(FdtError::InvalidRegProperty);
-        }
-        let cells = prop.as_u32_cells().ok_or(FdtError::InvalidRegProperty)?;
-        let stride = (parent_addr_cells as usize) + (parent_size_cells as usize);
-        if stride == 0 || cells.len() % stride != 0 {
-            return Err(FdtError::InvalidRegProperty);
-        }
-
-        let mut ranges = Vec::with_capacity(cells.len() / stride);
-        let mut idx = 0;
-        while idx < cells.len() {
-            let base = decode_cells_u64(&cells[idx..idx + parent_addr_cells as usize])?;
-            let size = if parent_size_cells == 0 {
-                0
-            } else {
-                let s_start = idx + parent_addr_cells as usize;
-                decode_cells_u64(&cells[s_start..s_start + parent_size_cells as usize])?
-            };
-            ranges.push(RegRange { base, size });
-            idx += stride;
-        }
-        Ok(ranges)
+        parse_reg_bytes(&prop.value, parent_addr_cells, parent_size_cells)
     }
 
     /// Finds a descendant node by canonical absolute path (e.g. `"/chosen"`).
@@ -539,11 +523,240 @@ pub struct Aarch64BootInfo {
     pub virtio_mmio: Vec<VirtioMmioDevice>,
 }
 
+/// Zero-allocation iterator over FDT memory reservation entries.
+#[derive(Debug, Clone, Copy)]
+pub struct MemReserveIter<'a> {
+    blob: &'a [u8],
+    offset: usize,
+    remaining: usize,
+}
+
+impl<'a> Iterator for MemReserveIter<'a> {
+    type Item = MemReserveEntry;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let address = read_be_u64(self.blob, self.offset).ok()?;
+        let size = read_be_u64(self.blob, self.offset + 8).ok()?;
+        self.offset += 16;
+        self.remaining -= 1;
+        Some(MemReserveEntry { address, size })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<'a> ExactSizeIterator for MemReserveIter<'a> {}
+
+/// Zero-allocation borrowed view of a validated Devicetree Spec v0.4 blob.
+///
+/// Validates header geometry, alignment, section non-overlap, and the memory
+/// reservation map on construction without heap allocation, enabling single-pass
+/// streaming extraction of [`Aarch64BootInfo`].
+#[derive(Debug, Clone, Copy)]
+pub struct FdtView<'a> {
+    bounded: &'a [u8],
+    header: FdtHeader,
+    rsv_count: usize,
+}
+
+impl<'a> FdtView<'a> {
+    /// Validates header and memory reservation block without allocating.
+    pub fn parse(blob: &'a [u8]) -> Result<Self, FdtError> {
+        let header = FdtHeader::parse(blob)?;
+        let bounded = &blob[..header.totalsize as usize];
+        let rsv_count = validate_mem_rsvmap(bounded, &header)?;
+        Ok(Self {
+            bounded,
+            header,
+            rsv_count,
+        })
+    }
+
+    /// Returns the validated [`FdtHeader`].
+    #[inline]
+    pub const fn header(&self) -> FdtHeader {
+        self.header
+    }
+
+    /// Returns the number of memory reservation entries (excluding the `(0, 0)` terminator).
+    #[inline]
+    pub const fn mem_reservation_count(&self) -> usize {
+        self.rsv_count
+    }
+
+    /// Returns a zero-allocation iterator over the memory reservation entries.
+    #[inline]
+    pub fn iter_mem_reservations(&self) -> MemReserveIter<'a> {
+        MemReserveIter {
+            blob: self.bounded,
+            offset: self.header.off_mem_rsvmap as usize,
+            remaining: self.rsv_count,
+        }
+    }
+
+    /// Extracts [`Aarch64BootInfo`] in a single streaming pass over `dt_struct`,
+    /// avoiding intermediate [`FdtTree`] AST allocations while enforcing 100%
+    /// identical structural validation and error semantics.
+    pub fn extract_boot_info(&self) -> Result<Aarch64BootInfo, FdtError> {
+        let struct_start = self.header.off_dt_struct as usize;
+        let struct_end = struct_start + self.header.size_dt_struct as usize;
+        let strings_start = self.header.off_dt_strings as usize;
+        let strings_end = strings_start + self.header.size_dt_strings as usize;
+
+        let struct_slice = &self.bounded[struct_start..struct_end];
+        let strings_slice = &self.bounded[strings_start..strings_end];
+
+        extract_boot_info_streaming(self, struct_slice, strings_slice)
+    }
+
+    /// Zero-allocation property lookup by canonical absolute node path (e.g. `"/chosen"`)
+    /// and exact property name (e.g. `"bootargs"`). Returns the borrowed raw property bytes
+    /// without constructing an [`FdtTree`] or allocating on the heap.
+    pub fn find_prop_by_path(&self, target_path: &str, prop_name: &str) -> Result<Option<&'a [u8]>, FdtError> {
+        let struct_start = self.header.off_dt_struct as usize;
+        let struct_end = struct_start + self.header.size_dt_struct as usize;
+        let strings_start = self.header.off_dt_strings as usize;
+        let strings_end = strings_start + self.header.size_dt_strings as usize;
+        let struct_slice = &self.bounded[struct_start..struct_end];
+        let strings_slice = &self.bounded[strings_start..strings_end];
+
+        let target = target_path.as_bytes();
+        let wanted = prop_name.as_bytes();
+
+        let mut cursor = 0usize;
+        let mut depth = 0usize;
+        // Track prefix match length in `target` at each depth (`usize::MAX` = mismatch).
+        let mut match_pos = [usize::MAX; MAX_FDT_DEPTH];
+        let mut seen_root = false;
+        let mut total_nodes = 0usize;
+        let mut prop_counts = [0usize; MAX_FDT_DEPTH];
+        let mut found: Option<&'a [u8]> = None;
+
+        while cursor < struct_slice.len() {
+            let token = read_be_u32(struct_slice, cursor)?;
+            cursor += 4;
+            match token {
+                FDT_NOP => {}
+                FDT_BEGIN_NODE => {
+                    if depth == 0 && seen_root {
+                        return Err(FdtError::MultipleRootNodes);
+                    }
+                    if depth >= MAX_FDT_DEPTH {
+                        return Err(FdtError::DepthLimitExceeded {
+                            max_depth: MAX_FDT_DEPTH,
+                        });
+                    }
+                    total_nodes += 1;
+                    if total_nodes > MAX_FDT_NODES {
+                        return Err(FdtError::TooManyNodes);
+                    }
+                    let (raw_name, after_nul) = read_nul_bytes_validated(struct_slice, cursor)?;
+                    cursor = align_up_4(after_nul).ok_or(FdtError::TruncatedStructBlock)?;
+                    if cursor > struct_slice.len() {
+                        return Err(FdtError::TruncatedStructBlock);
+                    }
+
+                    let pos = if depth == 0 {
+                        if target.first() == Some(&b'/') { 1 } else { usize::MAX }
+                    } else {
+                        let parent_pos = match_pos[depth - 1];
+                        if parent_pos == usize::MAX {
+                            usize::MAX
+                        } else if parent_pos == 1 {
+                            // Parent path is "/"
+                            if target.len() >= 1 + raw_name.len()
+                                && &target[1..1 + raw_name.len()] == raw_name
+                            {
+                                1 + raw_name.len()
+                            } else {
+                                usize::MAX
+                            }
+                        } else if target.len() >= parent_pos + 1 + raw_name.len()
+                            && target[parent_pos] == b'/'
+                            && &target[parent_pos + 1..parent_pos + 1 + raw_name.len()] == raw_name
+                        {
+                            parent_pos + 1 + raw_name.len()
+                        } else {
+                            usize::MAX
+                        }
+                    };
+                    match_pos[depth] = pos;
+                    prop_counts[depth] = 0;
+                    depth += 1;
+                }
+                FDT_PROP => {
+                    if depth == 0 {
+                        return Err(FdtError::PropertyOutsideNode);
+                    }
+                    if prop_counts[depth - 1] >= MAX_FDT_PROPS_PER_NODE {
+                        return Err(FdtError::TooManyProperties);
+                    }
+                    prop_counts[depth - 1] += 1;
+
+                    let val_len = read_be_u32(struct_slice, cursor)? as usize;
+                    let nameoff = read_be_u32(struct_slice, cursor + 4)?;
+                    cursor += 8;
+
+                    if (nameoff as usize) >= strings_slice.len() {
+                        return Err(FdtError::StringOffsetOutOfBounds(nameoff));
+                    }
+                    let (pname, _) = read_nul_bytes_validated(strings_slice, nameoff as usize)?;
+                    let val_end = cursor
+                        .checked_add(val_len)
+                        .ok_or(FdtError::TruncatedStructBlock)?;
+                    let val_slice = struct_slice
+                        .get(cursor..val_end)
+                        .ok_or(FdtError::TruncatedStructBlock)?;
+                    let next_cursor = align_up_4(val_end).ok_or(FdtError::TruncatedStructBlock)?;
+                    if next_cursor > struct_slice.len() {
+                        return Err(FdtError::TruncatedStructBlock);
+                    }
+                    cursor = next_cursor;
+
+                    if found.is_none()
+                        && match_pos[depth - 1] == target.len()
+                        && pname == wanted
+                    {
+                        found = Some(val_slice);
+                    }
+                }
+                FDT_END_NODE => {
+                    if depth == 0 {
+                        return Err(FdtError::UnexpectedEndNode);
+                    }
+                    if depth == 1 {
+                        seen_root = true;
+                    }
+                    depth -= 1;
+                }
+                FDT_END => {
+                    if depth != 0 {
+                        return Err(FdtError::UnclosedNodesAtEnd);
+                    }
+                    if !seen_root {
+                        return Err(FdtError::MissingRootNode);
+                    }
+                    return Ok(found);
+                }
+                other => return Err(FdtError::UnknownToken(other)),
+            }
+        }
+        Err(FdtError::MissingEndToken)
+    }
+}
+
 impl Aarch64BootInfo {
-    /// Parses a raw DTB blob and extracts [`Aarch64BootInfo`].
+    /// Parses a raw DTB blob and extracts [`Aarch64BootInfo`] via single-pass
+    /// streaming scan (zero intermediate AST allocations).
     pub fn from_dtb(blob: &[u8]) -> Result<Self, FdtError> {
-        let tree = FdtTree::parse(blob)?;
-        Self::from_fdt(&tree)
+        FdtView::parse(blob)?.extract_boot_info()
     }
 
     /// Extracts [`Aarch64BootInfo`] from an already-parsed [`FdtTree`].
@@ -772,30 +985,46 @@ impl FdtBuilder {
 
     /// Emits a list of big-endian `u32` cells.
     pub fn prop_u32_list(&mut self, name: &str, values: &[u32]) -> &mut Self {
-        let mut buf = Vec::with_capacity(values.len() * 4);
+        let nameoff = self.intern_string(name);
+        let byte_len = values.len() * 4;
+        self.struct_buf.reserve(12 + byte_len);
+        push_be_u32(&mut self.struct_buf, FDT_PROP);
+        push_be_u32(&mut self.struct_buf, byte_len as u32);
+        push_be_u32(&mut self.struct_buf, nameoff);
         for &v in values {
-            buf.extend_from_slice(&v.to_be_bytes());
+            self.struct_buf.extend_from_slice(&v.to_be_bytes());
         }
-        self.prop_bytes(name, &buf)
+        self
     }
 
     /// Emits a NUL-terminated UTF-8 string property.
     pub fn prop_str(&mut self, name: &str, value: &str) -> &mut Self {
-        let mut buf = Vec::with_capacity(value.len() + 1);
-        buf.extend_from_slice(value.as_bytes());
-        buf.push(0);
-        self.prop_bytes(name, &buf)
+        let nameoff = self.intern_string(name);
+        let byte_len = value.len() + 1;
+        self.struct_buf.reserve(12 + byte_len + 3);
+        push_be_u32(&mut self.struct_buf, FDT_PROP);
+        push_be_u32(&mut self.struct_buf, byte_len as u32);
+        push_be_u32(&mut self.struct_buf, nameoff);
+        self.struct_buf.extend_from_slice(value.as_bytes());
+        self.struct_buf.push(0);
+        pad_to_4(&mut self.struct_buf);
+        self
     }
 
     /// Emits a NUL-separated list of UTF-8 strings (e.g. `compatible`).
     pub fn prop_str_list(&mut self, name: &str, values: &[&str]) -> &mut Self {
+        let nameoff = self.intern_string(name);
         let total_len: usize = values.iter().map(|s| s.len() + 1).sum();
-        let mut buf = Vec::with_capacity(total_len);
+        self.struct_buf.reserve(12 + total_len + 3);
+        push_be_u32(&mut self.struct_buf, FDT_PROP);
+        push_be_u32(&mut self.struct_buf, total_len as u32);
+        push_be_u32(&mut self.struct_buf, nameoff);
         for s in values {
-            buf.extend_from_slice(s.as_bytes());
-            buf.push(0);
+            self.struct_buf.extend_from_slice(s.as_bytes());
+            self.struct_buf.push(0);
         }
-        self.prop_bytes(name, &buf)
+        pad_to_4(&mut self.struct_buf);
+        self
     }
 
     /// Emits a `reg` property encoded with `addr_cells` and `size_cells` (each 0..=2).
@@ -805,12 +1034,19 @@ impl FdtBuilder {
         addr_cells: u32,
         size_cells: u32,
     ) -> &mut Self {
-        let mut cells = Vec::with_capacity(pairs.len() * ((addr_cells + size_cells) as usize));
+        let cells_per_pair = (if addr_cells <= 2 { addr_cells } else { 0 })
+            + (if size_cells <= 2 { size_cells } else { 0 });
+        let byte_len = pairs.len() * (cells_per_pair as usize) * 4;
+        let nameoff = self.intern_string("reg");
+        self.struct_buf.reserve(12 + byte_len);
+        push_be_u32(&mut self.struct_buf, FDT_PROP);
+        push_be_u32(&mut self.struct_buf, byte_len as u32);
+        push_be_u32(&mut self.struct_buf, nameoff);
         for &(base, size) in pairs {
-            encode_cells_u64(&mut cells, base, addr_cells);
-            encode_cells_u64(&mut cells, size, size_cells);
+            push_cells_u64_be(&mut self.struct_buf, base, addr_cells);
+            push_cells_u64_be(&mut self.struct_buf, size, size_cells);
         }
-        self.prop_u32_list("reg", &cells)
+        self
     }
 
     /// Finalizes the structure block (`FDT_END`) and assembles the complete DTB blob.
@@ -873,12 +1109,14 @@ impl FdtBuilder {
 // Internal parsing & encoding helpers (pure integer math, zero panics)
 // ---------------------------------------------------------------------------
 
+#[inline(always)]
 fn read_be_u32(buf: &[u8], offset: usize) -> Result<u32, FdtError> {
     let end = offset.checked_add(4).ok_or(FdtError::TruncatedStructBlock)?;
     let slice = buf.get(offset..end).ok_or(FdtError::TruncatedStructBlock)?;
     Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+#[inline(always)]
 fn read_be_u64(buf: &[u8], offset: usize) -> Result<u64, FdtError> {
     let end = offset.checked_add(8).ok_or(FdtError::InvalidMemRsvMap)?;
     let slice = buf.get(offset..end).ok_or(FdtError::InvalidMemRsvMap)?;
@@ -887,20 +1125,26 @@ fn read_be_u64(buf: &[u8], offset: usize) -> Result<u64, FdtError> {
     ]))
 }
 
+#[inline(always)]
 fn push_be_u32(buf: &mut Vec<u8>, value: u32) {
     buf.extend_from_slice(&value.to_be_bytes());
 }
 
+#[inline(always)]
 fn pad_to_4(buf: &mut Vec<u8>) {
-    while buf.len() % 4 != 0 {
-        buf.push(0);
+    let rem = buf.len() & 3;
+    if rem != 0 {
+        let zeros = [0u8; 3];
+        buf.extend_from_slice(&zeros[..4 - rem]);
     }
 }
 
+#[inline(always)]
 fn align_up_4(val: usize) -> Option<usize> {
     val.checked_add(3).map(|v| v & !3usize)
 }
 
+#[inline(always)]
 fn ranges_overlap(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
     if a_start == a_end || b_start == b_end {
         return false;
@@ -908,31 +1152,162 @@ fn ranges_overlap(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
     a_start < b_end && b_start < a_end
 }
 
-fn decode_cells_u64(cells: &[u32]) -> Result<u64, FdtError> {
-    match cells.len() {
-        1 => Ok(cells[0] as u64),
-        2 => Ok(((cells[0] as u64) << 32) | (cells[1] as u64)),
+#[inline(always)]
+fn slice_as_u32(val: &[u8]) -> Option<u32> {
+    if val.len() == 4 {
+        Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]))
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn slice_as_str(val: &[u8]) -> Option<&str> {
+    let bytes = match val.iter().position(|&b| b == 0) {
+        Some(pos) => &val[..pos],
+        None => val,
+    };
+    core::str::from_utf8(bytes).ok()
+}
+
+#[inline]
+fn slice_first_str_list(val: &[u8]) -> Option<&str> {
+    for part in val.split(|&b| b == 0) {
+        if !part.is_empty() {
+            if let Ok(s) = core::str::from_utf8(part) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn slice_str_list_contains(val: &[u8], target: &str) -> bool {
+    let tb = target.as_bytes();
+    if tb.is_empty() {
+        return false;
+    }
+    val.split(|&b| b == 0).any(|part| part == tb)
+}
+
+#[inline]
+fn slice_is_disabled(status: Option<&[u8]>) -> bool {
+    match status.and_then(slice_as_str) {
+        Some("disabled") => true,
+        Some(s) if s.starts_with("fail") => true,
+        _ => false,
+    }
+}
+
+#[inline(always)]
+fn decode_cells_bytes_u64(bytes: &[u8], cells: u32) -> Result<u64, FdtError> {
+    match cells {
+        0 => Ok(0),
+        1 => Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64),
+        2 => Ok(u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ])),
         _ => Err(FdtError::InvalidRegProperty),
     }
 }
 
-fn encode_cells_u64(out: &mut Vec<u32>, value: u64, cells: u32) {
+fn parse_reg_bytes(
+    bytes: &[u8],
+    parent_addr_cells: u32,
+    parent_size_cells: u32,
+) -> Result<Vec<RegRange>, FdtError> {
+    if parent_addr_cells == 0 || parent_addr_cells > 2 || parent_size_cells > 2 {
+        return Err(FdtError::InvalidRegProperty);
+    }
+    let addr_bytes = (parent_addr_cells as usize) * 4;
+    let size_bytes = (parent_size_cells as usize) * 4;
+    let stride = addr_bytes + size_bytes;
+    if stride == 0 || bytes.len() % stride != 0 {
+        return Err(FdtError::InvalidRegProperty);
+    }
+    let mut ranges = Vec::with_capacity(bytes.len() / stride);
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let base = decode_cells_bytes_u64(&bytes[idx..idx + addr_bytes], parent_addr_cells)?;
+        let size = if parent_size_cells == 0 {
+            0
+        } else {
+            decode_cells_bytes_u64(
+                &bytes[idx + addr_bytes..idx + stride],
+                parent_size_cells,
+            )?
+        };
+        ranges.push(RegRange { base, size });
+        idx += stride;
+    }
+    Ok(ranges)
+}
+
+#[inline]
+fn parse_first_reg_bytes(
+    bytes: &[u8],
+    parent_addr_cells: u32,
+    parent_size_cells: u32,
+) -> Result<Option<RegRange>, FdtError> {
+    if parent_addr_cells == 0 || parent_addr_cells > 2 || parent_size_cells > 2 {
+        return Err(FdtError::InvalidRegProperty);
+    }
+    let addr_bytes = (parent_addr_cells as usize) * 4;
+    let size_bytes = (parent_size_cells as usize) * 4;
+    let stride = addr_bytes + size_bytes;
+    if stride == 0 || bytes.len() % stride != 0 {
+        return Err(FdtError::InvalidRegProperty);
+    }
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let base = decode_cells_bytes_u64(&bytes[..addr_bytes], parent_addr_cells)?;
+    let size = if parent_size_cells == 0 {
+        0
+    } else {
+        decode_cells_bytes_u64(&bytes[addr_bytes..stride], parent_size_cells)?
+    };
+    Ok(Some(RegRange { base, size }))
+}
+
+#[inline]
+fn push_cells_u64_be(out: &mut Vec<u8>, value: u64, cells: u32) {
     match cells {
         0 => {}
-        1 => out.push(value as u32),
-        2 => {
-            out.push((value >> 32) as u32);
-            out.push(value as u32);
-        }
+        1 => out.extend_from_slice(&(value as u32).to_be_bytes()),
+        2 => out.extend_from_slice(&value.to_be_bytes()),
         _ => {}
     }
 }
 
-fn read_nul_str(buf: &[u8], offset: usize) -> Result<(&str, usize), FdtError> {
-    if offset >= buf.len() {
-        return Err(FdtError::UnterminatedOrInvalidString);
+#[inline(always)]
+fn read_nul_bytes_validated(buf: &[u8], offset: usize) -> Result<(&[u8], usize), FdtError> {
+    let tail = buf
+        .get(offset..)
+        .ok_or(FdtError::UnterminatedOrInvalidString)?;
+    let mut i = 0usize;
+    let mut or_all = 0u8;
+    while i < tail.len() {
+        let b = tail[i];
+        if b == 0 {
+            let slice = &tail[..i];
+            if (or_all & 0x80) != 0 && core::str::from_utf8(slice).is_err() {
+                return Err(FdtError::UnterminatedOrInvalidString);
+            }
+            return Ok((slice, offset + i + 1));
+        }
+        or_all |= b;
+        i += 1;
     }
-    let tail = &buf[offset..];
+    Err(FdtError::UnterminatedOrInvalidString)
+}
+
+#[inline]
+fn read_nul_str(buf: &[u8], offset: usize) -> Result<(&str, usize), FdtError> {
+    let tail = buf
+        .get(offset..)
+        .ok_or(FdtError::UnterminatedOrInvalidString)?;
     let nul_rel = tail
         .iter()
         .position(|&b| b == 0)
@@ -942,8 +1317,8 @@ fn read_nul_str(buf: &[u8], offset: usize) -> Result<(&str, usize), FdtError> {
     Ok((s, offset + nul_rel + 1))
 }
 
-fn parse_mem_rsvmap(blob: &[u8], header: &FdtHeader) -> Result<Vec<MemReserveEntry>, FdtError> {
-    let mut entries = Vec::new();
+fn validate_mem_rsvmap(blob: &[u8], header: &FdtHeader) -> Result<usize, FdtError> {
+    let mut count = 0usize;
     let mut offset = header.off_mem_rsvmap as usize;
     let struct_start = header.off_dt_struct;
     let struct_end = header.off_dt_struct + header.size_dt_struct;
@@ -971,18 +1346,31 @@ fn parse_mem_rsvmap(blob: &[u8], header: &FdtHeader) -> Result<Vec<MemReserveEnt
         if address == 0 && size == 0 {
             break;
         }
-        if entries.len() >= MAX_MEM_RSV_ENTRIES {
+        if count >= MAX_MEM_RSV_ENTRIES {
             return Err(FdtError::InvalidMemRsvMap);
         }
-        entries.push(MemReserveEntry { address, size });
+        count += 1;
     }
 
+    Ok(count)
+}
+
+fn parse_mem_rsvmap(blob: &[u8], header: &FdtHeader) -> Result<Vec<MemReserveEntry>, FdtError> {
+    let count = validate_mem_rsvmap(blob, header)?;
+    let mut entries = Vec::with_capacity(count);
+    let mut offset = header.off_mem_rsvmap as usize;
+    for _ in 0..count {
+        let address = read_be_u64(blob, offset)?;
+        let size = read_be_u64(blob, offset + 8)?;
+        offset += 16;
+        entries.push(MemReserveEntry { address, size });
+    }
     Ok(entries)
 }
 
 fn parse_struct_block(struct_slice: &[u8], strings_slice: &[u8]) -> Result<FdtNode, FdtError> {
     let mut cursor: usize = 0;
-    let mut stack: Vec<FdtNode> = Vec::new();
+    let mut stack: Vec<FdtNode> = Vec::with_capacity(8);
     let mut root: Option<FdtNode> = None;
     let mut total_nodes: usize = 0;
 
@@ -1015,16 +1403,19 @@ fn parse_struct_block(struct_slice: &[u8], strings_slice: &[u8]) -> Result<FdtNo
                 let path = match stack.last() {
                     None => String::from("/"),
                     Some(parent) => {
-                        let mut p = String::new();
                         if parent.path == "/" {
+                            let mut p = String::with_capacity(1 + raw_name.len());
                             p.push('/');
                             p.push_str(raw_name);
+                            p
                         } else {
+                            let mut p =
+                                String::with_capacity(parent.path.len() + 1 + raw_name.len());
                             p.push_str(&parent.path);
                             p.push('/');
                             p.push_str(raw_name);
+                            p
                         }
-                        p
                     }
                 };
 
@@ -1088,16 +1479,632 @@ fn parse_struct_block(struct_slice: &[u8], strings_slice: &[u8]) -> Result<FdtNo
     Err(FdtError::MissingEndToken)
 }
 
+const INLINE_STREAM_DEPTH: usize = 6;
+
+#[derive(Clone, Copy)]
+struct StreamFrame<'a> {
+    name: &'a [u8],
+    preorder_id: usize,
+    prop_count: usize,
+    has_children: bool,
+    is_first_cpus: bool,
+    addr_cells: Option<&'a [u8]>,
+    size_cells: Option<&'a [u8]>,
+    device_type: Option<&'a [u8]>,
+    status: Option<&'a [u8]>,
+    compatible: Option<&'a [u8]>,
+    reg: Option<&'a [u8]>,
+    interrupts: Option<&'a [u8]>,
+    enable_method: Option<&'a [u8]>,
+    bootargs: Option<&'a [u8]>,
+    stdout_path: Option<&'a [u8]>,
+}
+
+impl<'a> StreamFrame<'a> {
+    const EMPTY: Self = Self {
+        name: &[],
+        preorder_id: 0,
+        prop_count: 0,
+        has_children: false,
+        is_first_cpus: false,
+        addr_cells: None,
+        size_cells: None,
+        device_type: None,
+        status: None,
+        compatible: None,
+        reg: None,
+        interrupts: None,
+        enable_method: None,
+        bootargs: None,
+        stdout_path: None,
+    };
+
+    #[inline(always)]
+    fn resolved_addr_cells(&self) -> u32 {
+        self.addr_cells.and_then(slice_as_u32).unwrap_or(2)
+    }
+
+    #[inline(always)]
+    fn resolved_size_cells(&self) -> u32 {
+        self.size_cells.and_then(slice_as_u32).unwrap_or(1)
+    }
+}
+
+struct StreamStack<'a> {
+    inline: [StreamFrame<'a>; INLINE_STREAM_DEPTH],
+    overflow: Vec<StreamFrame<'a>>,
+    depth: usize,
+}
+
+impl<'a> StreamStack<'a> {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            inline: [StreamFrame::EMPTY; INLINE_STREAM_DEPTH],
+            overflow: Vec::new(),
+            depth: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, idx: usize) -> &StreamFrame<'a> {
+        if idx < INLINE_STREAM_DEPTH {
+            &self.inline[idx]
+        } else {
+            &self.overflow[idx - INLINE_STREAM_DEPTH]
+        }
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self, idx: usize) -> &mut StreamFrame<'a> {
+        if idx < INLINE_STREAM_DEPTH {
+            &mut self.inline[idx]
+        } else {
+            &mut self.overflow[idx - INLINE_STREAM_DEPTH]
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, name: &'a [u8], preorder_id: usize) {
+        let mut frame = StreamFrame::EMPTY;
+        frame.name = name;
+        frame.preorder_id = preorder_id;
+        if self.depth < INLINE_STREAM_DEPTH {
+            self.inline[self.depth] = frame;
+        } else {
+            let ov_idx = self.depth - INLINE_STREAM_DEPTH;
+            if ov_idx < self.overflow.len() {
+                self.overflow[ov_idx] = frame;
+            } else {
+                self.overflow.push(frame);
+            }
+        }
+        self.depth += 1;
+    }
+}
+
+#[inline(always)]
+fn is_top_level_named(stack: &StreamStack<'_>, target: &[u8]) -> bool {
+    let depth = stack.depth;
+    if depth < 2 || stack.get(depth - 1).name != target {
+        return false;
+    }
+    let mut i = 1;
+    while i + 1 < depth {
+        if !stack.get(i).name.is_empty() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn build_path_from_stack(stack: &StreamStack<'_>) -> String {
+    let depth = stack.depth;
+    if depth <= 1 {
+        return String::from("/");
+    }
+    let mut cap = 1usize;
+    for i in 1..depth {
+        cap += stack.get(i).name.len() + 1;
+    }
+    let mut path = String::with_capacity(cap);
+    path.push('/');
+    for i in 1..depth {
+        if path.len() > 1 {
+            path.push('/');
+        }
+        if let Ok(seg) = core::str::from_utf8(stack.get(i).name) {
+            path.push_str(seg);
+        }
+    }
+    path
+}
+
+struct RawCpuCandidate<'a> {
+    reg: Option<&'a [u8]>,
+    enable_method: Option<&'a [u8]>,
+    compatible: Option<&'a [u8]>,
+}
+
+struct RawCompatCandidate<'a> {
+    preorder_id: usize,
+    parent_addr_cells: u32,
+    parent_size_cells: u32,
+    reg: Option<&'a [u8]>,
+    interrupts: Option<&'a [u8]>,
+    node_path: String,
+}
+
+fn extract_boot_info_streaming<'a>(
+    view: &FdtView<'a>,
+    struct_slice: &'a [u8],
+    strings_slice: &'a [u8],
+) -> Result<Aarch64BootInfo, FdtError> {
+    let mut cursor: usize = 0;
+    let mut stack = StreamStack::new();
+    let mut seen_root = false;
+    let mut total_nodes: usize = 0;
+    let mut late_cell_prop = false;
+
+    let mut root_addr_cells: u32 = 2;
+    let mut root_size_cells: u32 = 1;
+
+    let mut mem_candidates: Vec<Option<&'a [u8]>> = Vec::new();
+    let mut found_cpus = false;
+    let mut cpus_addr_cells: u32 = 2;
+    let mut cpus_size_cells: u32 = 0;
+    let mut cpu_candidates: Vec<RawCpuCandidate<'a>> = Vec::new();
+
+    let mut found_chosen = false;
+    let mut bootargs: Option<&'a [u8]> = None;
+    let mut stdout_path_raw: Option<&'a [u8]> = None;
+
+    let mut gicv3_candidates: Vec<(usize, u32, u32, Option<&'a [u8]>)> = Vec::new();
+    let mut pl011_candidates: Vec<RawCompatCandidate<'a>> = Vec::new();
+    let mut virtio_candidates: Vec<RawCompatCandidate<'a>> = Vec::new();
+
+    let mut saw_end = false;
+
+    while cursor < struct_slice.len() {
+        let token = read_be_u32(struct_slice, cursor)?;
+        cursor += 4;
+
+        match token {
+            FDT_NOP => {}
+            FDT_BEGIN_NODE => {
+                if stack.depth == 0 && seen_root {
+                    return Err(FdtError::MultipleRootNodes);
+                }
+                if stack.depth >= MAX_FDT_DEPTH {
+                    return Err(FdtError::DepthLimitExceeded {
+                        max_depth: MAX_FDT_DEPTH,
+                    });
+                }
+                total_nodes += 1;
+                if total_nodes > MAX_FDT_NODES {
+                    return Err(FdtError::TooManyNodes);
+                }
+
+                let (raw_name, after_nul) = read_nul_bytes_validated(struct_slice, cursor)?;
+                cursor = align_up_4(after_nul).ok_or(FdtError::TruncatedStructBlock)?;
+                if cursor > struct_slice.len() {
+                    return Err(FdtError::TruncatedStructBlock);
+                }
+
+                if stack.depth > 0 {
+                    stack.get_mut(stack.depth - 1).has_children = true;
+                }
+                stack.push(raw_name, total_nodes);
+
+                if !found_cpus && is_top_level_named(&stack, b"cpus") {
+                    found_cpus = true;
+                    stack.get_mut(stack.depth - 1).is_first_cpus = true;
+                }
+            }
+            FDT_PROP => {
+                if stack.depth == 0 {
+                    return Err(FdtError::PropertyOutsideNode);
+                }
+                let frame = stack.get_mut(stack.depth - 1);
+                if frame.prop_count >= MAX_FDT_PROPS_PER_NODE {
+                    return Err(FdtError::TooManyProperties);
+                }
+                frame.prop_count += 1;
+
+                let val_len = read_be_u32(struct_slice, cursor)? as usize;
+                let nameoff = read_be_u32(struct_slice, cursor + 4)?;
+                cursor += 8;
+
+                if (nameoff as usize) >= strings_slice.len() {
+                    return Err(FdtError::StringOffsetOutOfBounds(nameoff));
+                }
+                let (prop_name, _) = read_nul_bytes_validated(strings_slice, nameoff as usize)?;
+
+                let val_end = cursor
+                    .checked_add(val_len)
+                    .ok_or(FdtError::TruncatedStructBlock)?;
+                let val_slice = struct_slice
+                    .get(cursor..val_end)
+                    .ok_or(FdtError::TruncatedStructBlock)?;
+
+                let next_cursor = align_up_4(val_end).ok_or(FdtError::TruncatedStructBlock)?;
+                if next_cursor > struct_slice.len() {
+                    return Err(FdtError::TruncatedStructBlock);
+                }
+                cursor = next_cursor;
+
+                // Length-filtered dispatch skips non-boot properties in 1 branch.
+                match prop_name.len() {
+                    3 => {
+                        if prop_name == b"reg" && frame.reg.is_none() {
+                            frame.reg = Some(val_slice);
+                        }
+                    }
+                    6 => {
+                        if prop_name == b"status" && frame.status.is_none() {
+                            frame.status = Some(val_slice);
+                        }
+                    }
+                    8 => {
+                        if prop_name == b"bootargs" && frame.bootargs.is_none() {
+                            frame.bootargs = Some(val_slice);
+                        }
+                    }
+                    10 => {
+                        if prop_name == b"compatible" {
+                            if frame.compatible.is_none() {
+                                frame.compatible = Some(val_slice);
+                            }
+                        } else if prop_name == b"interrupts" && frame.interrupts.is_none() {
+                            frame.interrupts = Some(val_slice);
+                        }
+                    }
+                    11 => {
+                        if prop_name == b"device_type" {
+                            if frame.device_type.is_none() {
+                                frame.device_type = Some(val_slice);
+                            }
+                        } else if prop_name == b"stdout-path" {
+                            if frame.stdout_path.is_none() {
+                                frame.stdout_path = Some(val_slice);
+                            }
+                        } else if prop_name == b"#size-cells" && frame.size_cells.is_none() {
+                            frame.size_cells = Some(val_slice);
+                            if frame.has_children {
+                                late_cell_prop = true;
+                            }
+                        }
+                    }
+                    13 => {
+                        if prop_name == b"enable-method" && frame.enable_method.is_none() {
+                            frame.enable_method = Some(val_slice);
+                        }
+                    }
+                    14 => {
+                        if prop_name == b"#address-cells" && frame.addr_cells.is_none() {
+                            frame.addr_cells = Some(val_slice);
+                            if frame.has_children {
+                                late_cell_prop = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            FDT_END_NODE => {
+                if stack.depth == 0 {
+                    return Err(FdtError::UnexpectedEndNode);
+                }
+                let node_depth = stack.depth;
+                let (
+                    name,
+                    preorder_id,
+                    is_first_cpus,
+                    addr_cells,
+                    size_cells,
+                    device_type,
+                    status,
+                    compatible,
+                    reg,
+                    interrupts,
+                    enable_method,
+                    f_bootargs,
+                    f_stdout_path,
+                ) = {
+                    let f = stack.get(node_depth - 1);
+                    (
+                        f.name,
+                        f.preorder_id,
+                        f.is_first_cpus,
+                        f.addr_cells,
+                        f.size_cells,
+                        f.device_type,
+                        f.status,
+                        f.compatible,
+                        f.reg,
+                        f.interrupts,
+                        f.enable_method,
+                        f.bootargs,
+                        f.stdout_path,
+                    )
+                };
+                let disabled = slice_is_disabled(status);
+
+                if node_depth == 1 {
+                    root_addr_cells = addr_cells.and_then(slice_as_u32).unwrap_or(2);
+                    root_size_cells = size_cells.and_then(slice_as_u32).unwrap_or(1);
+                    seen_root = true;
+                } else {
+                    if is_first_cpus {
+                        cpus_addr_cells = addr_cells.and_then(slice_as_u32).unwrap_or(2);
+                        cpus_size_cells = size_cells.and_then(slice_as_u32).unwrap_or(0);
+                    }
+                    if !found_chosen && is_top_level_named(&stack, b"chosen") {
+                        found_chosen = true;
+                        bootargs = f_bootargs;
+                        stdout_path_raw = f_stdout_path;
+                    }
+                    // Direct children of root: /memory*
+                    if node_depth == 2 && !disabled {
+                        let is_memory = device_type.and_then(slice_as_str) == Some("memory")
+                            || name == b"memory"
+                            || name.starts_with(b"memory@");
+                        if is_memory {
+                            mem_candidates.push(reg);
+                        }
+                    }
+                    // Direct children of first /cpus node
+                    if stack.get(node_depth - 2).is_first_cpus && !disabled {
+                        let is_cpu = device_type.and_then(slice_as_str) == Some("cpu")
+                            || name == b"cpu"
+                            || name.starts_with(b"cpu@");
+                        if is_cpu {
+                            cpu_candidates.push(RawCpuCandidate {
+                                reg,
+                                enable_method,
+                                compatible,
+                            });
+                        }
+                    }
+                }
+
+                // Recursive compatible matches (gicv3, pl011, virtio,mmio) at any depth
+                // Classified in a single pass over the NUL-separated compatible list.
+                if !disabled {
+                    if let Some(compat) = compatible {
+                        let mut is_gic = false;
+                        let mut is_pl011 = false;
+                        let mut is_virtio = false;
+                        for part in compat.split(|&b| b == 0) {
+                            match part.len() {
+                                9 if part == b"arm,pl011" => is_pl011 = true,
+                                10 if part == b"arm,gic-v3" => is_gic = true,
+                                11 if part == b"virtio,mmio" => is_virtio = true,
+                                _ => {}
+                            }
+                        }
+                        if is_gic || is_pl011 || is_virtio {
+                            let (p_addr, p_size) = if node_depth == 1 {
+                                (2, 1)
+                            } else {
+                                let parent = stack.get(node_depth - 2);
+                                (parent.resolved_addr_cells(), parent.resolved_size_cells())
+                            };
+                            if is_gic {
+                                gicv3_candidates.push((preorder_id, p_addr, p_size, reg));
+                            }
+                            if is_pl011 {
+                                pl011_candidates.push(RawCompatCandidate {
+                                    preorder_id,
+                                    parent_addr_cells: p_addr,
+                                    parent_size_cells: p_size,
+                                    reg,
+                                    interrupts: None,
+                                    node_path: build_path_from_stack(&stack),
+                                });
+                            }
+                            if is_virtio {
+                                virtio_candidates.push(RawCompatCandidate {
+                                    preorder_id,
+                                    parent_addr_cells: p_addr,
+                                    parent_size_cells: p_size,
+                                    reg,
+                                    interrupts,
+                                    node_path: build_path_from_stack(&stack),
+                                });
+                            }
+                        }
+                    }
+                }
+
+                stack.depth -= 1;
+            }
+            FDT_END => {
+                if stack.depth != 0 {
+                    return Err(FdtError::UnclosedNodesAtEnd);
+                }
+                if !seen_root {
+                    return Err(FdtError::MissingRootNode);
+                }
+                saw_end = true;
+                break;
+            }
+            other => return Err(FdtError::UnknownToken(other)),
+        }
+    }
+
+    if !saw_end {
+        return Err(FdtError::MissingEndToken);
+    }
+
+    // Rare non-spec DTB where a parent declared #address-cells/#size-cells after child nodes:
+    // fall back to full AST parse for 100% bit-exact parity.
+    if late_cell_prop {
+        let tree = FdtTree::parse(view.bounded)?;
+        return Aarch64BootInfo::from_fdt(&tree);
+    }
+
+    // 1. /memory*
+    let mut memory_regions = Vec::with_capacity(mem_candidates.len());
+    let mut total_memory_bytes: u64 = 0;
+    for reg_opt in mem_candidates {
+        if let Some(reg_bytes) = reg_opt {
+            let regs = parse_reg_bytes(reg_bytes, root_addr_cells, root_size_cells)?;
+            for reg in regs {
+                if reg.size > 0 {
+                    total_memory_bytes = total_memory_bytes.saturating_add(reg.size);
+                    memory_regions.push(reg);
+                }
+            }
+        }
+    }
+
+    // 2. /cpus
+    let mut cpus = Vec::with_capacity(cpu_candidates.len());
+    for cand in cpu_candidates {
+        if let Some(reg_bytes) = cand.reg {
+            if let Some(first) = parse_first_reg_bytes(reg_bytes, cpus_addr_cells, cpus_size_cells)?
+            {
+                let enable_method = cand.enable_method.and_then(slice_as_str).map(String::from);
+                let compatible = cand
+                    .compatible
+                    .and_then(slice_first_str_list)
+                    .map(String::from);
+                cpus.push(CpuInfo {
+                    mpidr: first.base,
+                    enable_method,
+                    compatible,
+                });
+            }
+        }
+    }
+    let cpu_count = cpus.len();
+
+    // 3. /chosen
+    let bootargs = bootargs.and_then(slice_as_str).map(String::from);
+    let stdout_path = stdout_path_raw.and_then(slice_as_str).map(String::from);
+
+    // 4. arm,gic-v3 (preserve pre-order traversal order)
+    if gicv3_candidates.len() > 1 {
+        gicv3_candidates.sort_by_key(|c| c.0);
+    }
+    let mut gicv3 = None;
+    for (_, p_addr, p_size, reg_opt) in gicv3_candidates {
+        let Some(reg_bytes) = reg_opt else {
+            continue;
+        };
+        let regs = parse_reg_bytes(reg_bytes, p_addr, p_size)?;
+        if regs.len() >= 2 {
+            gicv3 = Some(GicV3Info {
+                gicd_base: regs[0].base,
+                gicd_size: regs[0].size,
+                gicr_base: regs[1].base,
+                gicr_size: regs[1].size,
+            });
+            break;
+        }
+    }
+
+    // 5. arm,pl011 (prefer stdout-path match if present, in pre-order)
+    if pl011_candidates.len() > 1 {
+        pl011_candidates.sort_by_key(|c| c.preorder_id);
+    }
+    let stdout_node_path = stdout_path
+        .as_deref()
+        .map(|p| p.split(':').next().unwrap_or(p));
+    let mut pl011_uart: Option<UartPl011Info> = None;
+    for cand in pl011_candidates {
+        let Some(reg_bytes) = cand.reg else {
+            continue;
+        };
+        if let Some(first) =
+            parse_first_reg_bytes(reg_bytes, cand.parent_addr_cells, cand.parent_size_cells)?
+        {
+            let is_stdout = stdout_node_path == Some(cand.node_path.as_str());
+            let candidate = UartPl011Info {
+                base: first.base,
+                size: first.size,
+                node_path: cand.node_path,
+            };
+            if is_stdout {
+                pl011_uart = Some(candidate);
+                break;
+            }
+            if pl011_uart.is_none() {
+                pl011_uart = Some(candidate);
+            }
+        }
+    }
+
+    // 6. virtio,mmio devices (in pre-order)
+    if virtio_candidates.len() > 1 {
+        virtio_candidates.sort_by_key(|c| c.preorder_id);
+    }
+    let mut virtio_mmio = Vec::with_capacity(virtio_candidates.len());
+    for cand in virtio_candidates {
+        let Some(reg_bytes) = cand.reg else {
+            continue;
+        };
+        if let Some(first) =
+            parse_first_reg_bytes(reg_bytes, cand.parent_addr_cells, cand.parent_size_cells)?
+        {
+            let irq = decode_gic_irq_bytes(cand.interrupts);
+            virtio_mmio.push(VirtioMmioDevice {
+                base: first.base,
+                size: first.size,
+                irq,
+                node_path: cand.node_path,
+            });
+        }
+    }
+
+    let mem_reservations: Vec<MemReserveEntry> = view.iter_mem_reservations().collect();
+
+    Ok(Aarch64BootInfo {
+        boot_cpuid_phys: view.header.boot_cpuid_phys,
+        memory_regions,
+        total_memory_bytes,
+        mem_reservations,
+        cpus,
+        cpu_count,
+        bootargs,
+        stdout_path,
+        gicv3,
+        pl011_uart,
+        virtio_mmio,
+    })
+}
+
 /// Decodes a GIC 3-cell interrupt specifier `(type, irq_num, flags)` into a
-/// GIC INTID (`SPI: irq_num + 32`, `PPI: irq_num + 16`), or a single-cell IRQ.
-fn decode_gic_irq(prop: Option<&FdtProp>) -> Option<u32> {
-    let cells = prop?.as_u32_cells()?;
-    match cells.as_slice() {
-        [0, spi, _flags, ..] => spi.checked_add(32),
-        [1, ppi, _flags, ..] => ppi.checked_add(16),
-        [irq] => Some(*irq),
+/// GIC INTID (`SPI: irq_num + 32`, `PPI: irq_num + 16`), or a single-cell IRQ,
+/// directly from big-endian property bytes without heap allocation.
+#[inline]
+fn decode_gic_irq_bytes(bytes: Option<&[u8]>) -> Option<u32> {
+    let bytes = bytes?;
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    match bytes.len() {
+        4 => Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+        n if n >= 12 => {
+            let irq_type = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let irq_num = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            match irq_type {
+                0 => irq_num.checked_add(32),
+                1 => irq_num.checked_add(16),
+                _ => None,
+            }
+        }
         _ => None,
     }
+}
+
+/// Decodes a GIC 3-cell interrupt specifier `(type, irq_num, flags)` into a
+/// GIC INTID (`SPI: irq_num + 32`, `PPI: irq_num + 16`), or a single-cell IRQ.
+#[inline]
+fn decode_gic_irq(prop: Option<&FdtProp>) -> Option<u32> {
+    decode_gic_irq_bytes(prop.map(|p| p.value.as_slice()))
 }
 
 #[cfg(test)]
