@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Content-addressed workspace build artifact cache backed by `sex_pkg::build_cache`.
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 use sex_pkg::build_cache::{
@@ -16,10 +16,12 @@ pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 256;
 pub const MAX_CACHE_METADATA_BYTES: usize = 256;
 
 /// Content-addressed build cache mapping canonical SHA-256 input fingerprints to verified bytes,
-/// bounded by both total payload bytes and total entry count with LRU eviction.
+/// bounded by both total payload bytes and total entry count with O(log E) LRU eviction.
 pub struct WorkspaceBuildCache {
     inner: BuildArtifactCache,
-    lru_order: VecDeque<BuildFingerprint>,
+    lru_ticks: BTreeMap<BuildFingerprint, u64>,
+    lru_order: BTreeSet<(u64, BuildFingerprint)>,
+    clock: u64,
     max_entries: usize,
     entry_evictions: u64,
 }
@@ -38,7 +40,9 @@ impl WorkspaceBuildCache {
     pub fn with_limits(max_bytes: usize, max_entries: usize) -> Self {
         Self {
             inner: BuildArtifactCache::new(max_bytes),
-            lru_order: VecDeque::new(),
+            lru_ticks: BTreeMap::new(),
+            lru_order: BTreeSet::new(),
+            clock: 0,
             max_entries: max_entries.max(1),
             entry_evictions: 0,
         }
@@ -52,16 +56,52 @@ impl WorkspaceBuildCache {
         BuildFingerprint::compute(inputs)
     }
 
-    fn touch_lru(&mut self, fp: BuildFingerprint) {
-        if let Some(pos) = self.lru_order.iter().position(|existing| *existing == fp) {
-            self.lru_order.remove(pos);
+    #[inline]
+    fn touch_lru_fields(
+        lru_ticks: &mut BTreeMap<BuildFingerprint, u64>,
+        lru_order: &mut BTreeSet<(u64, BuildFingerprint)>,
+        clock: &mut u64,
+        fp: BuildFingerprint,
+    ) {
+        let next_tick = clock.wrapping_add(1);
+        *clock = next_tick;
+        if let Some(old_tick) = lru_ticks.insert(fp, next_tick) {
+            lru_order.remove(&(old_tick, fp));
         }
-        self.lru_order.push_back(fp);
+        lru_order.insert((next_tick, fp));
     }
 
-    fn prune_stale_lru(&mut self) {
-        let inner = &self.inner;
-        self.lru_order.retain(|fp| inner.contains(fp));
+    #[inline]
+    fn remove_lru_fields(
+        lru_ticks: &mut BTreeMap<BuildFingerprint, u64>,
+        lru_order: &mut BTreeSet<(u64, BuildFingerprint)>,
+        fp: &BuildFingerprint,
+    ) {
+        if let Some(tick) = lru_ticks.remove(fp) {
+            lru_order.remove(&(tick, *fp));
+        }
+    }
+
+    #[inline]
+    fn touch_lru(&mut self, fp: BuildFingerprint) {
+        Self::touch_lru_fields(&mut self.lru_ticks, &mut self.lru_order, &mut self.clock, fp);
+    }
+
+    #[inline]
+    fn remove_lru(&mut self, fp: &BuildFingerprint) {
+        Self::remove_lru_fields(&mut self.lru_ticks, &mut self.lru_order, fp);
+    }
+
+    /// Pops front entries already evicted by `inner`'s byte-budget LRU (same LRU order).
+    #[inline]
+    fn drain_byte_evicted_front(&mut self) {
+        while let Some(&(_, oldest)) = self.lru_order.first() {
+            if self.inner.contains(&oldest) {
+                break;
+            }
+            self.lru_order.pop_first();
+            self.lru_ticks.remove(&oldest);
+        }
     }
 
     fn truncate_metadata(raw: String) -> String {
@@ -91,22 +131,26 @@ impl WorkspaceBuildCache {
 
         let mut extra_evictions = 0usize;
         if !self.inner.contains(&fp) {
-            self.prune_stale_lru();
             while self.inner.stats().entry_count >= self.max_entries {
-                let Some(victim) = self.lru_order.pop_front() else {
+                let Some((_, victim)) = self.lru_order.pop_first() else {
                     break;
                 };
+                self.lru_ticks.remove(&victim);
                 if self.inner.remove(&victim).is_some() {
                     extra_evictions += 1;
-                    self.entry_evictions += 1;
+                    self.entry_evictions = self.entry_evictions.saturating_add(1);
                 }
             }
         }
 
         let bounded_meta = Self::truncate_metadata(metadata.into());
         let byte_evictions = self.inner.put(fp, artifact, bounded_meta)?;
-        self.prune_stale_lru();
+        // Touch `fp` BEFORE draining byte-evicted entries so replacing the oldest key
+        // moves it to the back and exposes any second-oldest victim evicted by `inner.put`.
         self.touch_lru(fp);
+        if byte_evictions > 0 {
+            self.drain_byte_evicted_front();
+        }
         Ok(extra_evictions + byte_evictions)
     }
 
@@ -114,13 +158,17 @@ impl WorkspaceBuildCache {
         &mut self,
         fp: &BuildFingerprint,
     ) -> Result<Option<&CachedArtifact>, CacheError> {
-        let hit = self.inner.contains(fp);
-        if hit {
-            self.touch_lru(*fp);
-        }
+        // Borrow `self.inner` disjointly from LRU index fields for single-lookup hits.
         let res = self.inner.get(fp);
-        if res.is_err() {
-            self.lru_order.retain(|existing| existing != fp);
+        match &res {
+            Ok(Some(_)) => Self::touch_lru_fields(
+                &mut self.lru_ticks,
+                &mut self.lru_order,
+                &mut self.clock,
+                *fp,
+            ),
+            Ok(None) => {}
+            Err(_) => Self::remove_lru_fields(&mut self.lru_ticks, &mut self.lru_order, fp),
         }
         res
     }
@@ -130,11 +178,12 @@ impl WorkspaceBuildCache {
     }
 
     pub fn remove(&mut self, fp: &BuildFingerprint) -> Option<CachedArtifact> {
-        self.lru_order.retain(|existing| existing != fp);
+        self.remove_lru(fp);
         self.inner.remove(fp)
     }
 
     pub fn clear(&mut self) {
+        self.lru_ticks.clear();
         self.lru_order.clear();
         self.inner.clear();
     }
