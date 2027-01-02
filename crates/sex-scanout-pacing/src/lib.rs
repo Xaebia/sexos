@@ -170,7 +170,8 @@ impl PlaybackTelemetry {
     }
 
     pub fn total_dropped(&self) -> u64 {
-        self.frames_dropped_late + self.frames_dropped_busy
+        self.frames_dropped_late
+            .saturating_add(self.frames_dropped_busy)
     }
 
     /// Format the canonical `[media.4k60]` telemetry line shared across Qupid,
@@ -200,15 +201,27 @@ impl PlaybackTelemetry {
     }
 }
 
+/// Power-of-2 capacity of the inline zero-alloc 1-second FPS delta ring (>= 360 Hz + headroom).
+const FPS_WINDOW_CAP: usize = 512;
+const FPS_WINDOW_MASK: usize = FPS_WINDOW_CAP - 1;
+
 /// Sub-millisecond monotonic PTS pacer with smooth A/V clock tracking and late-frame policy.
+///
+/// Zero heap allocations in both construction and hot-path updates: maintains an exact
+/// 1-second sliding window of inter-frame deltas in an inline 512-slot ring buffer.
 pub struct FramePacer {
     frame_period_us: i64,
     stream_fps_known: bool,
     panel_refresh_hz: u32,
     panel_period_us: i64,
     last_present_us: Option<i64>,
-    /// Rolling window for measured FPS (microsecond timestamps of presented frames).
-    fps_window: VecDeque<i64>,
+    /// Inline zero-alloc ring of inter-frame deltas (in us, each <= 1_000_000).
+    fps_deltas: [u32; FPS_WINDOW_CAP],
+    fps_head: u16,
+    fps_len: u16,
+    fps_span_us: u64,
+    fps_last_ts: i64,
+    fps_has_last: bool,
     /// Running telemetry counters.
     pub telemetry: PlaybackTelemetry,
 }
@@ -218,8 +231,8 @@ impl FramePacer {
     pub fn new(fps_num: u32, fps_den: u32) -> Self {
         let stream_fps_known = fps_num > 0 && fps_den > 0;
         let frame_period_us = if stream_fps_known {
-            ((1_000_000i64 * i64::from(fps_den)) / i64::from(fps_num))
-                .clamp(MIN_FRAME_PERIOD_US, 100_000)
+            ((1_000_000u128 * u128::from(fps_den)) / u128::from(fps_num))
+                .clamp(MIN_FRAME_PERIOD_US as u128, 100_000u128) as i64
         } else {
             DEFAULT_FRAME_PERIOD_US
         };
@@ -229,7 +242,12 @@ impl FramePacer {
             panel_refresh_hz: 0,
             panel_period_us: DEFAULT_FRAME_PERIOD_US,
             last_present_us: None,
-            fps_window: VecDeque::with_capacity(128),
+            fps_deltas: [0u32; FPS_WINDOW_CAP],
+            fps_head: 0,
+            fps_len: 0,
+            fps_span_us: 0,
+            fps_last_ts: 0,
+            fps_has_last: false,
             telemetry: PlaybackTelemetry::default(),
         }
     }
@@ -273,26 +291,23 @@ impl FramePacer {
     /// Evaluates what to do with the front frame at `due_us` given monotonic media time `now_us`
     /// and optional next queued frame timestamp `next_due_us`.
     ///
-    /// - Early (`due_us > now_us`): returns [`PaceDecision::Wait`].
-    /// - On time or slightly late (`<= 1.5 * frame_period_us`), or no newer frame is ready,
-    ///   or we haven't presented in `MAX_SKIP_GAP_US`: returns [`PaceDecision::Present`].
-    /// - Truly stale (`> 1.5 * frame_period_us` behind AND `next_due_us <= now_us`):
-    ///   returns [`PaceDecision::DropStale`].
+    /// Overflow-free across the entire `i64::MIN..=i64::MAX` timestamp domain.
     pub fn evaluate(&self, now_us: i64, due_us: i64, next_due_us: Option<i64>) -> PaceDecision {
         if due_us > now_us {
             return PaceDecision::Wait {
-                sleep_us: (due_us - now_us) as u64,
+                sleep_us: due_us.abs_diff(now_us),
             };
         }
-        let late_us = now_us - due_us;
+        let late_u64 = now_us.abs_diff(due_us);
+        let late_us = late_u64.min(i64::MAX as u64) as i64;
         // Drop threshold: 1.5 frame periods (25 ms at 60 fps, 50 ms at 30 fps).
-        let drop_threshold_us = self.frame_period_us + self.frame_period_us / 2;
+        let drop_threshold_u64 = (self.frame_period_us + self.frame_period_us / 2) as u64;
         let newer_due = next_due_us.is_some_and(|next| next <= now_us);
         let forced_present = self
             .last_present_us
-            .is_some_and(|last| now_us - last >= MAX_SKIP_GAP_US);
+            .is_some_and(|last| now_us >= last && now_us.abs_diff(last) >= MAX_SKIP_GAP_US as u64);
 
-        if late_us > drop_threshold_us && newer_due && !forced_present {
+        if late_u64 > drop_threshold_u64 && newer_due && !forced_present {
             PaceDecision::DropStale { late_us }
         } else {
             PaceDecision::Present { late_us }
@@ -301,55 +316,556 @@ impl FramePacer {
 
     /// Records a newly decoded frame (and its decode duration if known).
     pub fn record_decoded(&mut self, decode_us: u64) {
-        self.telemetry.frames_decoded += 1;
+        self.telemetry.frames_decoded = self.telemetry.frames_decoded.saturating_add(1);
         self.record_decode_us(decode_us);
     }
 
     /// Records a presented frame at wall-clock `wall_us` with lateness `late_us`.
+    ///
+    /// Performs zero heap allocations, maintains an exact O(1)-amortized 1-second sliding
+    /// window, and handles non-monotonic clock steps and extreme timestamps safely.
+    #[inline]
     pub fn record_present(&mut self, wall_us: i64, late_us: i64) {
         self.last_present_us = Some(wall_us);
         let jitter = late_us.unsigned_abs();
-        self.telemetry.frames_presented += 1;
+        self.telemetry.frames_presented = self.telemetry.frames_presented.saturating_add(1);
         if late_us > LATE_PRESENT_THRESHOLD_US {
-            self.telemetry.frames_late += 1;
+            self.telemetry.frames_late = self.telemetry.frames_late.saturating_add(1);
         }
-        self.telemetry.present_jitter_us_sum += jitter;
+        self.telemetry.present_jitter_us_sum =
+            self.telemetry.present_jitter_us_sum.saturating_add(jitter);
         if jitter > self.telemetry.present_jitter_us_max {
             self.telemetry.present_jitter_us_max = jitter;
         }
-        self.fps_window.push_back(wall_us);
-        while self
-            .fps_window
-            .front()
-            .is_some_and(|&t| wall_us - t > 1_000_000)
-        {
-            self.fps_window.pop_front();
+
+        let dt_u64 = if self.fps_has_last && wall_us >= self.fps_last_ts {
+            wall_us.abs_diff(self.fps_last_ts)
+        } else {
+            u64::MAX
+        };
+        self.fps_has_last = true;
+        self.fps_last_ts = wall_us;
+        if dt_u64 > 1_000_000 {
+            self.fps_head = 0;
+            self.fps_len = 0;
+            self.fps_span_us = 0;
+            return;
         }
-        if self.fps_window.len() >= 2 {
-            let span_us = (wall_us - *self.fps_window.front().unwrap()).max(1) as u64;
-            let intervals = (self.fps_window.len() - 1) as u64;
+
+        let dt = dt_u64 as u32;
+        if (self.fps_len as usize) == FPS_WINDOW_CAP {
+            let old = self.fps_deltas[self.fps_head as usize] as u64;
+            self.fps_span_us = self.fps_span_us.saturating_sub(old);
+            self.fps_head = ((self.fps_head as usize + 1) & FPS_WINDOW_MASK) as u16;
+            self.fps_len -= 1;
+        }
+        let tail = (self.fps_head as usize + self.fps_len as usize) & FPS_WINDOW_MASK;
+        self.fps_deltas[tail] = dt;
+        self.fps_len += 1;
+        self.fps_span_us += dt_u64;
+
+        while self.fps_len > 0 && self.fps_span_us > 1_000_000 {
+            let old = self.fps_deltas[self.fps_head as usize] as u64;
+            self.fps_span_us = self.fps_span_us.saturating_sub(old);
+            self.fps_head = ((self.fps_head as usize + 1) & FPS_WINDOW_MASK) as u16;
+            self.fps_len -= 1;
+        }
+
+        if self.fps_len >= 1 {
+            let span_us = self.fps_span_us.max(1);
+            let intervals = self.fps_len as u64;
+            // intervals <= FPS_WINDOW_CAP (512), so intervals * 100_000_000 <= 5.12e10 << u64::MAX.
             self.telemetry.measured_fps_x100 =
-                ((intervals * 100_000_000) / span_us).min(u32::MAX as u64) as u32;
+                ((intervals * 100_000_000u64) / span_us).min(u32::MAX as u64) as u32;
         }
     }
 
     /// Records a stale frame dropped by the pacer.
     pub fn record_drop_late(&mut self) {
-        self.telemetry.frames_dropped_late += 1;
+        self.telemetry.frames_dropped_late = self.telemetry.frames_dropped_late.saturating_add(1);
     }
 
     /// Records a frame skipped because the display surface was busy.
     pub fn record_drop_busy(&mut self) {
-        self.telemetry.frames_dropped_busy += 1;
+        self.telemetry.frames_dropped_busy = self.telemetry.frames_dropped_busy.saturating_add(1);
     }
 
     /// Records a decode duration sample in microseconds.
     pub fn record_decode_us(&mut self, decode_us: u64) {
-        self.telemetry.decode_samples += 1;
-        self.telemetry.decode_us_sum += decode_us;
+        self.telemetry.decode_samples = self.telemetry.decode_samples.saturating_add(1);
+        self.telemetry.decode_us_sum = self.telemetry.decode_us_sum.saturating_add(decode_us);
         if decode_us > self.telemetry.decode_us_max {
             self.telemetry.decode_us_max = decode_us;
         }
+    }
+}
+
+/// Sliding-window sample capacity for [`JitterWindowStats`] (power of 2, zero heap).
+pub const JITTER_WINDOW_CAP: usize = 64;
+const JITTER_WINDOW_MASK: usize = JITTER_WINDOW_CAP - 1;
+/// Per-sample cap (10 seconds) applied only to the squared-sum accumulator so
+/// `JITTER_WINDOW_CAP * sample^2` is strictly `< u128::MAX` for all inputs.
+pub const MAX_JITTER_VARIANCE_SAMPLE_NS: u64 = 10_000_000_000;
+
+/// Sanitizes an untrusted floating-point refresh rate (`NaN`, `±Inf`, negative, zero,
+/// or out-of-range) into a safe integer Hz in `1..=MAX_REFRESH_HZ` (or `fallback_hz`).
+#[inline]
+pub fn sanitize_refresh_hz_f64(hz: f64, fallback_hz: u32) -> u32 {
+    let fb = fallback_hz.clamp(1, MAX_REFRESH_HZ);
+    if !hz.is_finite() || hz <= 0.0 {
+        return fb;
+    }
+    if hz >= MAX_REFRESH_HZ as f64 {
+        return MAX_REFRESH_HZ;
+    }
+    if hz < 1.0 {
+        return fb;
+    }
+    let rounded = (hz + 0.5) as u32;
+    rounded.clamp(1, MAX_REFRESH_HZ)
+}
+
+/// Converts a floating-point refresh rate in Hz (including fractional broadcast rates like
+/// `59.94` or `119.88` Hz) into an exact nanosecond frame period via overflow-free `u128`.
+///
+/// Rejects `NaN`, `±Inf`, `<= 0.0`, subnormals `< 1.0 Hz`, and rates `> 1_000_000.0 Hz`.
+#[inline]
+pub fn refresh_hz_to_period_ns(hz: f64) -> Option<u64> {
+    if !hz.is_finite() || !(1.0..=1_000_000.0).contains(&hz) {
+        return None;
+    }
+    let mhz = (hz * 1000.0 + 0.5) as u64;
+    if mhz == 0 {
+        return None;
+    }
+    let period_ns = (1_000_000_000_000u128 + (mhz as u128 / 2)) / (mhz as u128);
+    Some(period_ns.max(1).min(u64::MAX as u128) as u64)
+}
+
+/// Variable Refresh Rate (VRR / FreeSync / Adaptive-Sync) panel operating window in Hz and ns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VrrRange {
+    pub min_hz: u32,
+    pub max_hz: u32,
+    pub min_period_ns: u64,
+    pub max_period_ns: u64,
+}
+
+impl VrrRange {
+    /// Constructs a validated VRR range (`1 <= min_hz <= max_hz <= MAX_REFRESH_HZ`).
+    #[inline]
+    pub const fn new(min_hz: u32, max_hz: u32) -> Option<Self> {
+        if min_hz == 0 || max_hz == 0 || min_hz > max_hz {
+            return None;
+        }
+        let max_clamped = if max_hz > MAX_REFRESH_HZ {
+            MAX_REFRESH_HZ
+        } else {
+            max_hz
+        };
+        let min_clamped = if min_hz > max_clamped {
+            max_clamped
+        } else {
+            min_hz
+        };
+        Some(Self {
+            min_hz: min_clamped,
+            max_hz: max_clamped,
+            min_period_ns: 1_000_000_000u64 / (max_clamped as u64),
+            max_period_ns: 1_000_000_000u64 / (min_clamped as u64),
+        })
+    }
+
+    /// Constructs a fixed-refresh range (`min_hz == max_hz`), falling back to 60 Hz on zero.
+    #[inline]
+    pub const fn fixed(hz: u32) -> Self {
+        let clamped = if hz == 0 {
+            60
+        } else if hz > MAX_REFRESH_HZ {
+            MAX_REFRESH_HZ
+        } else {
+            hz
+        };
+        let period = 1_000_000_000u64 / (clamped as u64);
+        Self {
+            min_hz: clamped,
+            max_hz: clamped,
+            min_period_ns: period,
+            max_period_ns: period,
+        }
+    }
+
+    /// Constructs a VRR range from untrusted `f64` refresh rates, rejecting `NaN`/`Inf`/`<= 0`/inverted.
+    #[inline]
+    pub fn from_f64(min_hz: f64, max_hz: f64) -> Option<Self> {
+        if !min_hz.is_finite() || !max_hz.is_finite() || min_hz < 1.0 || max_hz < min_hz {
+            return None;
+        }
+        let min_u = sanitize_refresh_hz_f64(min_hz, 0);
+        let max_u = sanitize_refresh_hz_f64(max_hz, 0);
+        Self::new(min_u, max_u)
+    }
+
+    #[inline]
+    pub const fn is_vrr(&self) -> bool {
+        self.min_hz < self.max_hz
+    }
+
+    /// Clamps a requested frame period into `[min_period_ns, max_period_ns]`.
+    #[inline]
+    pub const fn clamp_period_ns(&self, target_period_ns: u64) -> u64 {
+        if target_period_ns < self.min_period_ns {
+            self.min_period_ns
+        } else if target_period_ns > self.max_period_ns {
+            self.max_period_ns
+        } else {
+            target_period_ns
+        }
+    }
+
+    /// Low Framerate Compensation (LFC): when `target_period_ns > max_period_ns`, chooses an
+    /// integer sub-multiple `target_period_ns / k` (`k >= 2`) inside `[min_period_ns, max_period_ns]`
+    /// to prevent panel VRR flicker without overflow.
+    #[inline]
+    pub const fn lfc_period_ns(&self, target_period_ns: u64) -> u64 {
+        if target_period_ns <= self.max_period_ns {
+            return self.clamp_period_ns(target_period_ns);
+        }
+        if self.max_period_ns == 0 {
+            return self.min_period_ns;
+        }
+        let k_raw = (target_period_ns as u128).div_ceil(self.max_period_ns as u128);
+        let k = if k_raw < 2 { 2 } else { k_raw };
+        let sub = ((target_period_ns as u128) / k) as u64;
+        self.clamp_period_ns(sub)
+    }
+}
+
+/// Zero-allocation O(1) incremental EWMA + 64-sample sliding-window jitter & timing statistics.
+///
+/// Uses fixed-point shift EWMA (`alpha = 1/8`), exact `u128` incremental sum and sum-of-squares
+/// variance, and an inline 64-entry monotonic deque for O(1)-amortized sliding-window maximum.
+#[derive(Clone, Copy, Debug)]
+pub struct JitterWindowStats {
+    ring: [u64; JITTER_WINDOW_CAP],
+    head: u8,
+    len: u8,
+    /// Inline monotonic decreasing deque storing `(seq, value)` pairs for O(1)-amortized window max.
+    max_seq: [u64; JITTER_WINDOW_CAP],
+    max_val: [u64; JITTER_WINDOW_CAP],
+    max_head: u8,
+    max_tail: u8,
+    max_len: u8,
+    samples: u64,
+    ewma_ns: u64,
+    ewma_dev_ns: u64,
+    window_sum_ns: u128,
+    window_sum_sq_ns: u128,
+}
+
+impl Default for JitterWindowStats {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JitterWindowStats {
+    pub const fn new() -> Self {
+        Self {
+            ring: [0u64; JITTER_WINDOW_CAP],
+            head: 0,
+            len: 0,
+            max_seq: [0u64; JITTER_WINDOW_CAP],
+            max_val: [0u64; JITTER_WINDOW_CAP],
+            max_head: 0,
+            max_tail: 0,
+            max_len: 0,
+            samples: 0,
+            ewma_ns: 0,
+            ewma_dev_ns: 0,
+            window_sum_ns: 0,
+            window_sum_sq_ns: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Records one timing or jitter sample in nanoseconds in O(1) amortized time, zero allocs.
+    #[inline]
+    pub fn record(&mut self, sample_ns: u64) {
+        let seq = self.samples;
+        self.samples = self.samples.saturating_add(1);
+
+        // 1. O(1) overflow-free EWMA (alpha = 1/8) and mean absolute deviation (beta = 1/4).
+        if seq == 0 {
+            self.ewma_ns = sample_ns;
+            self.ewma_dev_ns = 0;
+        } else {
+            let err = sample_ns.abs_diff(self.ewma_ns);
+            // ewma = (7 * ewma + sample + 4) / 8 in u128 (never overflows).
+            self.ewma_ns = (((self.ewma_ns as u128) * 7 + (sample_ns as u128) + 4) >> 3) as u64;
+            // dev = (3 * dev + err + 2) / 4 in u128.
+            self.ewma_dev_ns = (((self.ewma_dev_ns as u128) * 3 + (err as u128) + 2) >> 2) as u64;
+        }
+
+        // 2. O(1) incremental sliding-window sum and sum-of-squares.
+        let clamped_new = sample_ns.min(MAX_JITTER_VARIANCE_SAMPLE_NS) as u128;
+        if (self.len as usize) == JITTER_WINDOW_CAP {
+            let old = self.ring[self.head as usize];
+            self.window_sum_ns = self.window_sum_ns.saturating_sub(old as u128);
+            let clamped_old = old.min(MAX_JITTER_VARIANCE_SAMPLE_NS) as u128;
+            self.window_sum_sq_ns = self
+                .window_sum_sq_ns
+                .saturating_sub(clamped_old * clamped_old);
+            self.ring[self.head as usize] = sample_ns;
+            self.head = ((self.head as usize + 1) & JITTER_WINDOW_MASK) as u8;
+        } else {
+            let tail = ((self.head as usize) + (self.len as usize)) & JITTER_WINDOW_MASK;
+            self.ring[tail] = sample_ns;
+            self.len += 1;
+        }
+        self.window_sum_ns += sample_ns as u128;
+        self.window_sum_sq_ns += clamped_new * clamped_new;
+
+        // 3. O(1) amortized monotonic deque for exact sliding-window maximum.
+        // seq increments by 1 per call, so at most one front entry can expire.
+        let expire_before = seq.saturating_sub((JITTER_WINDOW_CAP as u64) - 1);
+        if self.max_len > 0 && self.max_seq[self.max_head as usize] < expire_before {
+            self.max_head = ((self.max_head as usize + 1) & JITTER_WINDOW_MASK) as u8;
+            self.max_len -= 1;
+        }
+        while self.max_len > 0 {
+            let back = (self.max_tail as usize + JITTER_WINDOW_CAP - 1) & JITTER_WINDOW_MASK;
+            if self.max_val[back] <= sample_ns {
+                self.max_tail = back as u8;
+                self.max_len -= 1;
+            } else {
+                break;
+            }
+        }
+        let pos = self.max_tail as usize;
+        self.max_seq[pos] = seq;
+        self.max_val[pos] = sample_ns;
+        self.max_tail = ((pos + 1) & JITTER_WINDOW_MASK) as u8;
+        self.max_len += 1;
+    }
+
+    #[inline]
+    pub const fn sample_count(&self) -> u64 {
+        self.samples
+    }
+
+    #[inline]
+    pub const fn window_len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub const fn ewma_ns(&self) -> u64 {
+        self.ewma_ns
+    }
+
+    #[inline]
+    pub const fn ewma_dev_ns(&self) -> u64 {
+        self.ewma_dev_ns
+    }
+
+    #[inline(always)]
+    const fn div_window_len(val: u128, len: u8) -> u128 {
+        if len == JITTER_WINDOW_CAP as u8 {
+            val >> 6
+        } else if val <= u64::MAX as u128 {
+            ((val as u64) / (len as u64)) as u128
+        } else {
+            val / (len as u128)
+        }
+    }
+
+    #[inline]
+    pub const fn window_mean_ns(&self) -> u64 {
+        if self.len == 0 {
+            0
+        } else {
+            Self::div_window_len(self.window_sum_ns, self.len) as u64
+        }
+    }
+
+    /// Population variance (`E[X^2] - E[X]^2`) over the active sliding window in `ns^2` in O(1).
+    #[inline]
+    pub const fn window_variance_ns2(&self) -> u128 {
+        if self.len <= 1 {
+            return 0;
+        }
+        let mean_sq = Self::div_window_len(self.window_sum_sq_ns, self.len);
+        let mean = Self::div_window_len(self.window_sum_ns, self.len);
+        let clamped_mean = if mean > MAX_JITTER_VARIANCE_SAMPLE_NS as u128 {
+            MAX_JITTER_VARIANCE_SAMPLE_NS as u128
+        } else {
+            mean
+        };
+        mean_sq.saturating_sub(clamped_mean * clamped_mean)
+    }
+
+    #[inline]
+    pub const fn window_max_ns(&self) -> u64 {
+        if self.max_len == 0 {
+            0
+        } else {
+            self.max_val[self.max_head as usize]
+        }
+    }
+}
+
+/// Overflow-free `u64`/`u128` VRR & fixed-Hz scanout deadline / present-time predictor.
+///
+/// Tracks vblank cadence, render duration EWMA/deviation, and present error jitter in O(1)
+/// with zero heap allocations and full protection against `NaN`/`Inf`/zero-Hz/huge timestamps.
+#[derive(Clone, Copy, Debug)]
+pub struct VrrDeadlinePredictor {
+    vrr: VrrRange,
+    last_vblank_ns: Option<u64>,
+    safety_margin_ns: u64,
+    pub render_stats: JitterWindowStats,
+    pub present_jitter: JitterWindowStats,
+}
+
+impl VrrDeadlinePredictor {
+    #[inline]
+    pub const fn new_fixed_hz(hz: u32, safety_margin_ns: u64) -> Self {
+        Self {
+            vrr: VrrRange::fixed(hz),
+            last_vblank_ns: None,
+            safety_margin_ns,
+            render_stats: JitterWindowStats::new(),
+            present_jitter: JitterWindowStats::new(),
+        }
+    }
+
+    #[inline]
+    pub const fn new_vrr(vrr: VrrRange, safety_margin_ns: u64) -> Self {
+        Self {
+            vrr,
+            last_vblank_ns: None,
+            safety_margin_ns,
+            render_stats: JitterWindowStats::new(),
+            present_jitter: JitterWindowStats::new(),
+        }
+    }
+
+    /// Creates a fixed-Hz predictor from an untrusted `f64` refresh rate, hardening against
+    /// `NaN`, `±Inf`, negative, and zero Hz (falling back safely to 60 Hz).
+    #[inline]
+    pub fn from_f64_hz(hz: f64, safety_margin_ns: u64) -> Self {
+        Self::new_fixed_hz(sanitize_refresh_hz_f64(hz, 60), safety_margin_ns)
+    }
+
+    #[inline]
+    pub const fn vrr_range(&self) -> VrrRange {
+        self.vrr
+    }
+
+    #[inline]
+    pub const fn last_vblank_ns(&self) -> Option<u64> {
+        self.last_vblank_ns
+    }
+
+    /// Updates the vblank anchor timestamp and records vblank cadence jitter in O(1).
+    #[inline]
+    pub fn on_vblank(&mut self, vblank_ns: u64) {
+        if let Some(prev) = self.last_vblank_ns {
+            if vblank_ns >= prev {
+                let dt = vblank_ns - prev;
+                let expected = if self.vrr.is_vrr() {
+                    self.vrr.clamp_period_ns(dt)
+                } else {
+                    self.vrr.min_period_ns
+                };
+                self.present_jitter.record(dt.abs_diff(expected));
+            }
+        }
+        self.last_vblank_ns = Some(vblank_ns);
+    }
+
+    /// Records a completed frame's render time and present-target error in O(1).
+    #[inline]
+    pub fn on_frame_complete(&mut self, render_time_ns: u64, present_error_ns: u64) {
+        self.render_stats.record(render_time_ns);
+        self.present_jitter.record(present_error_ns);
+    }
+
+    /// Predicts the next achievable scanout present timestamp in nanoseconds using overflow-free
+    /// `u128` arithmetic (clamped to `u64::MAX` near timestamp wraparound).
+    #[inline]
+    pub const fn predict_next_present_ns(&self, now_ns: u64, desired_period_ns: u64) -> u64 {
+        let base_period = if desired_period_ns == 0 {
+            self.vrr.min_period_ns
+        } else if self.vrr.is_vrr() {
+            self.vrr.lfc_period_ns(desired_period_ns)
+        } else {
+            self.vrr.min_period_ns
+        };
+        let period = if base_period == 0 { 1 } else { base_period };
+
+        let Some(anchor) = self.last_vblank_ns else {
+            let next = (now_ns as u128) + (period as u128);
+            return if next > u64::MAX as u128 {
+                u64::MAX
+            } else {
+                next as u64
+            };
+        };
+
+        if now_ns < anchor {
+            // Clock stepped backwards or now is before the recorded anchor.
+            let next = (now_ns as u128) + (period as u128);
+            return if next > u64::MAX as u128 {
+                u64::MAX
+            } else {
+                next as u64
+            };
+        }
+
+        let elapsed = (now_ns - anchor) as u128;
+        let p = period as u128;
+        let next = if self.vrr.is_vrr() {
+            let min_next = (anchor as u128) + (self.vrr.min_period_ns as u128);
+            let desired_next = (anchor as u128) + p;
+            let soonest = (now_ns as u128) + 1;
+            let cand = if desired_next >= soonest {
+                desired_next
+            } else {
+                soonest
+            };
+            if cand >= min_next { cand } else { min_next }
+        } else {
+            // Snap strictly forward onto the fixed-Hz vblank grid: anchor + k * p > now_ns.
+            let steps = (elapsed / p) + 1;
+            (anchor as u128) + steps * p
+        };
+
+        if next > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            next as u64
+        }
+    }
+
+    /// Predicts the latest render start/submission deadline needed to hit `target_present_ns`,
+    /// incorporating EWMA render time + 2x EWMA deviation + present jitter + safety margin.
+    #[inline]
+    pub const fn predict_render_deadline_ns(&self, target_present_ns: u64) -> u64 {
+        let lead = (self.render_stats.ewma_ns() as u128)
+            + ((self.render_stats.ewma_dev_ns() as u128) << 1)
+            + (self.present_jitter.ewma_dev_ns() as u128)
+            + (self.safety_margin_ns as u128);
+        let lead_u64 = if lead > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            lead as u64
+        };
+        target_present_ns.saturating_sub(lead_u64)
     }
 }
 
@@ -404,7 +920,7 @@ impl SharedPresentGate {
         let within_skip_window = self
             .pacer
             .last_present_us()
-            .is_some_and(|last| wall_us.saturating_sub(last) < MAX_SKIP_GAP_US);
+            .is_some_and(|last| wall_us < last || wall_us.abs_diff(last) < MAX_SKIP_GAP_US as u64);
         if behind && within_skip_window {
             self.pacer.record_drop_late();
             return PresentAction::SkipLate;
@@ -582,18 +1098,25 @@ pub fn nv12_to_pixel_reference(
     }
     let pairs_w = width / 2;
     let pairs_h = height / 2;
+    let usable_w = pairs_w * 2;
     for y in 0..(pairs_h * 2) {
         let uv_y = y / 2;
-        let y_off = y * y_stride;
-        let uv_off = uv_y * uv_stride;
-        let d_off = y * dst_stride;
-        if y_off + pairs_w * 2 > y_plane.len()
-            || uv_off + pairs_w * 2 > uv_plane.len()
-            || d_off + pairs_w * 2 > dst.len()
+        let (Some(y_off), Some(uv_off), Some(d_off)) = (
+            y.checked_mul(y_stride),
+            uv_y.checked_mul(uv_stride),
+            y.checked_mul(dst_stride),
+        ) else {
+            break;
+        };
+        if y_off.checked_add(usable_w).is_none_or(|e| e > y_plane.len())
+            || uv_off
+                .checked_add(usable_w)
+                .is_none_or(|e| e > uv_plane.len())
+            || d_off.checked_add(usable_w).is_none_or(|e| e > dst.len())
         {
             break;
         }
-        for x in 0..(pairs_w * 2) {
+        for x in 0..usable_w {
             let uv_idx = (x / 2) * 2;
             let luma = i32::from(y_plane[y_off + x]);
             let cb = i32::from(uv_plane[uv_off + uv_idx]) - 128;
@@ -633,15 +1156,23 @@ pub fn nv12_to_pixel_fast(
     for by in 0..pairs_h {
         let y0_row = by * 2;
         let y1_row = y0_row + 1;
-        let y0_off = y0_row * y_stride;
-        let y1_off = y1_row * y_stride;
-        let uv_off = by * uv_stride;
-        let d0_off = y0_row * dst_stride;
-        let d1_off = y1_row * dst_stride;
+        let (Some(y0_off), Some(y1_off), Some(uv_off), Some(d0_off), Some(d1_off)) = (
+            y0_row.checked_mul(y_stride),
+            y1_row.checked_mul(y_stride),
+            by.checked_mul(uv_stride),
+            y0_row.checked_mul(dst_stride),
+            y1_row.checked_mul(dst_stride),
+        ) else {
+            break;
+        };
 
-        if y1_off + usable_w > y_plane.len()
-            || uv_off + usable_w > uv_plane.len()
-            || d1_off + usable_w > dst.len()
+        if y1_off
+            .checked_add(usable_w)
+            .is_none_or(|e| e > y_plane.len())
+            || uv_off
+                .checked_add(usable_w)
+                .is_none_or(|e| e > uv_plane.len())
+            || d1_off.checked_add(usable_w).is_none_or(|e| e > dst.len())
         {
             break;
         }
@@ -794,14 +1325,22 @@ pub fn nv12_downscale_2x2_to_pixel(
         return;
     }
     for dy in 0..dst_h {
-        let y0_off = (dy * 2) * y_stride;
-        let y1_off = (dy * 2 + 1) * y_stride;
-        let uv_off = dy * uv_stride;
-        let d_off = dy * dst_stride;
+        let (Some(y0_off), Some(y1_off), Some(uv_off), Some(d_off)) = (
+            (dy * 2).checked_mul(y_stride),
+            (dy * 2 + 1).checked_mul(y_stride),
+            dy.checked_mul(uv_stride),
+            dy.checked_mul(dst_stride),
+        ) else {
+            break;
+        };
 
-        if y1_off + usable_src_w > y_plane.len()
-            || uv_off + usable_src_w > uv_plane.len()
-            || d_off + dst_w > dst.len()
+        if y1_off
+            .checked_add(usable_src_w)
+            .is_none_or(|e| e > y_plane.len())
+            || uv_off
+                .checked_add(usable_src_w)
+                .is_none_or(|e| e > uv_plane.len())
+            || d_off.checked_add(dst_w).is_none_or(|e| e > dst.len())
         {
             break;
         }
@@ -848,37 +1387,47 @@ pub fn yuv420p_to_bgr0_fast(
     }
     let pairs_w = width / 2;
     let pairs_h = height / 2;
+    let usable_w = pairs_w * 2;
     for by in 0..pairs_h {
         let y0_row = by * 2;
         let y1_row = y0_row + 1;
-        let y0_off = y0_row * y_stride;
-        let y1_off = y1_row * y_stride;
-        let u_off = by * u_stride;
-        let v_off = by * v_stride;
-        let d0_off = y0_row * dst_stride;
-        let d1_off = y1_row * dst_stride;
+        let (Some(y0_off), Some(y1_off), Some(u_off), Some(v_off), Some(d0_off), Some(d1_off)) = (
+            y0_row.checked_mul(y_stride),
+            y1_row.checked_mul(y_stride),
+            by.checked_mul(u_stride),
+            by.checked_mul(v_stride),
+            y0_row.checked_mul(dst_stride),
+            y1_row.checked_mul(dst_stride),
+        ) else {
+            break;
+        };
 
-        if y1_off + width > y_plane.len()
-            || u_off + pairs_w > u_plane.len()
-            || v_off + pairs_w > v_plane.len()
-            || d1_off + width > dst.len()
+        if y1_off
+            .checked_add(width)
+            .is_none_or(|e| e > y_plane.len())
+            || u_off
+                .checked_add(pairs_w)
+                .is_none_or(|e| e > u_plane.len())
+            || v_off
+                .checked_add(pairs_w)
+                .is_none_or(|e| e > v_plane.len())
+            || d1_off.checked_add(width).is_none_or(|e| e > dst.len())
         {
             break;
         }
 
-        let y0_slice = &y_plane[y0_off..y0_off + width];
-        let y1_slice = &y_plane[y1_off..y1_off + width];
+        let y0_slice = &y_plane[y0_off..y0_off + usable_w];
+        let y1_slice = &y_plane[y1_off..y1_off + usable_w];
         let u_slice = &u_plane[u_off..u_off + pairs_w];
         let v_slice = &v_plane[v_off..v_off + pairs_w];
 
-        let (d0_part, d1_part) = dst[d0_off..d1_off + width].split_at_mut(dst_stride);
-        let d0_slice = &mut d0_part[..width];
-        let d1_slice = &mut d1_part[..width];
+        let (d0_part, d1_part) = dst[d0_off..d1_off + usable_w].split_at_mut(dst_stride);
+        let d0_slice = &mut d0_part[..usable_w];
+        let d1_slice = &mut d1_part[..usable_w];
 
         for bx in 0..pairs_w {
             let cb = i32::from(u_slice[bx]) - 128;
             let cr = i32::from(v_slice[bx]) - 128;
-
             let r_add = 459 * cr + 128;
             let g_add = -55 * cb - 136 * cr + 128;
             let b_add = 541 * cb + 128;
@@ -908,26 +1457,33 @@ pub fn yuv420p_downscale_2x2_to_bgr0(
 ) {
     let dst_w = src_w / 2;
     let dst_h = src_h / 2;
+    let usable_src_w = dst_w * 2;
     if dst_w == 0 || dst_h == 0 || dst_stride < dst_w {
         return;
     }
     for dy in 0..dst_h {
-        let y0_off = (dy * 2) * y_stride;
-        let y1_off = (dy * 2 + 1) * y_stride;
-        let u_off = dy * u_stride;
-        let v_off = dy * v_stride;
-        let d_off = dy * dst_stride;
+        let (Some(y0_off), Some(y1_off), Some(u_off), Some(v_off), Some(d_off)) = (
+            (dy * 2).checked_mul(y_stride),
+            (dy * 2 + 1).checked_mul(y_stride),
+            dy.checked_mul(u_stride),
+            dy.checked_mul(v_stride),
+            dy.checked_mul(dst_stride),
+        ) else {
+            break;
+        };
 
-        if y1_off + src_w > y_plane.len()
-            || u_off + dst_w > u_plane.len()
-            || v_off + dst_w > v_plane.len()
-            || d_off + dst_w > dst.len()
+        if y1_off
+            .checked_add(src_w)
+            .is_none_or(|e| e > y_plane.len())
+            || u_off.checked_add(dst_w).is_none_or(|e| e > u_plane.len())
+            || v_off.checked_add(dst_w).is_none_or(|e| e > v_plane.len())
+            || d_off.checked_add(dst_w).is_none_or(|e| e > dst.len())
         {
             break;
         }
 
-        let y0 = &y_plane[y0_off..y0_off + src_w];
-        let y1 = &y_plane[y1_off..y1_off + src_w];
+        let y0 = &y_plane[y0_off..y0_off + usable_src_w];
+        let y1 = &y_plane[y1_off..y1_off + usable_src_w];
         let u = &u_plane[u_off..u_off + dst_w];
         let v = &v_plane[v_off..v_off + dst_w];
         let out = &mut dst[d_off..d_off + dst_w];
@@ -963,31 +1519,42 @@ pub fn downscale_2x2_bgr0(
 ) {
     let dst_w = src_w / 2;
     let dst_h = src_h / 2;
-    if dst_w == 0 || dst_h == 0 || src_w.saturating_mul(src_h) > src.len() {
+    if dst_w == 0 || dst_h == 0 || src_w.checked_mul(src_h).is_none_or(|n| n > src.len()) {
         return;
     }
+    let usable_src_w = dst_w * 2;
     for row in 0..dst_h {
-        let s0_off = (row * 2) * src_w;
-        let s1_off = (row * 2 + 1) * src_w;
-        let d_off = (dst_y + row) * dst_stride + dst_x;
-        if d_off + dst_w > dst.len() {
+        let (Some(s0_off), Some(s1_off), Some(d_row_off)) = (
+            (row * 2).checked_mul(src_w),
+            (row * 2 + 1).checked_mul(src_w),
+            dst_y.checked_add(row).and_then(|r| r.checked_mul(dst_stride)),
+        ) else {
+            break;
+        };
+        let Some(d_off) = d_row_off.checked_add(dst_x) else {
+            break;
+        };
+        if d_off.checked_add(dst_w).is_none_or(|e| e > dst.len()) {
             break;
         }
-        let s0 = &src[s0_off..s0_off + dst_w * 2];
-        let s1 = &src[s1_off..s1_off + dst_w * 2];
+        let s0 = &src[s0_off..s0_off + usable_src_w];
+        let s1 = &src[s1_off..s1_off + usable_src_w];
         let out = &mut dst[d_off..d_off + dst_w];
-        for col in 0..dst_w {
-            let x = col * 2;
-            let p00 = s0[x] & 0x00ff_ffff;
-            let p01 = s0[x + 1] & 0x00ff_ffff;
-            let p10 = s1[x] & 0x00ff_ffff;
-            let p11 = s1[x + 1] & 0x00ff_ffff;
-            let top =
-                ((p00 & 0x00fe_fefe) >> 1) + ((p01 & 0x00fe_fefe) >> 1) + (p00 & p01 & 0x0001_0101);
-            let bot =
-                ((p10 & 0x00fe_fefe) >> 1) + ((p11 & 0x00fe_fefe) >> 1) + (p10 & p11 & 0x0001_0101);
-            out[col] =
-                ((top & 0x00fe_fefe) >> 1) + ((bot & 0x00fe_fefe) >> 1) + (top & bot & 0x0001_0101);
+
+        for ((p0, p1), pixel) in s0.chunks_exact(2).zip(s1.chunks_exact(2)).zip(out.iter_mut()) {
+            let p00 = p0[0] & 0x00ff_ffff;
+            let p01 = p0[1] & 0x00ff_ffff;
+            let p10 = p1[0] & 0x00ff_ffff;
+            let p11 = p1[1] & 0x00ff_ffff;
+            let top = ((p00 & 0x00fe_fefe) >> 1)
+                + ((p01 & 0x00fe_fefe) >> 1)
+                + (p00 & p01 & 0x0001_0101);
+            let bot = ((p10 & 0x00fe_fefe) >> 1)
+                + ((p11 & 0x00fe_fefe) >> 1)
+                + (p10 & p11 & 0x0001_0101);
+            *pixel = ((top & 0x00fe_fefe) >> 1)
+                + ((bot & 0x00fe_fefe) >> 1)
+                + (top & bot & 0x0001_0101);
         }
     }
 }
@@ -1008,19 +1575,27 @@ pub fn blit_contained_fast(
 ) {
     if bounds_w == 0
         || bounds_h == 0
-        || bounds_x + bounds_w > dst_stride
-        || bounds_y + bounds_h > dst_h
-        || dst_stride.saturating_mul(dst_h) > dst.len()
+        || bounds_x
+            .checked_add(bounds_w)
+            .is_none_or(|e| e > dst_stride)
+        || bounds_y.checked_add(bounds_h).is_none_or(|e| e > dst_h)
+        || dst_stride.checked_mul(dst_h).is_none_or(|n| n > dst.len())
     {
         return;
     }
-    if src_w == 0 || src_h == 0 || src_w.saturating_mul(src_h) > src.len() {
+    if src_w == 0 || src_h == 0 || src_w.checked_mul(src_h).is_none_or(|n| n > src.len()) {
         fill_rect_raw(dst, dst_stride, bounds_x, bounds_y, bounds_w, bounds_h, 0);
         return;
     }
 
-    let fit_w = bounds_w.min(bounds_h.saturating_mul(src_w) / src_h).max(1);
-    let fit_h = bounds_h.min(bounds_w.saturating_mul(src_h) / src_w).max(1);
+    let fit_w = bounds_w
+        .min((((bounds_h as u128) * (src_w as u128)) / (src_h as u128)).min(usize::MAX as u128)
+            as usize)
+        .max(1);
+    let fit_h = bounds_h
+        .min((((bounds_w as u128) * (src_h as u128)) / (src_w as u128)).min(usize::MAX as u128)
+            as usize)
+        .max(1);
     let x = bounds_x + (bounds_w - fit_w) / 2;
     let y = bounds_y + (bounds_h - fit_h) / 2;
 
@@ -1066,14 +1641,14 @@ pub fn blit_contained_fast(
         return;
     }
 
-    if fit_w * 2 == src_w && fit_h * 2 == src_h {
+    if fit_w.checked_mul(2) == Some(src_w) && fit_h.checked_mul(2) == Some(src_h) {
         downscale_2x2_bgr0(src, src_w, src_h, dst, dst_stride, x, y);
         return;
     }
 
-    let x_step = (((src_w as u64) << 16) / fit_w as u64) as u32;
-    let y_step = (((src_h as u64) << 16) / fit_h as u64) as u32;
-    let mut sy_acc: u32 = 0;
+    let x_step = (((src_w as u128) << 16) / fit_w as u128) as u64;
+    let y_step = (((src_h as u128) << 16) / fit_h as u128) as u64;
+    let mut sy_acc: u64 = 0;
     let max_sx = src_w - 1;
     let max_sy = src_h - 1;
 
@@ -1084,7 +1659,7 @@ pub fn blit_contained_fast(
         let d_off = (y + row) * dst_stride + x;
         let dst_row = &mut dst[d_off..d_off + fit_w];
 
-        let mut sx_acc: u32 = 0;
+        let mut sx_acc: u64 = 0;
         for pixel in dst_row.iter_mut() {
             let sx = ((sx_acc >> 16) as usize).min(max_sx);
             sx_acc = sx_acc.wrapping_add(x_step);
