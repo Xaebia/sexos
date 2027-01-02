@@ -2,33 +2,74 @@
 //! Typed forms of the attributes WebRTC reads and writes. Each one parses from the text
 //! after `a=name:` and writes the same text back.
 
-use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write;
 
+use crate::{
+    has_line_ctrl, has_token_bad, parse_pt, parse_u16, parse_u32, parse_u64, push_safe_str,
+    push_u16, push_u32, push_u64, push_u8, trim_ascii_ws,
+};
+
+#[inline]
 fn no_ctrl(s: &str) -> bool {
-    !s.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+    !has_line_ctrl(s)
 }
+
+#[inline]
 fn is_token(s: &str) -> bool {
-    !s.is_empty() && !s.bytes().any(|b| b == 0 || b.is_ascii_whitespace())
+    !has_token_bad(s)
 }
-fn strip_ctrl(s: &str) -> String {
-    if no_ctrl(s) {
-        return s.into();
+
+#[inline]
+fn safe_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_safe_str(&mut out, s);
+    out
+}
+
+#[inline]
+fn join_rest_words<'a>(mut w: impl Iterator<Item = &'a str>) -> Option<String> {
+    let first = w.next()?;
+    let Some(second) = w.next() else {
+        return Some(String::from(first));
+    };
+    let mut out = String::with_capacity(first.len() + 1 + second.len() + 16);
+    out.push_str(first);
+    out.push(' ');
+    out.push_str(second);
+    for word in w {
+        out.push(' ');
+        out.push_str(word);
     }
-    s.chars().filter(|&c| c != '\0' && c != '\r' && c != '\n').collect()
+    Some(out)
 }
-fn parse_uint<T: core::str::FromStr>(s: &str) -> Option<T> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+
+#[inline]
+fn fast_ascii_lower(s: &str) -> String {
+    if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return String::from(s);
     }
-    s.parse().ok()
+    s.to_ascii_lowercase()
 }
-fn parse_pt(s: &str) -> Option<u8> {
-    let pt: u8 = parse_uint(s)?;
-    (pt <= 127).then_some(pt)
-}
+
+/// 256-entry ASCII hex nibble LUT (`0..=15` for valid hex digits, `0xFF` otherwise).
+const HEX_LUT: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 10 {
+        t[b'0' as usize + i] = i as u8;
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 6 {
+        t[b'a' as usize + j] = (10 + j) as u8;
+        t[b'A' as usize + j] = (10 + j) as u8;
+        j += 1;
+    }
+    t
+};
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
 /// An attribute with a typed value.
 pub trait Attr: Sized {
@@ -49,10 +90,10 @@ macro_rules! text_attr {
             fn parse(v: Option<&str>) -> Option<Self> {
                 let raw = v?;
                 if !no_ctrl(raw) { return None; }
-                let trimmed = raw.trim();
-                (is_token(trimmed) && trimmed.len() <= $max_len).then(|| $t(trimmed.into()))
+                let trimmed = trim_ascii_ws(raw);
+                (is_token(trimmed) && trimmed.len() <= $max_len).then(|| $t(String::from(trimmed)))
             }
-            fn value(&self) -> Option<String> { Some(self.0.clone()) }
+            fn value(&self) -> Option<String> { Some(safe_string(&self.0)) }
         }
     };
 }
@@ -64,7 +105,7 @@ text_attr!(/// `a=ice-pwd:` (RFC 8839 §5.4 caps at 256 characters).
     IcePwd, "ice-pwd", 256);
 
 macro_rules! num_attr {
-    ($(#[$m:meta])* $t:ident, $ty:ty, $name:literal) => {
+    ($(#[$m:meta])* $t:ident, $ty:ty, $parse_fn:ident, $push_fn:ident, $name:literal) => {
         $(#[$m])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub struct $t(pub $ty);
@@ -73,26 +114,38 @@ macro_rules! num_attr {
             fn parse(v: Option<&str>) -> Option<Self> {
                 let raw = v?;
                 if !no_ctrl(raw) { return None; }
-                parse_uint(raw.trim()).map($t)
+                $parse_fn(trim_ascii_ws(raw)).map($t)
             }
-            fn value(&self) -> Option<String> { Some(self.0.to_string()) }
+            fn value(&self) -> Option<String> {
+                let mut s = String::with_capacity(20);
+                $push_fn(&mut s, self.0);
+                Some(s)
+            }
         }
     };
 }
 num_attr!(/// `a=sctp-port:5000`.
-    SctpPort, u16, "sctp-port");
+    SctpPort, u16, parse_u16, push_u16, "sctp-port");
 num_attr!(/// `a=max-message-size:262144`.
-    MaxMessageSize, u64, "max-message-size");
+    MaxMessageSize, u64, parse_u64, push_u64, "max-message-size");
 num_attr!(/// `a=ptime:20`.
-    Ptime, u32, "ptime");
+    Ptime, u32, parse_u32, push_u32, "ptime");
 num_attr!(/// `a=maxptime:120`.
-    MaxPtime, u32, "maxptime");
+    MaxPtime, u32, parse_u32, push_u32, "maxptime");
 
-fn checked_words(v: Option<&str>) -> Option<impl Iterator<Item = &str>> {
+#[inline]
+fn checked_words(v: Option<&str>) -> Option<core::str::SplitAsciiWhitespace<'_>> {
     let raw = v?;
     if !no_ctrl(raw) { return None; }
     Some(raw.split_ascii_whitespace())
 }
+
+/// Maximum tokens parsed in list-valued attributes (`ice-options`, `group`, `msid-semantic`, `ssrc-group`).
+const MAX_LIST_TOKENS: usize = 128;
+/// Maximum simulcast streams per direction (`send` or `recv`).
+const MAX_SIMULCAST_STREAMS: usize = 64;
+/// Maximum alternative RIDs per simulcast stream.
+const MAX_SIMULCAST_ALTS: usize = 16;
 
 /// `a=ice-options:trickle renomination`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,8 +153,23 @@ pub struct IceOptions(pub Vec<String>);
 impl IceOptions { pub fn trickle(&self) -> bool { self.0.iter().any(|o| o == "trickle") } }
 impl Attr for IceOptions {
     const NAME: &'static str = "ice-options";
-    fn parse(v: Option<&str>) -> Option<Self> { Some(IceOptions(checked_words(v)?.map(Into::into).collect())) }
-    fn value(&self) -> Option<String> { Some(self.0.join(" ")) }
+    fn parse(v: Option<&str>) -> Option<Self> {
+        let mut opts = Vec::new();
+        for tok in checked_words(v)? {
+            if opts.len() >= MAX_LIST_TOKENS { return None; }
+            opts.push(String::from(tok));
+        }
+        Some(IceOptions(opts))
+    }
+    fn value(&self) -> Option<String> {
+        let cap: usize = self.0.iter().map(|s| s.len() + 1).sum();
+        let mut s = String::with_capacity(cap);
+        for (i, o) in self.0.iter().enumerate() {
+            if i > 0 { s.push(' '); }
+            push_safe_str(&mut s, o);
+        }
+        Some(s)
+    }
 }
 
 /// `a=group:BUNDLE 0 1 2`.
@@ -111,11 +179,19 @@ impl Attr for Group {
     const NAME: &'static str = "group";
     fn parse(v: Option<&str>) -> Option<Self> {
         let mut w = checked_words(v)?;
-        Some(Group { semantics: w.next()?.into(), mids: w.map(Into::into).collect() })
+        let semantics = String::from(w.next()?);
+        let mut mids = Vec::new();
+        for tok in w {
+            if mids.len() >= MAX_LIST_TOKENS { return None; }
+            mids.push(String::from(tok));
+        }
+        Some(Group { semantics, mids })
     }
     fn value(&self) -> Option<String> {
-        let mut s = self.semantics.clone();
-        for m in &self.mids { s.push(' '); s.push_str(m); }
+        let cap = self.semantics.len() + self.mids.iter().map(|m| m.len() + 1).sum::<usize>();
+        let mut s = String::with_capacity(cap);
+        push_safe_str(&mut s, &self.semantics);
+        for m in &self.mids { s.push(' '); push_safe_str(&mut s, m); }
         Some(s)
     }
 }
@@ -127,11 +203,20 @@ impl Attr for MsidSemantic {
     const NAME: &'static str = "msid-semantic";
     fn parse(v: Option<&str>) -> Option<Self> {
         let mut w = checked_words(v)?;
-        Some(MsidSemantic { semantics: w.next()?.into(), ids: w.map(Into::into).collect() })
+        let semantics = String::from(w.next()?);
+        let mut ids = Vec::new();
+        for tok in w {
+            if ids.len() >= MAX_LIST_TOKENS { return None; }
+            ids.push(String::from(tok));
+        }
+        Some(MsidSemantic { semantics, ids })
     }
     fn value(&self) -> Option<String> {
-        let mut s = format!(" {}", self.semantics);
-        for m in &self.ids { s.push(' '); s.push_str(m); }
+        let cap = 1 + self.semantics.len() + self.ids.iter().map(|m| m.len() + 1).sum::<usize>();
+        let mut s = String::with_capacity(cap);
+        s.push(' ');
+        push_safe_str(&mut s, &self.semantics);
+        for m in &self.ids { s.push(' '); push_safe_str(&mut s, m); }
         Some(s)
     }
 }
@@ -143,17 +228,19 @@ impl Attr for Fingerprint {
     const NAME: &'static str = "fingerprint";
     fn parse(v: Option<&str>) -> Option<Self> {
         let mut w = checked_words(v)?;
-        let algorithm = w.next()?.to_ascii_lowercase();
+        let alg_raw = w.next()?;
         let hex = w.next()?;
         if w.next().is_some() { return None; }
-        let mut bytes = Vec::new();
-        for pair in hex.split(':') {
-            if pair.len() != 2 || !pair.bytes().all(|b| b.is_ascii_hexdigit()) || bytes.len() >= 64 {
-                return None;
-            }
-            bytes.push(u8::from_str_radix(pair, 16).ok()?);
+
+        let hb = hex.as_bytes();
+        if hb.len() < 2 || (hb.len() + 1) % 3 != 0 {
+            return None;
         }
-        if bytes.is_empty() { return None; }
+        let n = (hb.len() + 1) / 3;
+        if n > 64 {
+            return None;
+        }
+        let algorithm = fast_ascii_lower(alg_raw);
         let expected_len = match algorithm.as_str() {
             "sha-1" => Some(20),
             "sha-256" => Some(32),
@@ -162,15 +249,51 @@ impl Attr for Fingerprint {
             _ => None,
         };
         if let Some(len) = expected_len {
-            if bytes.len() != len { return None; }
+            if n != len { return None; }
+        }
+
+        let mut bytes = Vec::with_capacity(n);
+        let mut i = 0;
+        while i < hb.len() {
+            let hi = HEX_LUT[hb[i] as usize];
+            let lo = HEX_LUT[hb[i + 1] as usize];
+            if (hi | lo) >= 16 {
+                return None;
+            }
+            if i + 2 < hb.len() && hb[i + 2] != b':' {
+                return None;
+            }
+            bytes.push((hi << 4) | lo);
+            i += 3;
         }
         Some(Fingerprint { algorithm, bytes })
     }
     fn value(&self) -> Option<String> {
-        let mut s = format!("{} ", self.algorithm);
-        for (i, b) in self.bytes.iter().enumerate() {
-            if i > 0 { s.push(':'); }
-            let _ = write!(s, "{:02X}", b);
+        let hex_len = if self.bytes.is_empty() { 0 } else { self.bytes.len() * 3 - 1 };
+        let mut s = String::with_capacity(self.algorithm.len() + 1 + hex_len);
+        push_safe_str(&mut s, &self.algorithm);
+        s.push(' ');
+        if self.bytes.len() <= 64 {
+            let mut buf = [0u8; 192];
+            let mut p = 0;
+            for (i, &b) in self.bytes.iter().enumerate() {
+                if i > 0 {
+                    buf[p] = b':';
+                    p += 1;
+                }
+                buf[p] = HEX_UPPER[(b >> 4) as usize];
+                buf[p + 1] = HEX_UPPER[(b & 0x0F) as usize];
+                p += 2;
+            }
+            if let Ok(hex) = core::str::from_utf8(&buf[..p]) {
+                s.push_str(hex);
+            }
+        } else {
+            for (i, &b) in self.bytes.iter().enumerate() {
+                if i > 0 { s.push(':'); }
+                s.push(HEX_UPPER[(b >> 4) as usize] as char);
+                s.push(HEX_UPPER[(b & 0x0F) as usize] as char);
+            }
         }
         Some(s)
     }
@@ -184,10 +307,21 @@ impl Attr for Setup {
     fn parse(v: Option<&str>) -> Option<Self> {
         let raw = v?;
         if !no_ctrl(raw) { return None; }
-        Some(match raw.trim() { "active" => Setup::Active, "passive" => Setup::Passive, "actpass" => Setup::Actpass, "holdconn" => Setup::Holdconn, _ => return None })
+        Some(match trim_ascii_ws(raw) {
+            "active" => Setup::Active,
+            "passive" => Setup::Passive,
+            "actpass" => Setup::Actpass,
+            "holdconn" => Setup::Holdconn,
+            _ => return None,
+        })
     }
     fn value(&self) -> Option<String> {
-        Some(match self { Setup::Active => "active", Setup::Passive => "passive", Setup::Actpass => "actpass", Setup::Holdconn => "holdconn" }.into())
+        Some(String::from(match self {
+            Setup::Active => "active",
+            Setup::Passive => "passive",
+            Setup::Actpass => "actpass",
+            Setup::Holdconn => "holdconn",
+        }))
     }
 }
 
@@ -195,11 +329,27 @@ impl Attr for Setup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction { SendRecv, SendOnly, RecvOnly, Inactive }
 impl Direction {
+    #[inline]
     pub fn from_name(n: &str) -> Option<Self> {
-        Some(match n { "sendrecv" => Direction::SendRecv, "sendonly" => Direction::SendOnly, "recvonly" => Direction::RecvOnly, "inactive" => Direction::Inactive, _ => return None })
+        let b = n.as_bytes();
+        if b.len() != 8 {
+            return None;
+        }
+        Some(match b {
+            b"sendrecv" => Direction::SendRecv,
+            b"sendonly" => Direction::SendOnly,
+            b"recvonly" => Direction::RecvOnly,
+            b"inactive" => Direction::Inactive,
+            _ => return None,
+        })
     }
     pub fn as_str(self) -> &'static str {
-        match self { Direction::SendRecv => "sendrecv", Direction::SendOnly => "sendonly", Direction::RecvOnly => "recvonly", Direction::Inactive => "inactive" }
+        match self {
+            Direction::SendRecv => "sendrecv",
+            Direction::SendOnly => "sendonly",
+            Direction::RecvOnly => "recvonly",
+            Direction::Inactive => "inactive",
+        }
     }
     /// The direction an answer takes to this offered one.
     pub fn reverse(self) -> Self {
@@ -209,34 +359,56 @@ impl Direction {
     pub fn receives(self) -> bool { matches!(self, Direction::SendRecv | Direction::RecvOnly) }
 }
 
+#[inline]
+pub(crate) fn parse_leading_pt(raw: &str) -> Option<(u8, &str)> {
+    let trimmed = trim_ascii_ws(raw);
+    let (pt_s, rest) = trimmed.split_once(' ')?;
+    let pt = parse_pt(pt_s)?;
+    Some((pt, rest))
+}
+
 /// `a=rtpmap:111 opus/48000/2`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rtpmap { pub pt: u8, pub encoding: String, pub clock: u32, pub channels: Option<u16> }
+impl Rtpmap {
+    #[inline]
+    pub(crate) fn parse_after_pt(pt: u8, rest: &str) -> Option<Self> {
+        if !no_ctrl(rest) { return None; }
+        let rest = trim_ascii_ws(rest);
+        let (encoding, after_enc) = rest.split_once('/')?;
+        if !is_token(encoding) { return None; }
+        let (clock_s, channels) = match after_enc.split_once('/') {
+            Some((clk, ch_s)) => {
+                if ch_s.contains('/') { return None; }
+                let ch = parse_u16(ch_s)?;
+                if ch == 0 { return None; }
+                (clk, Some(ch))
+            }
+            None => (after_enc, None),
+        };
+        let clock = parse_u32(clock_s)?;
+        if clock == 0 { return None; }
+        Some(Rtpmap { pt, encoding: String::from(encoding), clock, channels })
+    }
+}
 impl Attr for Rtpmap {
     const NAME: &'static str = "rtpmap";
     fn parse(v: Option<&str>) -> Option<Self> {
         let raw = v?;
-        if !no_ctrl(raw) { return None; }
-        let (pt, rest) = raw.trim().split_once(' ')?;
-        let mut p = rest.trim().split('/');
-        let encoding = p.next()?;
-        if !is_token(encoding) { return None; }
-        let clock: u32 = parse_uint(p.next()?)?;
-        if clock == 0 { return None; }
-        let channels = match p.next() {
-            Some(c) => {
-                let ch: u16 = parse_uint(c)?;
-                if ch == 0 { return None; }
-                Some(ch)
-            }
-            None => None,
-        };
-        if p.next().is_some() { return None; }
-        Some(Rtpmap { pt: parse_pt(pt)?, encoding: encoding.into(), clock, channels })
+        let (pt, rest) = parse_leading_pt(raw)?;
+        Self::parse_after_pt(pt, rest)
     }
     fn value(&self) -> Option<String> {
-        let mut s = format!("{} {}/{}", self.pt, self.encoding, self.clock);
-        if let Some(c) = self.channels { let _ = write!(s, "/{}", c); }
+        let mut s = String::with_capacity(self.encoding.len() + 20);
+        push_u8(&mut s, self.pt);
+        s.push(' ');
+        push_safe_str(&mut s, &self.encoding);
+        s.push('/');
+        push_u32(&mut s, self.clock);
+        if let Some(c) = self.channels {
+            s.push('/');
+            push_u16(&mut s, c);
+        }
         Some(s)
     }
 }
@@ -247,37 +419,74 @@ pub struct Fmtp { pub pt: u8, pub params: String }
 impl Fmtp {
     /// The `key=value` pairs; a part with no `=` comes back with an empty value.
     pub fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.params.split(';').map(str::trim).filter(|p| !p.is_empty()).map(|p| p.split_once('=').unwrap_or((p, "")))
+        self.params.split(';').map(trim_ascii_ws).filter(|p| !p.is_empty()).map(|p| p.split_once('=').unwrap_or((p, "")))
     }
-    pub fn param(&self, key: &str) -> Option<&str> { self.pairs().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v) }
+    pub fn param(&self, key: &str) -> Option<&str> {
+        self.pairs().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v)
+    }
 }
 impl Attr for Fmtp {
     const NAME: &'static str = "fmtp";
     fn parse(v: Option<&str>) -> Option<Self> {
         let raw = v?;
         if !no_ctrl(raw) { return None; }
-        let (pt, rest) = raw.trim().split_once(' ')?;
-        Some(Fmtp { pt: parse_pt(pt)?, params: rest.trim().into() })
+        let (pt, rest) = trim_ascii_ws(raw).split_once(' ')?;
+        Some(Fmtp { pt: parse_pt(pt)?, params: String::from(trim_ascii_ws(rest)) })
     }
-    fn value(&self) -> Option<String> { Some(format!("{} {}", self.pt, self.params)) }
+    fn value(&self) -> Option<String> {
+        let mut s = String::with_capacity(self.params.len() + 4);
+        push_u8(&mut s, self.pt);
+        s.push(' ');
+        push_safe_str(&mut s, &self.params);
+        Some(s)
+    }
 }
 
 /// `a=rtcp-fb:96 nack pli`; `pt` None for `*`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RtcpFb { pub pt: Option<u8>, pub kind: String, pub param: Option<String> }
+impl RtcpFb {
+    #[inline]
+    pub(crate) fn parse_for_pt_table(raw: &str, pt_slot: &[u8; 128]) -> Option<Self> {
+        if !no_ctrl(raw) { return None; }
+        let mut w = raw.split_ascii_whitespace();
+        let pt = match w.next()? {
+            "*" => None,
+            p => {
+                let p = parse_pt(p)?;
+                if pt_slot[p as usize] == 0xFF {
+                    return None;
+                }
+                Some(p)
+            }
+        };
+        let kind = String::from(w.next()?);
+        let param = join_rest_words(w);
+        Some(RtcpFb { pt, kind, param })
+    }
+}
 impl Attr for RtcpFb {
     const NAME: &'static str = "rtcp-fb";
     fn parse(v: Option<&str>) -> Option<Self> {
         let mut w = checked_words(v)?;
         let pt = match w.next()? { "*" => None, p => Some(parse_pt(p)?) };
-        let kind = w.next()?.into();
-        let rest: Vec<&str> = w.collect();
-        Some(RtcpFb { pt, kind, param: if rest.is_empty() { None } else { Some(rest.join(" ")) } })
+        let kind = String::from(w.next()?);
+        let param = join_rest_words(w);
+        Some(RtcpFb { pt, kind, param })
     }
     fn value(&self) -> Option<String> {
-        let mut s = match self.pt { Some(p) => p.to_string(), None => "*".into() };
-        s.push(' '); s.push_str(&self.kind);
-        if let Some(p) = &self.param { s.push(' '); s.push_str(p); }
+        let cap = 4 + self.kind.len() + self.param.as_ref().map_or(0, |p| p.len() + 1);
+        let mut s = String::with_capacity(cap);
+        match self.pt {
+            Some(p) => push_u8(&mut s, p),
+            None => s.push('*'),
+        }
+        s.push(' ');
+        push_safe_str(&mut s, &self.kind);
+        if let Some(p) = &self.param {
+            s.push(' ');
+            push_safe_str(&mut s, p);
+        }
         Some(s)
     }
 }
@@ -290,18 +499,30 @@ impl Attr for Extmap {
     fn parse(v: Option<&str>) -> Option<Self> {
         let mut w = checked_words(v)?;
         let head = w.next()?;
-        let (id, direction) = match head.split_once('/') { Some((i, d)) => (i, Some(Direction::from_name(d)?)), None => (head, None) };
-        let id: u16 = parse_uint(id)?;
+        let (id_s, direction) = match head.split_once('/') {
+            Some((i, d)) => (i, Some(Direction::from_name(d)?)),
+            None => (head, None),
+        };
+        let id = parse_u16(id_s)?;
         if id == 0 || id > 255 { return None; }
-        let uri = w.next()?.into();
-        let rest: Vec<&str> = w.collect();
-        Some(Extmap { id, direction, uri, attributes: if rest.is_empty() { None } else { Some(rest.join(" ")) } })
+        let uri = String::from(w.next()?);
+        let attributes = join_rest_words(w);
+        Some(Extmap { id, direction, uri, attributes })
     }
     fn value(&self) -> Option<String> {
-        let mut s = self.id.to_string();
-        if let Some(d) = self.direction { s.push('/'); s.push_str(d.as_str()); }
-        s.push(' '); s.push_str(&self.uri);
-        if let Some(a) = &self.attributes { s.push(' '); s.push_str(a); }
+        let cap = 16 + self.uri.len() + self.attributes.as_ref().map_or(0, |a| a.len() + 1);
+        let mut s = String::with_capacity(cap);
+        push_u16(&mut s, self.id);
+        if let Some(d) = self.direction {
+            s.push('/');
+            s.push_str(d.as_str());
+        }
+        s.push(' ');
+        push_safe_str(&mut s, &self.uri);
+        if let Some(a) = &self.attributes {
+            s.push(' ');
+            push_safe_str(&mut s, a);
+        }
         Some(s)
     }
 }
@@ -314,14 +535,27 @@ impl Attr for Ssrc {
     fn parse(v: Option<&str>) -> Option<Self> {
         let raw = v?;
         if !no_ctrl(raw) { return None; }
-        let (id, rest) = raw.trim().split_once(' ')?;
-        let rest = rest.trim_start();
-        let (attribute, value) = match rest.split_once(':') { Some((a, b)) => (a, Some(b)), None => (rest, None) };
+        let (id, rest) = trim_ascii_ws(raw).split_once(' ')?;
+        let ssrc = parse_u32(id)?;
+        let rest = trim_ascii_ws(rest);
+        let (attribute, value) = match rest.split_once(':') {
+            Some((a, b)) => (a, Some(b)),
+            None => (rest, None),
+        };
         if !is_token(attribute) { return None; }
-        Some(Ssrc { ssrc: parse_uint(id)?, attribute: attribute.into(), value: value.map(Into::into) })
+        Some(Ssrc { ssrc, attribute: String::from(attribute), value: value.map(String::from) })
     }
     fn value(&self) -> Option<String> {
-        Some(match &self.value { Some(v) => format!("{} {}:{}", self.ssrc, self.attribute, v), None => format!("{} {}", self.ssrc, self.attribute) })
+        let cap = 12 + self.attribute.len() + self.value.as_ref().map_or(0, |v| v.len() + 1);
+        let mut s = String::with_capacity(cap);
+        push_u32(&mut s, self.ssrc);
+        s.push(' ');
+        push_safe_str(&mut s, &self.attribute);
+        if let Some(v) = &self.value {
+            s.push(':');
+            push_safe_str(&mut s, v);
+        }
+        Some(s)
     }
 }
 
@@ -332,14 +566,22 @@ impl Attr for SsrcGroup {
     const NAME: &'static str = "ssrc-group";
     fn parse(v: Option<&str>) -> Option<Self> {
         let mut w = checked_words(v)?;
-        let semantics = w.next()?.into();
-        let ssrcs = w.map(parse_uint).collect::<Option<Vec<u32>>>()?;
+        let semantics = String::from(w.next()?);
+        let mut ssrcs = Vec::with_capacity(4);
+        for tok in w {
+            if ssrcs.len() >= MAX_LIST_TOKENS { return None; }
+            ssrcs.push(parse_u32(tok)?);
+        }
         if ssrcs.is_empty() { return None; }
         Some(SsrcGroup { semantics, ssrcs })
     }
     fn value(&self) -> Option<String> {
-        let mut s = self.semantics.clone();
-        for x in &self.ssrcs { let _ = write!(s, " {}", x); }
+        let mut s = String::with_capacity(self.semantics.len() + self.ssrcs.len() * 11);
+        push_safe_str(&mut s, &self.semantics);
+        for &x in &self.ssrcs {
+            s.push(' ');
+            push_u32(&mut s, x);
+        }
         Some(s)
     }
 }
@@ -351,13 +593,20 @@ impl Attr for Msid {
     const NAME: &'static str = "msid";
     fn parse(v: Option<&str>) -> Option<Self> {
         let mut w = checked_words(v)?;
-        let stream = w.next()?.into();
-        let track = w.next().map(Into::into);
+        let stream = String::from(w.next()?);
+        let track = w.next().map(String::from);
         if w.next().is_some() { return None; }
         Some(Msid { stream, track })
     }
     fn value(&self) -> Option<String> {
-        Some(match &self.track { Some(t) => format!("{} {}", self.stream, t), None => self.stream.clone() })
+        let cap = self.stream.len() + self.track.as_ref().map_or(0, |t| t.len() + 1);
+        let mut s = String::with_capacity(cap);
+        push_safe_str(&mut s, &self.stream);
+        if let Some(t) = &self.track {
+            s.push(' ');
+            push_safe_str(&mut s, t);
+        }
+        Some(s)
     }
 }
 
@@ -368,13 +617,32 @@ pub struct SimulcastId { pub rid: String, pub paused: bool }
 /// `a=simulcast:send h;m;l recv r` (RFC 8853). Each stream lists its alternatives.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Simulcast { pub send: Vec<Vec<SimulcastId>>, pub recv: Vec<Vec<SimulcastId>> }
-fn streams(s: &str) -> Vec<Vec<SimulcastId>> {
+fn streams(s: &str) -> Option<Vec<Vec<SimulcastId>>> {
     // Older Firefox wrote `send rid=h;m;l`.
     let s = s.strip_prefix("rid=").unwrap_or(s);
-    s.split(';').map(|alt| alt.split(',').map(|r| match r.strip_prefix('~') {
-        Some(r) => SimulcastId { rid: r.into(), paused: true },
-        None => SimulcastId { rid: r.into(), paused: false },
-    }).collect()).collect()
+    if s.is_empty() { return None; }
+    let mut out = Vec::new();
+    for alt in s.split(';') {
+        if out.len() >= MAX_SIMULCAST_STREAMS || alt.is_empty() {
+            return None;
+        }
+        let mut group = Vec::new();
+        for r in alt.split(',') {
+            if group.len() >= MAX_SIMULCAST_ALTS {
+                return None;
+            }
+            let (rid, paused) = match r.strip_prefix('~') {
+                Some(r) => (r, true),
+                None => (r, false),
+            };
+            if rid.is_empty() {
+                return None;
+            }
+            group.push(SimulcastId { rid: String::from(rid), paused });
+        }
+        out.push(group);
+    }
+    Some(out)
 }
 fn write_streams(out: &mut String, v: &[Vec<SimulcastId>]) {
     for (i, alt) in v.iter().enumerate() {
@@ -382,7 +650,7 @@ fn write_streams(out: &mut String, v: &[Vec<SimulcastId>]) {
         for (j, r) in alt.iter().enumerate() {
             if j > 0 { out.push(','); }
             if r.paused { out.push('~'); }
-            out.push_str(&r.rid);
+            push_safe_str(out, &r.rid);
         }
     }
 }
@@ -392,13 +660,23 @@ impl Attr for Simulcast {
         let mut s = Simulcast::default();
         let mut w = checked_words(v)?;
         while let Some(dir) = w.next() {
-            let list = streams(w.next()?);
-            match dir { "send" => s.send = list, "recv" => s.recv = list, _ => return None }
+            let list = streams(w.next()?)?;
+            match dir {
+                "send" => {
+                    if !s.send.is_empty() { return None; }
+                    s.send = list;
+                }
+                "recv" => {
+                    if !s.recv.is_empty() { return None; }
+                    s.recv = list;
+                }
+                _ => return None,
+            }
         }
         if s.send.is_empty() && s.recv.is_empty() { None } else { Some(s) }
     }
     fn value(&self) -> Option<String> {
-        let mut s = String::new();
+        let mut s = String::with_capacity(32);
         if !self.send.is_empty() { s.push_str("send "); write_streams(&mut s, &self.send); }
         if !self.recv.is_empty() {
             if !s.is_empty() { s.push(' '); }
@@ -424,15 +702,21 @@ impl Attr for Rid {
     const NAME: &'static str = "rid";
     fn parse(v: Option<&str>) -> Option<Self> {
         let mut w = checked_words(v)?;
-        let id = w.next()?.into();
+        let id = String::from(w.next()?);
         let send = match w.next()? { "send" => true, "recv" => false, _ => return None };
-        let restrictions = w.next().map(Into::into);
+        let restrictions = w.next().map(String::from);
         if w.next().is_some() { return None; }
         Some(Rid { id, send, restrictions })
     }
     fn value(&self) -> Option<String> {
-        let mut s = format!("{} {}", self.id, if self.send { "send" } else { "recv" });
-        if let Some(r) = &self.restrictions { s.push(' '); s.push_str(r); }
+        let cap = self.id.len() + 6 + self.restrictions.as_ref().map_or(0, |r| r.len() + 1);
+        let mut s = String::with_capacity(cap);
+        push_safe_str(&mut s, &self.id);
+        s.push_str(if self.send { " send" } else { " recv" });
+        if let Some(r) = &self.restrictions {
+            s.push(' ');
+            push_safe_str(&mut s, r);
+        }
         Some(s)
     }
 }
@@ -445,12 +729,18 @@ impl Attr for Rtcp {
     fn parse(v: Option<&str>) -> Option<Self> {
         let raw = v?;
         if !no_ctrl(raw) { return None; }
-        let v = raw.trim();
+        let v = trim_ascii_ws(raw);
         let (port, rest) = v.split_once(' ').unwrap_or((v, ""));
-        Some(Rtcp { port: parse_uint(port)?, address: if rest.is_empty() { None } else { Some(rest.into()) } })
+        Some(Rtcp { port: parse_u16(port)?, address: if rest.is_empty() { None } else { Some(String::from(rest)) } })
     }
     fn value(&self) -> Option<String> {
-        Some(match &self.address { Some(a) => format!("{} {}", self.port, a), None => self.port.to_string() })
+        let mut s = String::with_capacity(6 + self.address.as_ref().map_or(0, |a| a.len() + 1));
+        push_u16(&mut s, self.port);
+        if let Some(a) = &self.address {
+            s.push(' ');
+            push_safe_str(&mut s, a);
+        }
+        Some(s)
     }
 }
 
@@ -459,10 +749,21 @@ impl Attr for Rtcp {
 pub enum CandidateType { Host, ServerReflexive, PeerReflexive, Relay }
 impl CandidateType {
     pub fn as_str(self) -> &'static str {
-        match self { CandidateType::Host => "host", CandidateType::ServerReflexive => "srflx", CandidateType::PeerReflexive => "prflx", CandidateType::Relay => "relay" }
+        match self {
+            CandidateType::Host => "host",
+            CandidateType::ServerReflexive => "srflx",
+            CandidateType::PeerReflexive => "prflx",
+            CandidateType::Relay => "relay",
+        }
     }
     pub fn from_str(s: &str) -> Option<Self> {
-        Some(match s { "host" => CandidateType::Host, "srflx" => CandidateType::ServerReflexive, "prflx" => CandidateType::PeerReflexive, "relay" => CandidateType::Relay, _ => return None })
+        Some(match s {
+            "host" => CandidateType::Host,
+            "srflx" => CandidateType::ServerReflexive,
+            "prflx" => CandidateType::PeerReflexive,
+            "relay" => CandidateType::Relay,
+            _ => return None,
+        })
     }
 }
 
@@ -483,22 +784,101 @@ pub struct Candidate {
     pub tcptype: Option<String>,
     pub extensions: Vec<(String, String)>,
 }
+
 impl Candidate {
+    #[inline]
+    fn estimated_value_len(&self) -> usize {
+        let mut n = self.foundation.len() + self.transport.len() + self.address.len() + 36;
+        if let Some((a, _)) = &self.related { n += 20 + a.len(); }
+        if let Some(t) = &self.tcptype { n += 9 + t.len(); }
+        for (k, v) in &self.extensions { n += 2 + k.len() + v.len(); }
+        n
+    }
+
+    #[inline]
+    fn write_value_into(&self, s: &mut String, sanitize: bool) {
+        if sanitize {
+            push_safe_str(s, &self.foundation);
+            s.push(' ');
+            push_u16(s, self.component);
+            s.push(' ');
+            push_safe_str(s, &self.transport);
+            s.push(' ');
+            push_u32(s, self.priority);
+            s.push(' ');
+            push_safe_str(s, &self.address);
+            s.push(' ');
+            push_u16(s, self.port);
+            s.push_str(" typ ");
+            s.push_str(self.kind.as_str());
+            if let Some((a, p)) = &self.related {
+                s.push_str(" raddr ");
+                push_safe_str(s, a);
+                s.push_str(" rport ");
+                push_u16(s, *p);
+            }
+            if let Some(t) = &self.tcptype {
+                s.push_str(" tcptype ");
+                push_safe_str(s, t);
+            }
+            for (k, v) in &self.extensions {
+                s.push(' ');
+                push_safe_str(s, k);
+                s.push(' ');
+                push_safe_str(s, v);
+            }
+        } else {
+            s.push_str(&self.foundation);
+            s.push(' ');
+            push_u16(s, self.component);
+            s.push(' ');
+            s.push_str(&self.transport);
+            s.push(' ');
+            push_u32(s, self.priority);
+            s.push(' ');
+            s.push_str(&self.address);
+            s.push(' ');
+            push_u16(s, self.port);
+            s.push_str(" typ ");
+            s.push_str(self.kind.as_str());
+            if let Some((a, p)) = &self.related {
+                s.push_str(" raddr ");
+                s.push_str(a);
+                s.push_str(" rport ");
+                push_u16(s, *p);
+            }
+            if let Some(t) = &self.tcptype {
+                s.push_str(" tcptype ");
+                s.push_str(t);
+            }
+            for (k, v) in &self.extensions {
+                s.push(' ');
+                s.push_str(k);
+                s.push(' ');
+                s.push_str(v);
+            }
+        }
+    }
+
     /// From a trickled `candidate:...` string, or an `a=candidate:...` line.
     pub fn parse_line(s: &str) -> Option<Self> {
         if !no_ctrl(s) { return None; }
-        let s = s.trim();
+        let s = trim_ascii_ws(s);
         let s = s.strip_prefix("a=").unwrap_or(s);
-        Self::parse(Some(s.strip_prefix("candidate:").unwrap_or(s)))
+        let s = s.strip_prefix("candidate:").unwrap_or(s);
+        Self::parse_clean(s)
     }
-    /// Strict serializer: returns `None` if any token contains whitespace, NUL, or CR/LF.
+
+    /// Strict serializer: returns `None` if any token contains whitespace, NUL, C0, DEL, or non-ASCII.
     pub fn try_to_line(&self) -> Option<String> {
         if !is_token(&self.foundation)
+            || self.foundation.len() > 32
             || !is_token(&self.transport)
             || !is_token(&self.address)
             || self.component == 0
             || self.component > 256
             || self.priority == 0
+            || self.extensions.len() > 32
         {
             return None;
         }
@@ -511,67 +891,94 @@ impl Candidate {
         for (k, v) in &self.extensions {
             if !is_token(k) || !is_token(v) { return None; }
         }
-        Some(format!("candidate:{}", self.value()?))
+        let mut s = String::with_capacity(10 + self.estimated_value_len());
+        s.push_str("candidate:");
+        self.write_value_into(&mut s, false);
+        Some(s)
     }
-    /// The `candidate:...` string an RTCIceCandidate carries (strips any CR/LF/NUL).
-    pub fn to_line(&self) -> String { format!("candidate:{}", strip_ctrl(&self.value().unwrap_or_default())) }
-}
-impl Attr for Candidate {
-    const NAME: &'static str = "candidate";
-    fn parse(v: Option<&str>) -> Option<Self> {
-        let w: Vec<&str> = checked_words(v)?.collect();
-        if w.len() < 8 || w[6] != "typ" || (w.len() - 8) % 2 != 0 { return None; }
-        if w[0].is_empty() || w[0].len() > 32 { return None; }
-        let component: u16 = parse_uint(w[1])?;
+
+    /// The `candidate:...` string an RTCIceCandidate carries (strips any CR/LF/NUL/C0/DEL/non-ASCII).
+    pub fn to_line(&self) -> String {
+        let mut s = String::with_capacity(10 + self.estimated_value_len());
+        s.push_str("candidate:");
+        self.write_value_into(&mut s, true);
+        s
+    }
+
+    /// Single-pass parser for a line already validated by `no_ctrl` (zero intermediate `Vec`).
+    fn parse_clean(raw: &str) -> Option<Self> {
+        let mut w = raw.split_ascii_whitespace();
+        let foundation = w.next()?;
+        if foundation.is_empty() || foundation.len() > 32 { return None; }
+        let component = parse_u16(w.next()?)?;
         if component == 0 || component > 256 { return None; }
-        let priority: u32 = parse_uint(w[3])?;
+        let trans_raw = w.next()?;
+        let priority = parse_u32(w.next()?)?;
         if priority == 0 { return None; }
-        let mut c = Candidate {
-            foundation: w[0].into(), component, transport: w[2].to_ascii_lowercase(),
-            priority, address: w[4].into(), port: parse_uint(w[5])?,
-            kind: CandidateType::from_str(w[7])?, related: None, tcptype: None, extensions: Vec::new(),
+        let address = w.next()?;
+        let port = parse_u16(w.next()?)?;
+        if w.next()? != "typ" { return None; }
+        let kind = CandidateType::from_str(w.next()?)?;
+
+        let transport = if trans_raw.eq_ignore_ascii_case("udp") {
+            String::from("udp")
+        } else if trans_raw.eq_ignore_ascii_case("tcp") {
+            String::from("tcp")
+        } else {
+            fast_ascii_lower(trans_raw)
         };
-        let mut raddr = None;
-        let mut i = 8;
-        while i + 1 < w.len() {
-            match w[i] {
+
+        let mut c = Candidate {
+            foundation: String::from(foundation),
+            component,
+            transport,
+            priority,
+            address: String::from(address),
+            port,
+            kind,
+            related: None,
+            tcptype: None,
+            extensions: Vec::new(),
+        };
+
+        let mut raddr: Option<&str> = None;
+        while let Some(k) = w.next() {
+            let val = w.next()?;
+            match k {
                 "raddr" => {
                     if raddr.is_some() || c.related.is_some() { return None; }
-                    raddr = Some(w[i + 1]);
+                    raddr = Some(val);
                 }
                 "rport" => {
                     let addr = raddr.take()?;
-                    let p = parse_uint(w[i + 1])?;
-                    c.related = Some((addr.into(), p));
+                    let p = parse_u16(val)?;
+                    c.related = Some((String::from(addr), p));
                 }
                 "tcptype" => {
                     if c.tcptype.is_some() { return None; }
-                    c.tcptype = Some(w[i + 1].into());
+                    c.tcptype = Some(String::from(val));
                 }
-                k => {
+                _ => {
                     if c.extensions.len() >= 32 { return None; }
-                    c.extensions.push((k.into(), w[i + 1].into()));
+                    c.extensions.push((String::from(k), String::from(val)));
                 }
             }
-            i += 2;
         }
         if raddr.is_some() { return None; }
         Some(c)
     }
+}
+
+impl Attr for Candidate {
+    const NAME: &'static str = "candidate";
+    fn parse(v: Option<&str>) -> Option<Self> {
+        let raw = v?;
+        if !no_ctrl(raw) { return None; }
+        Self::parse_clean(raw)
+    }
     fn value(&self) -> Option<String> {
-        let mut s = format!(
-            "{} {} {} {} {} {} typ {}",
-            strip_ctrl(&self.foundation),
-            self.component,
-            strip_ctrl(&self.transport),
-            self.priority,
-            strip_ctrl(&self.address),
-            self.port,
-            self.kind.as_str()
-        );
-        if let Some((a, p)) = &self.related { let _ = write!(s, " raddr {} rport {}", strip_ctrl(a), p); }
-        if let Some(t) = &self.tcptype { let _ = write!(s, " tcptype {}", strip_ctrl(t)); }
-        for (k, v) in &self.extensions { let _ = write!(s, " {} {}", strip_ctrl(k), strip_ctrl(v)); }
+        let mut s = String::with_capacity(self.estimated_value_len());
+        self.write_value_into(&mut s, true);
         Some(s)
     }
 }
