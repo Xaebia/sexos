@@ -25,14 +25,16 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
 use sex_crypt::hybrid::{HybridSignKey, HybridSignature, HybridVerifyKey, RootVerifyKey};
+use sha2::{Digest as _, Sha256};
 
 use crate::hybrid_ota::RootDelegation;
+use crate::str_map::{constant_time_eq_32, FlatStrMap};
 
 /// Domain prefix for canonical OTA manifest digests (`SXOTA` v1 manifest).
 pub const OTA_MANIFEST_DOMAIN: &[u8] = b"SXOTA\x01MF";
@@ -74,15 +76,13 @@ impl OtaChannel {
     }
 
     /// Parses a canonical channel name (case-insensitive).
+    #[inline]
     pub fn from_str_ascii(s: &str) -> Option<Self> {
-        if s.eq_ignore_ascii_case("stable") {
-            Some(Self::Stable)
-        } else if s.eq_ignore_ascii_case("beta") {
-            Some(Self::Beta)
-        } else if s.eq_ignore_ascii_case("canary") {
-            Some(Self::Canary)
-        } else {
-            None
+        match s.len() {
+            4 if s.eq_ignore_ascii_case("beta") => Some(Self::Beta),
+            6 if s.eq_ignore_ascii_case("stable") => Some(Self::Stable),
+            6 if s.eq_ignore_ascii_case("canary") => Some(Self::Canary),
+            _ => None,
         }
     }
 
@@ -535,9 +535,25 @@ impl SignedOtaManifest {
         out
     }
 
-    /// Computes the SHA-256 digest over `canonical_payload_bytes()`.
+    /// Computes the SHA-256 digest over `canonical_payload_bytes()` (zero-allocation streaming).
     pub fn canonical_digest(&self) -> [u8; 32] {
-        sha256(&self.canonical_payload_bytes())
+        let mut hdr = [0u8; 12];
+        hdr[0..8].copy_from_slice(OTA_MANIFEST_DOMAIN);
+        hdr[8..12].copy_from_slice(&(self.version.len() as u32).to_le_bytes());
+
+        let mut tail = [0u8; 113];
+        tail[0] = self.channel.tag_byte();
+        tail[1..9].copy_from_slice(&self.security_epoch.to_le_bytes());
+        tail[9..41].copy_from_slice(&self.source_image_sha256);
+        tail[41..73].copy_from_slice(&self.target_image_sha256);
+        tail[73..81].copy_from_slice(&self.target_image_size.to_le_bytes());
+        tail[81..113].copy_from_slice(&self.delta_plan_sha256);
+
+        let mut hasher = Sha256::new();
+        hasher.update(hdr);
+        hasher.update(self.version.as_bytes());
+        hasher.update(tail);
+        hasher.finalize().into()
     }
 
     /// Signs this manifest using a hybrid `Ed25519 + ML-DSA-87` release key.
@@ -548,10 +564,10 @@ impl SignedOtaManifest {
     ) -> Result<(), OtaError> {
         let id = key_id.into();
         let digest = self.canonical_digest();
-        let transcript = signature_transcript(&id, &digest);
-        let hsig = sk
-            .sign(OTA_SIGNATURE_DOMAIN, &transcript)
-            .map_err(|_| OtaError::InvalidSignature { key_id: id.clone() })?;
+        let hsig = with_signature_transcript(&id, &digest, |transcript| {
+            sk.sign(OTA_SIGNATURE_DOMAIN, transcript)
+        })
+        .map_err(|_| OtaError::InvalidSignature { key_id: id.clone() })?;
         self.signatures.push(ManifestSignature {
             key_id: id,
             signature: OtaSignature::Hybrid(hsig),
@@ -563,9 +579,8 @@ impl SignedOtaManifest {
     pub fn sign_with_ed25519(&mut self, key_id: impl Into<String>, seed: &[u8; 32]) {
         let id = key_id.into();
         let digest = self.canonical_digest();
-        let transcript = signature_transcript(&id, &digest);
         let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(*seed));
-        let sig = kp.sk.sign(&transcript, None);
+        let sig = with_signature_transcript(&id, &digest, |transcript| kp.sk.sign(transcript, None));
         let mut raw = [0u8; 64];
         raw.copy_from_slice(sig.as_ref());
         self.signatures.push(ManifestSignature {
@@ -620,10 +635,17 @@ impl DeltaChunkPlan {
     ///
     /// Identical blocks emit `DeltaChunk::CopyFromSlotA`; differing or newly appended blocks
     /// emit `DeltaChunk::PatchDeltaBytes` with per-chunk SHA-256 verification.
+    ///
+    /// Streams both SHA-256 image digests in a single L1-cache-hot pass and shares SHA-256
+    /// state across any identical leading prefix until first divergence.
     pub fn from_images(slot_a: &[u8], target_image: &[u8], chunk_size: usize) -> Self {
         let step = chunk_size.max(1);
         let mut chunks = Vec::new();
         let mut offset = 0usize;
+
+        let mut tgt_hasher = Sha256::new();
+        let mut src_hasher: Option<Sha256> = None;
+        let mut src_hashed_len = 0usize;
 
         while offset < target_image.len() {
             let end = offset.saturating_add(step).min(target_image.len());
@@ -632,6 +654,12 @@ impl DeltaChunkPlan {
 
             let matches_slot_a = end <= slot_a.len() && &slot_a[offset..end] == target_slice;
             if matches_slot_a {
+                tgt_hasher.update(target_slice);
+                if let Some(ref mut sh) = src_hasher {
+                    sh.update(target_slice);
+                }
+                src_hashed_len = end;
+
                 // Coalesce contiguous CopyFromSlotA chunks to keep plans compact.
                 if let Some(DeltaChunk::CopyFromSlotA {
                     src_offset,
@@ -649,67 +677,142 @@ impl DeltaChunkPlan {
                     len: len as u64,
                 });
             } else {
+                if src_hasher.is_none() {
+                    src_hasher = Some(tgt_hasher.clone());
+                }
+                tgt_hasher.update(target_slice);
+                if src_hashed_len < slot_a.len() {
+                    let src_end = end.min(slot_a.len());
+                    if src_end > src_hashed_len {
+                        src_hasher
+                            .as_mut()
+                            .unwrap()
+                            .update(&slot_a[src_hashed_len..src_end]);
+                        src_hashed_len = src_end;
+                    }
+                }
                 chunks.push(DeltaChunk::patch_bytes(target_slice.to_vec()));
             }
             offset = end;
         }
 
+        let (source_image_sha256, target_image_sha256) = match src_hasher {
+            Some(mut sh) => {
+                if src_hashed_len < slot_a.len() {
+                    sh.update(&slot_a[src_hashed_len..]);
+                }
+                (sh.finalize().into(), tgt_hasher.finalize().into())
+            }
+            None => {
+                if src_hashed_len == slot_a.len() {
+                    let h: [u8; 32] = tgt_hasher.finalize().into();
+                    (h, h)
+                } else {
+                    let mut sh = tgt_hasher.clone();
+                    sh.update(&slot_a[src_hashed_len..]);
+                    (sh.finalize().into(), tgt_hasher.finalize().into())
+                }
+            }
+        };
+
         Self {
-            source_image_sha256: sha256(slot_a),
+            source_image_sha256,
             source_image_size: slot_a.len() as u64,
-            target_image_sha256: sha256(target_image),
+            target_image_sha256,
             target_image_size: target_image.len() as u64,
             chunks,
         }
     }
 
-    /// Computes a deterministic SHA-256 commitment over the full chunk plan.
+    /// Computes a deterministic SHA-256 commitment over the full chunk plan (zero-allocation streaming).
     pub fn canonical_digest(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(104 + self.chunks.len() * 40);
-        buf.extend_from_slice(OTA_PLAN_DOMAIN);
-        buf.extend_from_slice(&self.source_image_sha256);
-        buf.extend_from_slice(&self.source_image_size.to_le_bytes());
-        buf.extend_from_slice(&self.target_image_sha256);
-        buf.extend_from_slice(&self.target_image_size.to_le_bytes());
-        buf.extend_from_slice(&(self.chunks.len() as u64).to_le_bytes());
+        let mut hasher = Sha256::new();
+        let mut hdr = [0u8; 96];
+        hdr[0..8].copy_from_slice(OTA_PLAN_DOMAIN);
+        hdr[8..40].copy_from_slice(&self.source_image_sha256);
+        hdr[40..48].copy_from_slice(&self.source_image_size.to_le_bytes());
+        hdr[48..80].copy_from_slice(&self.target_image_sha256);
+        hdr[80..88].copy_from_slice(&self.target_image_size.to_le_bytes());
+        hdr[88..96].copy_from_slice(&(self.chunks.len() as u64).to_le_bytes());
+        hasher.update(hdr);
+
+        // Batch small chunk headers on the stack before updating SHA-256.
+        let mut scratch = [0u8; 512];
+        let mut sp = 0usize;
 
         for chunk in &self.chunks {
             match chunk {
                 DeltaChunk::CopyFromSlotA { src_offset, len } => {
-                    buf.push(0x01);
-                    buf.extend_from_slice(&src_offset.to_le_bytes());
-                    buf.extend_from_slice(&len.to_le_bytes());
+                    if sp + 17 > scratch.len() {
+                        hasher.update(&scratch[..sp]);
+                        sp = 0;
+                    }
+                    scratch[sp] = 0x01;
+                    scratch[sp + 1..sp + 9].copy_from_slice(&src_offset.to_le_bytes());
+                    scratch[sp + 9..sp + 17].copy_from_slice(&len.to_le_bytes());
+                    sp += 17;
                 }
                 DeltaChunk::PatchDeltaBytes { data, chunk_sha256 } => {
-                    buf.push(0x02);
-                    buf.extend_from_slice(chunk_sha256);
-                    push_len_prefixed(&mut buf, data);
+                    if sp + 37 > scratch.len() {
+                        hasher.update(&scratch[..sp]);
+                        sp = 0;
+                    }
+                    scratch[sp] = 0x02;
+                    scratch[sp + 1..sp + 33].copy_from_slice(chunk_sha256);
+                    scratch[sp + 33..sp + 37].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                    sp += 37;
+                    if data.len() <= scratch.len() - sp {
+                        scratch[sp..sp + data.len()].copy_from_slice(data);
+                        sp += data.len();
+                    } else {
+                        hasher.update(&scratch[..sp]);
+                        sp = 0;
+                        hasher.update(data);
+                    }
                 }
             }
         }
-        sha256(&buf)
+        if sp > 0 {
+            hasher.update(&scratch[..sp]);
+        }
+        hasher.finalize().into()
     }
 
-    /// Encodes the delta plan into deterministic `SXDLT\x01` binary wire bytes.
+    /// Encodes the delta plan into deterministic `SXDLT\x01` binary wire bytes in a single allocation.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(96 + self.chunks.len() * 32);
-        out.extend_from_slice(DELTA_PLAN_WIRE_MAGIC);
-        out.extend_from_slice(&self.source_image_sha256);
-        out.extend_from_slice(&self.source_image_size.to_le_bytes());
-        out.extend_from_slice(&self.target_image_sha256);
-        out.extend_from_slice(&self.target_image_size.to_le_bytes());
-        out.extend_from_slice(&(self.chunks.len() as u32).to_le_bytes());
+        let mut exact_len = 90usize;
+        for chunk in &self.chunks {
+            exact_len = exact_len.saturating_add(match chunk {
+                DeltaChunk::CopyFromSlotA { .. } => 17,
+                DeltaChunk::PatchDeltaBytes { data, .. } => 37usize.saturating_add(data.len()),
+            });
+        }
+        let mut out = Vec::with_capacity(exact_len);
+        let mut hdr = [0u8; 90];
+        hdr[0..6].copy_from_slice(DELTA_PLAN_WIRE_MAGIC);
+        hdr[6..38].copy_from_slice(&self.source_image_sha256);
+        hdr[38..46].copy_from_slice(&self.source_image_size.to_le_bytes());
+        hdr[46..78].copy_from_slice(&self.target_image_sha256);
+        hdr[78..86].copy_from_slice(&self.target_image_size.to_le_bytes());
+        hdr[86..90].copy_from_slice(&(self.chunks.len() as u32).to_le_bytes());
+        out.extend_from_slice(&hdr);
+
         for chunk in &self.chunks {
             match chunk {
                 DeltaChunk::CopyFromSlotA { src_offset, len } => {
-                    out.push(0x01);
-                    out.extend_from_slice(&src_offset.to_le_bytes());
-                    out.extend_from_slice(&len.to_le_bytes());
+                    let mut entry = [0u8; 17];
+                    entry[0] = 0x01;
+                    entry[1..9].copy_from_slice(&src_offset.to_le_bytes());
+                    entry[9..17].copy_from_slice(&len.to_le_bytes());
+                    out.extend_from_slice(&entry);
                 }
                 DeltaChunk::PatchDeltaBytes { data, chunk_sha256 } => {
-                    out.push(0x02);
-                    out.extend_from_slice(chunk_sha256);
-                    push_len_prefixed(&mut out, data);
+                    let mut entry = [0u8; 37];
+                    entry[0] = 0x02;
+                    entry[1..33].copy_from_slice(chunk_sha256);
+                    entry[33..37].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&entry);
+                    out.extend_from_slice(data);
                 }
             }
         }
@@ -718,62 +821,56 @@ impl DeltaChunkPlan {
 
     /// Decodes a `SXDLT\x01` binary wire payload, enforcing bounds and trailing-byte checks.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, OtaError> {
-        if bytes.len() < 6 + 32 + 8 + 32 + 8 + 4 {
+        if bytes.len() < 90 || &bytes[..6] != DELTA_PLAN_WIRE_MAGIC {
             return Err(OtaError::MalformedPlan);
         }
-        if &bytes[..6] != DELTA_PLAN_WIRE_MAGIC {
-            return Err(OtaError::MalformedPlan);
-        }
-        let mut pos = 6usize;
-        let read_32 = |p: &mut usize| -> Result<[u8; 32], OtaError> {
-            let s = bytes.get(*p..*p + 32).ok_or(OtaError::MalformedPlan)?;
-            *p += 32;
-            Ok(s.try_into().unwrap())
-        };
-        let read_u64 = |p: &mut usize| -> Result<u64, OtaError> {
-            let s = bytes.get(*p..*p + 8).ok_or(OtaError::MalformedPlan)?;
-            *p += 8;
-            Ok(u64::from_le_bytes(s.try_into().unwrap()))
-        };
-        let read_u32 = |p: &mut usize| -> Result<u32, OtaError> {
-            let s = bytes.get(*p..*p + 4).ok_or(OtaError::MalformedPlan)?;
-            *p += 4;
-            Ok(u32::from_le_bytes(s.try_into().unwrap()))
-        };
+        let (hdr, mut rem) = bytes.split_at(90);
+        let source_image_sha256: [u8; 32] = hdr[6..38].try_into().unwrap();
+        let source_image_size = u64::from_le_bytes(hdr[38..46].try_into().unwrap());
+        let target_image_sha256: [u8; 32] = hdr[46..78].try_into().unwrap();
+        let target_image_size = u64::from_le_bytes(hdr[78..86].try_into().unwrap());
+        let count = u32::from_le_bytes(hdr[86..90].try_into().unwrap()) as usize;
 
-        let source_image_sha256 = read_32(&mut pos)?;
-        let source_image_size = read_u64(&mut pos)?;
-        let target_image_sha256 = read_32(&mut pos)?;
-        let target_image_size = read_u64(&mut pos)?;
-        let count = read_u32(&mut pos)? as usize;
-        // Minimum 17 bytes per encoded chunk prevents pre-allocation bombs.
-        if count > (bytes.len() - pos) / 17 + 1 {
+        // Exact minimum encoded size per chunk is 17 bytes (CopyFromSlotA); prevents pre-allocation bombs.
+        if count > rem.len() / 17 {
             return Err(OtaError::MalformedPlan);
         }
         let mut chunks = Vec::with_capacity(count);
         for _ in 0..count {
-            let tag = *bytes.get(pos).ok_or(OtaError::MalformedPlan)?;
-            pos += 1;
+            let (&tag, after_tag) = rem.split_first().ok_or(OtaError::MalformedPlan)?;
+            rem = after_tag;
             match tag {
                 0x01 => {
-                    let src_offset = read_u64(&mut pos)?;
-                    let len = read_u64(&mut pos)?;
+                    if rem.len() < 16 {
+                        return Err(OtaError::MalformedPlan);
+                    }
+                    let (body, rest) = rem.split_at(16);
+                    rem = rest;
+                    let src_offset = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                    let len = u64::from_le_bytes(body[8..16].try_into().unwrap());
                     chunks.push(DeltaChunk::CopyFromSlotA { src_offset, len });
                 }
                 0x02 => {
-                    let chunk_sha256 = read_32(&mut pos)?;
-                    let len = read_u32(&mut pos)? as usize;
-                    let data = bytes
-                        .get(pos..pos.checked_add(len).ok_or(OtaError::MalformedPlan)?)
-                        .ok_or(OtaError::MalformedPlan)?
-                        .to_vec();
-                    pos += len;
-                    chunks.push(DeltaChunk::PatchDeltaBytes { data, chunk_sha256 });
+                    if rem.len() < 36 {
+                        return Err(OtaError::MalformedPlan);
+                    }
+                    let (chdr, rest) = rem.split_at(36);
+                    let chunk_sha256: [u8; 32] = chdr[0..32].try_into().unwrap();
+                    let len = u32::from_le_bytes(chdr[32..36].try_into().unwrap()) as usize;
+                    if rest.len() < len {
+                        return Err(OtaError::MalformedPlan);
+                    }
+                    let (data_slice, after_data) = rest.split_at(len);
+                    rem = after_data;
+                    chunks.push(DeltaChunk::PatchDeltaBytes {
+                        data: data_slice.to_vec(),
+                        chunk_sha256,
+                    });
                 }
                 _ => return Err(OtaError::MalformedPlan),
             }
         }
-        if pos != bytes.len() {
+        if !rem.is_empty() {
             return Err(OtaError::MalformedPlan);
         }
         Ok(Self {
@@ -792,7 +889,47 @@ impl DeltaChunkPlan {
         slot_a: &[u8],
         max_image_bytes: usize,
     ) -> Result<Vec<u8>, OtaError> {
-        let actual_source_hash = sha256(slot_a);
+        self.apply_to_standby_with_hash(slot_a, max_image_bytes)
+            .map(|(standby, _)| standby)
+    }
+
+    /// Internal single-pass reconstruction returning both the verified standby image and its SHA-256.
+    fn apply_to_standby_with_hash(
+        &self,
+        slot_a: &[u8],
+        max_image_bytes: usize,
+    ) -> Result<(Vec<u8>, [u8; 32]), OtaError> {
+        // Identify maximal leading identity-copy prefix from SlotA[0..] so source and target
+        // SHA-256 share that prefix state without re-hashing unchanged leading blocks.
+        let mut prefix_chunks = 0usize;
+        let mut prefix_bytes = 0usize;
+        for chunk in &self.chunks {
+            if let DeltaChunk::CopyFromSlotA { src_offset, len } = chunk {
+                if *src_offset == prefix_bytes as u64 {
+                    if let Ok(count) = usize::try_from(*len) {
+                        if let Some(next) = prefix_bytes.checked_add(count) {
+                            if next <= slot_a.len() && next <= max_image_bytes {
+                                prefix_bytes = next;
+                                prefix_chunks += 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+
+        let mut src_hasher = Sha256::new();
+        if prefix_bytes > 0 {
+            src_hasher.update(&slot_a[..prefix_bytes]);
+        }
+        let mut target_hasher = src_hasher.clone();
+        if prefix_bytes < slot_a.len() {
+            src_hasher.update(&slot_a[prefix_bytes..]);
+        }
+        let actual_source_hash: [u8; 32] = src_hasher.finalize().into();
+
         if slot_a.len() as u64 != self.source_image_size
             || !constant_time_eq(&actual_source_hash, &self.source_image_sha256)
         {
@@ -810,9 +947,29 @@ impl DeltaChunkPlan {
         }
         let expected_size = usize::try_from(self.target_image_size)
             .map_err(|_| OtaError::ArithmeticOverflow)?;
-        let mut standby = Vec::with_capacity(expected_size);
 
-        for (idx, chunk) in self.chunks.iter().enumerate() {
+        // Bound pre-allocation by actual chunk output bytes to prevent OOM bombs where
+        // target_image_size claims 64 MiB on a plan with zero or tiny chunks.
+        let mut planned_bytes = 0usize;
+        for chunk in &self.chunks {
+            let n = match chunk {
+                DeltaChunk::CopyFromSlotA { len, .. } => {
+                    usize::try_from(*len).unwrap_or(usize::MAX)
+                }
+                DeltaChunk::PatchDeltaBytes { data, .. } => data.len(),
+            };
+            planned_bytes = planned_bytes.saturating_add(n);
+            if planned_bytes >= expected_size {
+                planned_bytes = expected_size;
+                break;
+            }
+        }
+        let mut standby = Vec::with_capacity(planned_bytes);
+        if prefix_bytes > 0 {
+            standby.extend_from_slice(&slot_a[..prefix_bytes]);
+        }
+
+        for (idx, chunk) in self.chunks.iter().enumerate().skip(prefix_chunks) {
             match chunk {
                 DeltaChunk::CopyFromSlotA { src_offset, len } => {
                     let start = usize::try_from(*src_offset)
@@ -838,7 +995,9 @@ impl DeltaChunkPlan {
                             requested: next_len as u64,
                         });
                     }
-                    standby.extend_from_slice(&slot_a[start..end]);
+                    let src = &slot_a[start..end];
+                    target_hasher.update(src);
+                    standby.extend_from_slice(src);
                 }
                 DeltaChunk::PatchDeltaBytes { data, chunk_sha256 } => {
                     let actual_chunk_hash = sha256(data);
@@ -859,6 +1018,7 @@ impl DeltaChunkPlan {
                             requested: next_len as u64,
                         });
                     }
+                    target_hasher.update(data);
                     standby.extend_from_slice(data);
                 }
             }
@@ -871,7 +1031,7 @@ impl DeltaChunkPlan {
             });
         }
 
-        let actual_target_hash = sha256(&standby);
+        let actual_target_hash: [u8; 32] = target_hasher.finalize().into();
         if !constant_time_eq(&actual_target_hash, &self.target_image_sha256) {
             return Err(OtaError::TargetHashMismatch {
                 expected: self.target_image_sha256,
@@ -879,7 +1039,7 @@ impl DeltaChunkPlan {
             });
         }
 
-        Ok(standby)
+        Ok((standby, actual_target_hash))
     }
 }
 
@@ -1100,20 +1260,22 @@ pub struct OtaFeedClient {
     signature_threshold: usize,
     max_image_bytes: usize,
     pinned_root: Option<RootVerifyKey>,
-    keys: BTreeMap<String, TrustedOtaKey>,
+    keys: FlatStrMap<TrustedOtaKey>,
     health: SlotHealthController,
 }
 
 impl OtaFeedClient {
     /// Creates a new `OtaFeedClient` pinned to `channel` and `initial_epoch`.
     pub fn new(channel: OtaChannel, initial_epoch: u64, active_image_sha256: [u8; 32]) -> Self {
+        let seed =
+            u64::from_le_bytes(active_image_sha256[..8].try_into().unwrap()) ^ 0x517C_C1B7_2722_0A95;
         Self {
             channel,
             current_epoch: initial_epoch,
             signature_threshold: 1,
             max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
             pinned_root: None,
-            keys: BTreeMap::new(),
+            keys: FlatStrMap::with_seed(seed),
             health: SlotHealthController::new(initial_epoch, active_image_sha256),
         }
     }
@@ -1156,7 +1318,7 @@ impl OtaFeedClient {
             verifying_key: OtaVerifyKey::Hybrid(delegation.release_vk.clone()),
             status: OtaKeyStatus::Active,
             not_before_epoch: Some(delegation.not_before_epoch),
-            expires_epoch: Some(delegation.not_after_epoch.saturating_add(1)),
+            expires_epoch: delegation.not_after_epoch.checked_add(1),
         };
         self.add_trusted_key(key)
     }
@@ -1219,11 +1381,21 @@ impl OtaFeedClient {
         }
 
         let digest = manifest.canonical_digest();
-        let mut seen_signers = BTreeSet::new();
-        let mut approved_by = Vec::new();
+        let mut large_seen = if manifest.signatures.len() > 16 {
+            Some(BTreeSet::<&str>::new())
+        } else {
+            None
+        };
+        let mut approved_by = Vec::with_capacity(manifest.signatures.len().min(64));
 
-        for sig in &manifest.signatures {
-            if !seen_signers.insert(sig.key_id.clone()) {
+        for (idx, sig) in manifest.signatures.iter().enumerate() {
+            let is_dup = match large_seen.as_mut() {
+                Some(set) => !set.insert(sig.key_id.as_str()),
+                None => manifest.signatures[..idx]
+                    .iter()
+                    .any(|prev| prev.key_id == sig.key_id),
+            };
+            if is_dup {
                 return Err(OtaError::DuplicateSigner {
                     key_id: sig.key_id.clone(),
                 });
@@ -1238,8 +1410,9 @@ impl OtaFeedClient {
 
             key.check_usable(manifest.security_epoch)?;
 
-            let transcript = signature_transcript(&key.key_id, &digest);
-            key.verify_transcript(&transcript, &sig.signature)?;
+            with_signature_transcript(&key.key_id, &digest, |transcript| {
+                key.verify_transcript(transcript, &sig.signature)
+            })?;
 
             approved_by.push(sig.key_id.clone());
         }
@@ -1286,8 +1459,8 @@ impl OtaFeedClient {
             return Err(OtaError::ManifestPlanMismatch);
         }
 
-        let reconstructed = plan.apply_to_standby(active_slot_image, self.max_image_bytes)?;
-        let final_sha256 = sha256(&reconstructed);
+        let (reconstructed, final_sha256) =
+            plan.apply_to_standby_with_hash(active_slot_image, self.max_image_bytes)?;
         if !constant_time_eq(&final_sha256, &manifest.target_image_sha256) {
             return Err(OtaError::TargetHashMismatch {
                 expected: manifest.target_image_sha256,
@@ -1334,8 +1507,8 @@ impl OtaFeedClient {
 // ============================================================================
 
 /// Computes standard FIPS 180-4 SHA-256 over `data`.
+#[inline]
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
     Sha256::digest(data).into()
 }
 
@@ -1348,13 +1521,38 @@ pub fn signature_transcript(key_id: &str, manifest_digest: &[u8; 32]) -> Vec<u8>
     msg
 }
 
-/// Constant-time comparison for 32-byte digests.
-pub fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
+/// Zero-allocation stack-buffered signature transcript for key IDs up to 211 bytes.
+#[inline]
+fn with_signature_transcript<R>(
+    key_id: &str,
+    manifest_digest: &[u8; 32],
+    f: impl FnOnce(&[u8]) -> R,
+) -> R {
+    const STACK_CAP: usize = 256;
+    let id = key_id.as_bytes();
+    let total = OTA_SIGNATURE_DOMAIN.len() + 4 + id.len() + 32;
+    if total <= STACK_CAP {
+        let mut buf = [0u8; STACK_CAP];
+        let mut pos = 0usize;
+        buf[pos..pos + OTA_SIGNATURE_DOMAIN.len()].copy_from_slice(OTA_SIGNATURE_DOMAIN);
+        pos += OTA_SIGNATURE_DOMAIN.len();
+        buf[pos..pos + 4].copy_from_slice(&(id.len() as u32).to_le_bytes());
+        pos += 4;
+        buf[pos..pos + id.len()].copy_from_slice(id);
+        pos += id.len();
+        buf[pos..pos + 32].copy_from_slice(manifest_digest);
+        pos += 32;
+        f(&buf[..pos])
+    } else {
+        let msg = signature_transcript(key_id, manifest_digest);
+        f(&msg)
     }
-    diff == 0
+}
+
+/// Constant-time comparison for 32-byte digests.
+#[inline]
+pub fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    constant_time_eq_32(a, b)
 }
 
 fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
