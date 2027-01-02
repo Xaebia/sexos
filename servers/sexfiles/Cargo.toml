@@ -13,6 +13,7 @@ sex-organize = { path = "../../crates/sex-organize" }
 sex-disk = { path = "../../crates/sex-disk", features = ["hybrid-ota"] }
 patchwork = { path = "../../servers/patchwork" }
 sex-pkg = { path = "../../crates/sex-pkg" }
+sex-langpacks = { path = "../../crates/sex-langpacks" }
 sex-volumes = { path = "../../crates/sex-volumes" }
 sex-crypt = { path = "../../crates/sex-crypt" }
 sex-rt = { path = "../../sex-rt" }

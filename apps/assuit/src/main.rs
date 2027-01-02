@@ -66,6 +66,11 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // Language packs grafted in Settings › Languages: one machine-wide folder every app
+    // that checks spelling reads (sex-langpacks). English is built in (SCOWL).
+    wordcraft_engine::proof::packs::set_packs_dir(Some(std::path::PathBuf::from(sex_langpacks::SPELLED_DIR)));
+    let packs = wordcraft_engine::proof::packs::installed();
+    sex_std::record(&format!("[assuit.language-packs] grafted={} errors={}", packs.len(), wordcraft_engine::proof::packs::load_errors().len()));
     if let Err(e) = book.use_spell_dictionaries(std::path::Path::new(book::Book::SPELL_DICTIONARIES)) {
         sex_std::record(&format!("[assuit.spell-dictionaries.error] {e}"));
     }
