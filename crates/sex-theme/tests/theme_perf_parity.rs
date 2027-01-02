@@ -1133,6 +1133,12 @@ fn adversarial_oob_overflow_zero_size_hardening() {
     draw_candy_swatch(&mut buf, 32, 32, i32::MIN, i32::MIN, i32::MAX, 0x00FF_00FF, true, true, &pal);
     draw_noir_shadow(&mut buf, 32, 32, -10, -10, 50_000, 50_000, 20_000, 5_000, 128);
     draw_noir_shadow(&mut buf, 32, 32, i32::MIN, i32::MIN, 100, 100, 10, 50, 128);
+    // Regression tests for extreme billion-pixel spread/radius corners (must complete instantly
+    // in u128 arithmetic with zero saturation hang or linear sqrt scan).
+    draw_noir_shadow(&mut buf, 32, 32, -1_900_000_000, -1_900_000_000, 600_000_000, 600_000_000, 300_000_000, 2_000_000_000, 128);
+    draw_noir_shadow(&mut buf, 32, 32, -500_000_000, -500_000_000, 2_000_000_000, 2_000_000_000, 1_000_000_000, 2_000_000_000, 128);
+    // Left-corner extreme spread/radius variant (mirror of right-corner repro).
+    draw_noir_shadow(&mut buf, 32, 32, 1_300_000_000, -1_900_000_000, 600_000_000, 600_000_000, 300_000_000, 2_000_000_000, 128);
     draw_noir_card(&mut buf, 32, 32, -5, -5, 40, 40, 10, true, &pal);
 
     // segment_rect huge segment counts

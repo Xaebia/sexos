@@ -61,6 +61,22 @@ pub(crate) const fn isqrt_u64(n: u64) -> u64 {
     }
 }
 
+/// Pure integer floor square root for `u128` (seeded via `leading_zeros`, O(log log N), zero `libm`).
+#[inline]
+const fn isqrt_u128(n: u128) -> u128 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = 1u128 << ((128 - n.leading_zeros() + 1) >> 1);
+    loop {
+        let y = (x + n / x) >> 1;
+        if y >= x {
+            return x;
+        }
+        x = y;
+    }
+}
+
 /// Draws a soft rounded macOS Noir drop shadow beneath rectangle `(x, y, w, h)`.
 /// `spread` controls shadow blur radius in pixels, and `strength` (0..=255) sets peak opacity.
 #[allow(clippy::too_many_arguments)]
@@ -172,16 +188,17 @@ pub fn draw_noir_shadow(
         let outer_s = if outer_rem <= u64::MAX as u128 {
             isqrt_u64(outer_rem as u64) as i64
         } else {
-            // Safe fallback for extreme spreads > 2^31
-            let mut s = (lim - dy_u64) as u128;
-            while (s + 1) * (s + 1) <= outer_rem {
-                s += 1;
-            }
-            s as i64
+            isqrt_u128(outer_rem) as i64
         };
         let outer_half = (outer_s + 1) / 2;
         let inner_half = if dy2_u128 < solid_sq {
-            (isqrt_u64((solid_sq - 1 - dy2_u128) as u64) as i64 + 1) / 2
+            let inner_rem = solid_sq - 1 - dy2_u128;
+            let inner_s = if inner_rem <= u64::MAX as u128 {
+                isqrt_u64(inner_rem as u64) as i64
+            } else {
+                isqrt_u128(inner_rem) as i64
+            };
+            (inner_s + 1) / 2
         } else {
             0
         };
@@ -190,16 +207,16 @@ pub fn draw_noir_shadow(
         let rx_solid = (x64 + w64 - r + inner_half).clamp(inner_x1 as i64, x1_64) as i32;
         let rx_outer = (x64 + w64 - r + outer_half).clamp(rx_solid as i64, x1_64) as i32;
         let row = py as usize * stride;
-        let dy2_u64 = dy_u64.saturating_mul(dy_u64);
 
         // Left corner curved shadow ring: incremental monotonic isqrt + zero-mul d2 update.
         if lx_outer < lx_solid {
-            let mut dx = (2 * (x64 + r - lx_outer as i64) - 1) as u64;
-            let mut d2 = dx.saturating_mul(dx).saturating_add(dy2_u64);
-            let mut s = isqrt_u64(d2);
-            let mut s_sq = s * s;
             let slice = &mut buf[row + lx_outer as usize..row + lx_solid as usize];
             if fits_lut {
+                let dy2_u64 = dy_u64 * dy_u64;
+                let mut dx = (2 * (x64 + r - lx_outer as i64) - 1) as u64;
+                let mut d2 = dx * dx + dy2_u64;
+                let mut s = isqrt_u64(d2);
+                let mut s_sq = s * s;
                 for px in slice {
                     while s_sq > d2 {
                         s_sq -= 2 * s - 1;
@@ -216,6 +233,10 @@ pub fn draw_noir_shadow(
                     }
                 }
             } else {
+                let mut dx = (2 * (x64 + r - lx_outer as i64) - 1) as u128;
+                let mut d2 = dx * dx + dy2_u128;
+                let mut s = isqrt_u128(d2);
+                let mut s_sq = s * s;
                 for px in slice {
                     while s_sq > d2 {
                         s_sq -= 2 * s - 1;
@@ -226,7 +247,7 @@ pub fn draw_noir_shadow(
                         *px = mix_rgb(*px, SHADOW_COL, a);
                     }
                     if dx >= 2 {
-                        d2 = d2.saturating_sub(4 * dx - 4);
+                        d2 -= 4 * dx - 4;
                         dx -= 2;
                     }
                 }
@@ -256,12 +277,13 @@ pub fn draw_noir_shadow(
 
         // Right corner curved shadow ring: incremental monotonic isqrt + zero-mul d2 update.
         if rx_solid < rx_outer {
-            let mut dx = (2 * (rx_solid as i64 - (x64 + w64 - r)) + 1) as u64;
-            let mut d2 = dx.saturating_mul(dx).saturating_add(dy2_u64);
-            let mut s = isqrt_u64(d2);
-            let mut next_sq = (s + 1).saturating_mul(s + 1);
             let slice = &mut buf[row + rx_solid as usize..row + rx_outer as usize];
             if fits_lut {
+                let dy2_u64 = dy_u64 * dy_u64;
+                let mut dx = (2 * (rx_solid as i64 - (x64 + w64 - r)) + 1) as u64;
+                let mut d2 = dx * dx + dy2_u64;
+                let mut s = isqrt_u64(d2);
+                let mut next_sq = (s + 1) * (s + 1);
                 for px in slice {
                     while next_sq <= d2 {
                         s += 1;
@@ -272,20 +294,24 @@ pub fn draw_noir_shadow(
                     if a > 0 {
                         *px = mix_rgb(*px, SHADOW_COL, a);
                     }
-                    d2 = d2.saturating_add(4 * dx + 4);
+                    d2 += 4 * dx + 4;
                     dx += 2;
                 }
             } else {
+                let mut dx = (2 * (rx_solid as i64 - (x64 + w64 - r)) + 1) as u128;
+                let mut d2 = dx * dx + dy2_u128;
+                let mut s = isqrt_u128(d2);
+                let mut next_sq = (s + 1) * (s + 1);
                 for px in slice {
                     while next_sq <= d2 {
                         s += 1;
-                        next_sq = next_sq.saturating_add(2 * s + 1);
+                        next_sq += 2 * s + 1;
                     }
                     let a = falloff(s as i64 - r2);
                     if a > 0 {
                         *px = mix_rgb(*px, SHADOW_COL, a);
                     }
-                    d2 = d2.saturating_add(4 * dx + 4);
+                    d2 += 4 * dx + 4;
                     dx += 2;
                 }
             }
@@ -899,6 +925,14 @@ mod tests {
         assert_eq!(isqrt_u64(u64::MAX), 4_294_967_295);
         assert_eq!(isqrt_u64(1u64 << 62), 1u64 << 31);
         assert_eq!(isqrt_u64((1u64 << 62) - 1), (1u64 << 31) - 1);
+        // u128 exact transitions across u64 boundary and full 128-bit range.
+        assert_eq!(isqrt_u128(0), 0);
+        assert_eq!(isqrt_u128(1), 1);
+        assert_eq!(isqrt_u128(u64::MAX as u128), 4_294_967_295);
+        assert_eq!(isqrt_u128((u64::MAX as u128) + 1), 4_294_967_296);
+        assert_eq!(isqrt_u128(1u128 << 126), 1u128 << 63);
+        assert_eq!(isqrt_u128((1u128 << 126) - 1), (1u128 << 63) - 1);
+        assert_eq!(isqrt_u128(u128::MAX), u64::MAX as u128);
     }
 
     #[test]
