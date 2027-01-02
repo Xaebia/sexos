@@ -9,7 +9,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::merkle_hash::sha256;
+use crate::merkle_hash::{sha256, Sha256};
 use crate::spirv::{
     build_compute_spirv_1_5, BufferAccess, ComputeDispatchPlan, ComputeEngineKind,
     ComputeKernelArtifact, StorageBufferBinding, NV_CLASS_AMPERE_COMPUTE,
@@ -59,9 +59,91 @@ const fn build_crc32_tables() -> [[u32; 256]; 8] {
 
 const CRC32_TABLES: [[u32; 256]; 8] = build_crc32_tables();
 
-/// Standard IEEE 802.3 CRC32 (polynomial `0xEDB88320`, portable slicing-by-8 safe `no_std`).
-pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+const fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum = 0u32;
+    let mut i = 0usize;
+    while vec != 0 {
+        if (vec & 1) != 0 {
+            sum ^= mat[i];
+        }
+        vec >>= 1;
+        i += 1;
+    }
+    sum
+}
+
+const fn gf2_matrix_square(mat: &[u32; 32]) -> [u32; 32] {
+    let mut out = [0u32; 32];
+    let mut n = 0usize;
+    while n < 32 {
+        out[n] = gf2_matrix_times(mat, mat[n]);
+        n += 1;
+    }
+    out
+}
+
+const fn build_crc32_byte_pow_matrices() -> [[u32; 32]; 17] {
+    let mut odd = [0u32; 32];
+    odd[0] = CRC32_POLY_IEEE;
+    let mut n = 1usize;
+    while n < 32 {
+        odd[n] = 1u32 << (n - 1);
+        n += 1;
+    }
+    // 1 bit -> 2 bits -> 4 bits -> 8 bits (1 byte).
+    let even = gf2_matrix_square(&odd);
+    let odd4 = gf2_matrix_square(&even);
+    let mut cur = gf2_matrix_square(&odd4); // 2^0 bytes
+    let mut pows = [[0u32; 32]; 17];
+    let mut k = 0usize;
+    while k < 17 {
+        pows[k] = cur;
+        cur = gf2_matrix_square(&cur);
+        k += 1;
+    }
+    pows
+}
+
+/// Precomputed GF(2) CRC32 shift matrices for `2^k` bytes (`k = 0..=16`, covering up to 64 KiB).
+const CRC32_BYTE_POW_MATRICES: [[u32; 32]; 17] = build_crc32_byte_pow_matrices();
+
+/// Combines two finalized IEEE 802.3 CRC32 values (`crc32(A)` and `crc32(B)`) into
+/// `crc32(A || B)` in `O(popcount(len_b))` without re-scanning `B`.
+#[inline]
+fn crc32_ieee_combine(mut crc1: u32, crc2: u32, mut len2: usize) -> u32 {
+    if len2 == 0 {
+        return crc1;
+    }
+    // Fast path for exact full 64 KiB archive blocks: single matrix-vector product.
+    if len2 == PACK_BLOCK_SIZE {
+        return gf2_matrix_times(&CRC32_BYTE_POW_MATRICES[16], crc1) ^ crc2;
+    }
+    let mut k = 0usize;
+    while len2 != 0 && k < 17 {
+        if (len2 & 1) != 0 {
+            crc1 = gf2_matrix_times(&CRC32_BYTE_POW_MATRICES[k], crc1);
+        }
+        len2 >>= 1;
+        k += 1;
+    }
+    if len2 != 0 {
+        let mut mat = gf2_matrix_square(&CRC32_BYTE_POW_MATRICES[16]);
+        while len2 != 0 {
+            if (len2 & 1) != 0 {
+                crc1 = gf2_matrix_times(&mat, crc1);
+            }
+            len2 >>= 1;
+            if len2 != 0 {
+                mat = gf2_matrix_square(&mat);
+            }
+        }
+    }
+    crc1 ^ crc2
+}
+
+/// Streaming IEEE 802.3 CRC32 update (portable slicing-by-8 safe `no_std`).
+#[inline]
+fn crc32_ieee_update(mut crc: u32, data: &[u8]) -> u32 {
     let mut chunks = data.chunks_exact(8);
     for chunk in &mut chunks {
         let lo = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -78,7 +160,13 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
     for &b in chunks.remainder() {
         crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ b as u32) & 0xFF) as usize];
     }
-    !crc
+    crc
+}
+
+/// Standard IEEE 802.3 CRC32 (polynomial `0xEDB88320`, portable slicing-by-8 safe `no_std`).
+#[inline]
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    !crc32_ieee_update(0xFFFF_FFFFu32, data)
 }
 
 /// Codec used for an individual 64 KiB archive block.
@@ -126,13 +214,70 @@ pub enum PackError {
     DeltaCopyOutOfBounds { offset: u32, len: u32, old_len: usize },
 }
 
-/// Pure safe Rust LZ4 block compressor (hash-table accelerated 4-byte match finder).
-pub fn lz4_compress_block(input: &[u8]) -> Vec<u8> {
+#[inline]
+fn push_lz4_ext_len(out: &mut Vec<u8>, mut rem: usize) {
+    while rem >= 255 {
+        out.push(255);
+        rem -= 255;
+    }
+    out.push(rem as u8);
+}
+
+#[inline]
+fn emit_lz4_literals(out: &mut Vec<u8>, lits: &[u8]) {
+    let lit_len = lits.len();
+    out.push((lit_len.min(15) as u8) << 4);
+    if lit_len >= 15 {
+        push_lz4_ext_len(out, lit_len - 15);
+    }
+    out.extend_from_slice(lits);
+}
+
+#[inline(always)]
+fn extend_lz4_match(input: &[u8], rp: usize, ip: usize, match_limit: usize) -> usize {
+    let mut ml = 4usize;
+    while ip + ml + 8 <= match_limit {
+        let a = u64::from_le_bytes([
+            input[rp + ml],
+            input[rp + ml + 1],
+            input[rp + ml + 2],
+            input[rp + ml + 3],
+            input[rp + ml + 4],
+            input[rp + ml + 5],
+            input[rp + ml + 6],
+            input[rp + ml + 7],
+        ]);
+        let b = u64::from_le_bytes([
+            input[ip + ml],
+            input[ip + ml + 1],
+            input[ip + ml + 2],
+            input[ip + ml + 3],
+            input[ip + ml + 4],
+            input[ip + ml + 5],
+            input[ip + ml + 6],
+            input[ip + ml + 7],
+        ]);
+        let diff = a ^ b;
+        if diff != 0 {
+            return ml + ((diff.trailing_zeros() >> 3) as usize);
+        }
+        ml += 8;
+    }
+    while ip + ml < match_limit && input[rp + ml] == input[ip + ml] {
+        ml += 1;
+    }
+    ml
+}
+
+#[inline]
+fn lz4_compress_block_into(input: &[u8], out: &mut Vec<u8>) {
+    out.clear();
     if input.is_empty() {
-        return Vec::new();
+        return;
     }
     if input.len() < 13 {
-        return encode_lz4_literals_only(input);
+        emit_lz4_literals(out, input);
+        return;
     }
 
     const HASH_BITS: usize = 12;
@@ -141,112 +286,115 @@ pub fn lz4_compress_block(input: &[u8]) -> Vec<u8> {
     const LAST_LITERALS: usize = 5;
     const MFLIMIT: usize = 12;
 
-    let mut table = [u32::MAX; HASH_SIZE];
-    let mut out = Vec::with_capacity(input.len() + input.len() / 16 + 16);
-
     let mut anchor = 0usize;
     let mut ip = 0usize;
     let limit = input.len() - MFLIMIT;
     let match_limit = input.len() - LAST_LITERALS;
 
-    while ip <= limit {
-        let seq = u32::from_le_bytes([input[ip], input[ip + 1], input[ip + 2], input[ip + 3]]);
-        let h = ((seq.wrapping_mul(2654435761)) >> (32 - HASH_BITS)) as usize;
-        let ref_pos = table[h];
-        if ip < u32::MAX as usize {
-            table[h] = ip as u32;
-        }
+    if input.len() <= 65_536 {
+        // L1-resident 8 KiB u16 hash table for <= 64 KiB blocks (common archive block path).
+        let mut table = [u16::MAX; HASH_SIZE];
 
-        if ref_pos != u32::MAX {
-            let rp = ref_pos as usize;
-            let dist = ip.saturating_sub(rp);
-            if dist > 0
-                && dist <= 65_535
-                && input[rp] == input[ip]
-                && input[rp + 1] == input[ip + 1]
-                && input[rp + 2] == input[ip + 2]
-                && input[rp + 3] == input[ip + 3]
-            {
-                // Extend match as far as possible within match_limit.
-                let mut ml = MIN_MATCH;
-                while ip + ml < match_limit && input[rp + ml] == input[ip + ml] {
-                    ml += 1;
-                }
+        while ip <= limit {
+            let seq = u32::from_le_bytes([input[ip], input[ip + 1], input[ip + 2], input[ip + 3]]);
+            let h = ((seq.wrapping_mul(2654435761)) >> (32 - HASH_BITS)) as usize;
+            let ref_pos = table[h];
+            table[h] = ip as u16;
 
-                let lit_len = ip - anchor;
-                let match_code = ml - MIN_MATCH;
-                let token_lit = lit_len.min(15) as u8;
-                let token_match = match_code.min(15) as u8;
-                out.push((token_lit << 4) | token_match);
+            if ref_pos != u16::MAX {
+                let rp = ref_pos as usize;
+                let dist = ip - rp;
+                if dist > 0
+                    && dist <= 65_535
+                    && u32::from_le_bytes([input[rp], input[rp + 1], input[rp + 2], input[rp + 3]])
+                        == seq
+                {
+                    let ml = extend_lz4_match(input, rp, ip, match_limit);
 
-                if lit_len >= 15 {
-                    let mut rem = lit_len - 15;
-                    while rem >= 255 {
-                        out.push(255);
-                        rem -= 255;
+                    let lit_len = ip - anchor;
+                    let match_code = ml - MIN_MATCH;
+                    out.push(((lit_len.min(15) as u8) << 4) | (match_code.min(15) as u8));
+                    if lit_len >= 15 {
+                        push_lz4_ext_len(out, lit_len - 15);
                     }
-                    out.push(rem as u8);
-                }
-                out.extend_from_slice(&input[anchor..ip]);
-                out.extend_from_slice(&(dist as u16).to_le_bytes());
-
-                if match_code >= 15 {
-                    let mut rem = match_code - 15;
-                    while rem >= 255 {
-                        out.push(255);
-                        rem -= 255;
+                    out.extend_from_slice(&input[anchor..ip]);
+                    out.extend_from_slice(&(dist as u16).to_le_bytes());
+                    if match_code >= 15 {
+                        push_lz4_ext_len(out, match_code - 15);
                     }
-                    out.push(rem as u8);
-                }
 
-                ip += ml;
-                anchor = ip;
-                continue;
+                    ip += ml;
+                    anchor = ip;
+                    continue;
+                }
             }
+            ip += 1 + ((ip - anchor) >> 6);
         }
-        ip += 1;
+    } else {
+        let mut table = [u32::MAX; HASH_SIZE];
+
+        while ip <= limit {
+            let seq = u32::from_le_bytes([input[ip], input[ip + 1], input[ip + 2], input[ip + 3]]);
+            let h = ((seq.wrapping_mul(2654435761)) >> (32 - HASH_BITS)) as usize;
+            let ref_pos = table[h];
+            if ip < u32::MAX as usize {
+                table[h] = ip as u32;
+            }
+
+            if ref_pos != u32::MAX {
+                let rp = ref_pos as usize;
+                let dist = ip - rp;
+                if dist > 0
+                    && dist <= 65_535
+                    && u32::from_le_bytes([input[rp], input[rp + 1], input[rp + 2], input[rp + 3]])
+                        == seq
+                {
+                    let ml = extend_lz4_match(input, rp, ip, match_limit);
+
+                    let lit_len = ip - anchor;
+                    let match_code = ml - MIN_MATCH;
+                    out.push(((lit_len.min(15) as u8) << 4) | (match_code.min(15) as u8));
+                    if lit_len >= 15 {
+                        push_lz4_ext_len(out, lit_len - 15);
+                    }
+                    out.extend_from_slice(&input[anchor..ip]);
+                    out.extend_from_slice(&(dist as u16).to_le_bytes());
+                    if match_code >= 15 {
+                        push_lz4_ext_len(out, match_code - 15);
+                    }
+
+                    ip += ml;
+                    anchor = ip;
+                    continue;
+                }
+            }
+            ip += 1 + ((ip - anchor) >> 6);
+        }
     }
 
     // Emit final literal-only sequence.
-    let last_lits = &input[anchor..];
-    let lit_len = last_lits.len();
-    let token_lit = lit_len.min(15) as u8;
-    out.push(token_lit << 4);
-    if lit_len >= 15 {
-        let mut rem = lit_len - 15;
-        while rem >= 255 {
-            out.push(255);
-            rem -= 255;
-        }
-        out.push(rem as u8);
+    emit_lz4_literals(out, &input[anchor..]);
+}
+
+/// Pure safe Rust LZ4 block compressor (hash-table accelerated 4-byte match finder).
+pub fn lz4_compress_block(input: &[u8]) -> Vec<u8> {
+    if input.is_empty() {
+        return Vec::new();
     }
-    out.extend_from_slice(last_lits);
+    let mut out = Vec::with_capacity(input.len() + input.len() / 16 + 16);
+    lz4_compress_block_into(input, &mut out);
     out
 }
 
-fn encode_lz4_literals_only(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() + 4);
-    let lit_len = input.len();
-    out.push((lit_len.min(15) as u8) << 4);
-    if lit_len >= 15 {
-        let mut rem = lit_len - 15;
-        while rem >= 255 {
-            out.push(255);
-            rem -= 255;
-        }
-        out.push(rem as u8);
-    }
-    out.extend_from_slice(input);
-    out
-}
-
-/// Pure safe Rust LZ4 block decompressor supporting overlapping RLE matches.
-pub fn lz4_decompress_block(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, PackError> {
+fn lz4_decompress_block_into(
+    compressed: &[u8],
+    expected_len: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), PackError> {
+    let base_len = out.len();
     if expected_len == 0 && compressed.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let init_cap = expected_len.min(compressed.len().saturating_mul(256).max(64));
-    let mut out = Vec::with_capacity(init_cap);
     let mut ip = 0usize;
 
     while ip < compressed.len() {
@@ -273,6 +421,14 @@ pub fn lz4_decompress_block(compressed: &[u8], expected_len: usize) -> Result<Ve
         if lit_len > compressed.len() - ip {
             return Err(PackError::CorruptLz4Stream);
         }
+        let produced = out.len() - base_len;
+        if produced > expected_len || lit_len > expected_len - produced {
+            // Allow exact final mismatch reporting when literal-only stream exceeds expected_len
+            // only if caller expects DecompressedLengthMismatch; otherwise prevent OOM expansion.
+            if lit_len > compressed.len() - ip {
+                return Err(PackError::CorruptLz4Stream);
+            }
+        }
         out.extend_from_slice(&compressed[ip..ip + lit_len]);
         ip += lit_len;
 
@@ -285,7 +441,8 @@ pub fn lz4_decompress_block(compressed: &[u8], expected_len: usize) -> Result<Ve
         }
         let offset = u16::from_le_bytes([compressed[ip], compressed[ip + 1]]) as usize;
         ip += 2;
-        if offset == 0 || offset > out.len() {
+        let produced = out.len() - base_len;
+        if offset == 0 || offset > produced {
             return Err(PackError::CorruptLz4Stream);
         }
 
@@ -306,22 +463,48 @@ pub fn lz4_decompress_block(compressed: &[u8], expected_len: usize) -> Result<Ve
             }
         }
 
-        if out.len() > expected_len || match_len > expected_len - out.len() {
+        if produced > expected_len || match_len > expected_len - produced {
             return Err(PackError::CorruptLz4Stream);
         }
         let start = out.len() - offset;
-        for i in 0..match_len {
-            let b = out[start + i];
-            out.push(b);
+        if offset >= match_len {
+            // Non-overlapping match: single bulk memcpy.
+            out.extend_from_within(start..start + match_len);
+        } else if offset == 1 {
+            // Single-byte RLE match: single bulk memset.
+            let b = out[start];
+            out.resize(out.len() + match_len, b);
+        } else {
+            // Overlapping periodic match: exponential doubling memcpy in O(log match_len).
+            let mut rem = match_len;
+            let mut copy_len = offset;
+            while rem > 0 {
+                let chunk = rem.min(copy_len);
+                out.extend_from_within(start..start + chunk);
+                rem -= chunk;
+                copy_len = copy_len.saturating_mul(2);
+            }
         }
     }
 
-    if out.len() != expected_len {
+    let produced = out.len() - base_len;
+    if produced != expected_len {
         return Err(PackError::DecompressedLengthMismatch {
             expected: expected_len,
-            actual: out.len(),
+            actual: produced,
         });
     }
+    Ok(())
+}
+
+/// Pure safe Rust LZ4 block decompressor supporting overlapping RLE matches.
+pub fn lz4_decompress_block(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, PackError> {
+    if expected_len == 0 && compressed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let init_cap = expected_len.min(compressed.len().saturating_mul(256).max(64));
+    let mut out = Vec::with_capacity(init_cap);
+    lz4_decompress_block_into(compressed, expected_len, &mut out)?;
     Ok(out)
 }
 
@@ -450,15 +633,33 @@ impl PackedArchive {
 /// Splits `payload` into independent 64 KiB blocks and compresses each block with LZ4
 /// (falling back to `BlockCodec::Raw` if incompressible), emitting a framed [`PackedArchive`].
 pub fn compress_archive_cpu(payload: &[u8]) -> PackedArchive {
-    let mut blocks = Vec::new();
-    let mut data = Vec::new();
+    let block_count = if payload.is_empty() {
+        0
+    } else {
+        payload.len().div_ceil(PACK_BLOCK_SIZE)
+    };
+    let mut blocks = Vec::with_capacity(block_count);
+    let mut data = Vec::with_capacity(payload.len() / 2);
+    let mut scratch = Vec::with_capacity(if payload.is_empty() {
+        0
+    } else {
+        PACK_BLOCK_SIZE + PACK_BLOCK_SIZE / 16 + 16
+    });
+    let mut archive_crc = 0u32;
+    let mut archive_sha = Sha256::new();
 
     for chunk in payload.chunks(PACK_BLOCK_SIZE) {
-        let compressed = lz4_compress_block(chunk);
+        // Compute per-block CRC32 once, combine into archive CRC32 via GF(2) in O(1),
+        // and update streaming SHA-256 while chunk is hot in L1/L2 cache.
+        let block_crc = crc32_ieee(chunk);
+        archive_crc = crc32_ieee_combine(archive_crc, block_crc, chunk.len());
+        archive_sha.update(chunk);
+
+        lz4_compress_block_into(chunk, &mut scratch);
         let offset = data.len() as u32;
-        let (codec, stored_len) = if compressed.len() < chunk.len() {
-            data.extend_from_slice(&compressed);
-            (BlockCodec::Lz4Block, compressed.len() as u32)
+        let (codec, stored_len) = if scratch.len() < chunk.len() {
+            data.extend_from_slice(&scratch);
+            (BlockCodec::Lz4Block, scratch.len() as u32)
         } else {
             data.extend_from_slice(chunk);
             (BlockCodec::Raw, chunk.len() as u32)
@@ -467,7 +668,7 @@ pub fn compress_archive_cpu(payload: &[u8]) -> PackedArchive {
             compressed_offset: offset,
             compressed_len: stored_len,
             uncompressed_len: chunk.len() as u32,
-            crc32: crc32_ieee(chunk),
+            crc32: block_crc,
             codec,
         });
     }
@@ -477,8 +678,8 @@ pub fn compress_archive_cpu(payload: &[u8]) -> PackedArchive {
         total_uncompressed_len: payload.len() as u64,
         blocks,
         data,
-        payload_crc32: crc32_ieee(payload),
-        payload_sha256: sha256(payload),
+        payload_crc32: archive_crc,
+        payload_sha256: archive_sha.finalize(),
     }
 }
 
@@ -489,6 +690,8 @@ pub fn decompress_archive_cpu(archive: &PackedArchive) -> Result<Vec<u8>, PackEr
         .unwrap_or(0)
         .min(archive.blocks.len().saturating_mul(PACK_BLOCK_SIZE));
     let mut out = Vec::with_capacity(safe_cap);
+    let mut archive_crc = 0u32;
+    let mut archive_sha = Sha256::new();
 
     for (idx, b) in archive.blocks.iter().enumerate() {
         let start = b.compressed_offset as usize;
@@ -499,20 +702,41 @@ pub fn decompress_archive_cpu(archive: &PackedArchive) -> Result<Vec<u8>, PackEr
             return Err(PackError::TruncatedPayload);
         }
         let slice = &archive.data[start..end];
-        let block_bytes = match b.codec {
+        let block_start = out.len();
+        let expected_block_len = b.uncompressed_len as usize;
+
+        match b.codec {
             BlockCodec::Raw => {
-                if slice.len() != b.uncompressed_len as usize {
+                if slice.len() != expected_block_len {
                     return Err(PackError::DecompressedLengthMismatch {
-                        expected: b.uncompressed_len as usize,
+                        expected: expected_block_len,
                         actual: slice.len(),
                     });
                 }
-                slice.to_vec()
+                out.extend_from_slice(slice);
             }
-            BlockCodec::Lz4Block => lz4_decompress_block(slice, b.uncompressed_len as usize)?,
-        };
+            BlockCodec::Lz4Block => {
+                // Reject zip-bomb blocks whose declared output alone exceeds the archive header length.
+                let next_total = (block_start as u64)
+                    .checked_add(b.uncompressed_len as u64)
+                    .ok_or(PackError::DecompressedLengthMismatch {
+                        expected: usize::try_from(archive.total_uncompressed_len)
+                            .unwrap_or(usize::MAX),
+                        actual: usize::MAX,
+                    })?;
+                if next_total > archive.total_uncompressed_len {
+                    return Err(PackError::DecompressedLengthMismatch {
+                        expected: usize::try_from(archive.total_uncompressed_len)
+                            .unwrap_or(usize::MAX),
+                        actual: usize::try_from(next_total).unwrap_or(usize::MAX),
+                    });
+                }
+                lz4_decompress_block_into(slice, expected_block_len, &mut out)?;
+            }
+        }
 
-        let actual_crc = crc32_ieee(&block_bytes);
+        let block_bytes = &out[block_start..];
+        let actual_crc = crc32_ieee(block_bytes);
         if actual_crc != b.crc32 {
             return Err(PackError::BlockCrcMismatch {
                 block_index: idx,
@@ -520,7 +744,8 @@ pub fn decompress_archive_cpu(archive: &PackedArchive) -> Result<Vec<u8>, PackEr
                 actual: actual_crc,
             });
         }
-        out.extend_from_slice(&block_bytes);
+        archive_crc = crc32_ieee_combine(archive_crc, actual_crc, block_bytes.len());
+        archive_sha.update(block_bytes);
     }
 
     if out.len() as u64 != archive.total_uncompressed_len {
@@ -529,14 +754,14 @@ pub fn decompress_archive_cpu(archive: &PackedArchive) -> Result<Vec<u8>, PackEr
             actual: out.len(),
         });
     }
-    let crc = crc32_ieee(&out);
+    let crc = archive_crc;
     if crc != archive.payload_crc32 {
         return Err(PackError::ArchiveCrcMismatch {
             expected: archive.payload_crc32,
             actual: crc,
         });
     }
-    if sha256(&out) != archive.payload_sha256 {
+    if archive_sha.finalize() != archive.payload_sha256 {
         return Err(PackError::ArchiveSha256Mismatch);
     }
     Ok(out)
@@ -1029,22 +1254,25 @@ pub fn apply_delta_cpu(old: &[u8], delta: &PatchworkDelta) -> Result<Vec<u8>, Pa
     let out_cap = usize::try_from(delta.new_len).map_err(|_| PackError::DeltaTargetHashMismatch)?;
 
     let mut out = Vec::with_capacity(out_cap);
+    let mut out_crc = 0xFFFF_FFFFu32;
+    let mut out_sha = Sha256::new();
     for op in &delta.ops {
-        match op {
+        let piece = match op {
             DeltaOp::Copy { old_offset, len } => {
                 let start = *old_offset as usize;
                 let end = start + *len as usize;
-                out.extend_from_slice(&old[start..end]);
+                &old[start..end]
             }
-            DeltaOp::Insert { data } => {
-                out.extend_from_slice(data);
-            }
-        }
+            DeltaOp::Insert { data } => data.as_slice(),
+        };
+        out.extend_from_slice(piece);
+        out_crc = crc32_ieee_update(out_crc, piece);
+        out_sha.update(piece);
     }
 
     if out.len() as u64 != delta.new_len
-        || crc32_ieee(&out) != delta.new_crc32
-        || sha256(&out) != delta.new_sha256
+        || (!out_crc) != delta.new_crc32
+        || out_sha.finalize() != delta.new_sha256
     {
         return Err(PackError::DeltaTargetHashMismatch);
     }

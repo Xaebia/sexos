@@ -6,7 +6,6 @@
 //! Merkle tree reduction, and provides a bit-exact CPU SHA-256 reference executor plus
 //! incremental dirty-file tree diffing (`diff_trees`).
 
-use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -84,15 +83,16 @@ impl Sha256 {
                 self.buf_len = 0;
             }
         }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            Self::compress(&mut self.state, &block);
-            data = &data[64..];
+        let mut chunks = data.chunks_exact(64);
+        for chunk in &mut chunks {
+            if let Ok(block) = <&[u8; 64]>::try_from(chunk) {
+                Self::compress(&mut self.state, block);
+            }
         }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
         }
     }
 
@@ -102,70 +102,173 @@ impl Sha256 {
         self.buf_len += 1;
 
         if self.buf_len > 56 {
-            for b in &mut self.buf[self.buf_len..64] {
-                *b = 0;
-            }
+            self.buf[self.buf_len..64].fill(0);
             let block = self.buf;
             Self::compress(&mut self.state, &block);
             self.buf = [0u8; 64];
             self.buf_len = 0;
         } else {
-            for b in &mut self.buf[self.buf_len..56] {
-                *b = 0;
-            }
+            self.buf[self.buf_len..56].fill(0);
         }
         self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
         let block = self.buf;
         Self::compress(&mut self.state, &block);
 
+        Self::state_to_bytes(&self.state)
+    }
+
+    #[inline]
+    fn state_to_bytes(state: &[u32; 8]) -> [u8; 32] {
         let mut out = [0u8; 32];
-        for (i, &w) in self.state.iter().enumerate() {
+        for (i, &w) in state.iter().enumerate() {
             out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
         }
         out
     }
 
+    #[inline(always)]
     fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
+        let mut w = [0u32; 16];
         for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
+            let off = i * 4;
+            w[i] = u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
         }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
+
+        macro_rules! sha256_round {
+            ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $k:expr, $wv:expr) => {{
+                let s1 = $e.rotate_right(6) ^ $e.rotate_right(11) ^ $e.rotate_right(25);
+                let ch = $g ^ ($e & ($f ^ $g));
+                let t1 = $h
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add($k)
+                    .wrapping_add($wv);
+                let s0 = $a.rotate_right(2) ^ $a.rotate_right(13) ^ $a.rotate_right(22);
+                let maj = ($a & $b) | ($c & ($a | $b));
+                $d = $d.wrapping_add(t1);
+                $h = t1.wrapping_add(s0.wrapping_add(maj));
+            }};
+        }
+
+        macro_rules! sched_val {
+            ($i:expr) => {{
+                let w15 = w[($i + 1) & 15];
+                let w2 = w[($i + 14) & 15];
+                let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+                let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+                w[$i]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[($i + 9) & 15])
+                    .wrapping_add(s1)
+            }};
+        }
+
+        macro_rules! sched_step {
+            ($i:expr) => {{
+                let next = sched_val!($i);
+                w[$i] = next;
+                next
+            }};
+        }
+
+        macro_rules! round16_sched {
+            ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $base:expr, store_tail) => {{
+                let w0 = sched_step!(0);
+                sha256_round!($a, $b, $c, $d, $e, $f, $g, $h, SHA256_K[$base], w0);
+                let w1 = sched_step!(1);
+                sha256_round!($h, $a, $b, $c, $d, $e, $f, $g, SHA256_K[$base + 1], w1);
+                let w2 = sched_step!(2);
+                sha256_round!($g, $h, $a, $b, $c, $d, $e, $f, SHA256_K[$base + 2], w2);
+                let w3 = sched_step!(3);
+                sha256_round!($f, $g, $h, $a, $b, $c, $d, $e, SHA256_K[$base + 3], w3);
+                let w4 = sched_step!(4);
+                sha256_round!($e, $f, $g, $h, $a, $b, $c, $d, SHA256_K[$base + 4], w4);
+                let w5 = sched_step!(5);
+                sha256_round!($d, $e, $f, $g, $h, $a, $b, $c, SHA256_K[$base + 5], w5);
+                let w6 = sched_step!(6);
+                sha256_round!($c, $d, $e, $f, $g, $h, $a, $b, SHA256_K[$base + 6], w6);
+                let w7 = sched_step!(7);
+                sha256_round!($b, $c, $d, $e, $f, $g, $h, $a, SHA256_K[$base + 7], w7);
+
+                let w8 = sched_step!(8);
+                sha256_round!($a, $b, $c, $d, $e, $f, $g, $h, SHA256_K[$base + 8], w8);
+                let w9 = sched_step!(9);
+                sha256_round!($h, $a, $b, $c, $d, $e, $f, $g, SHA256_K[$base + 9], w9);
+                let w10 = sched_step!(10);
+                sha256_round!($g, $h, $a, $b, $c, $d, $e, $f, SHA256_K[$base + 10], w10);
+                let w11 = sched_step!(11);
+                sha256_round!($f, $g, $h, $a, $b, $c, $d, $e, SHA256_K[$base + 11], w11);
+                let w12 = sched_step!(12);
+                sha256_round!($e, $f, $g, $h, $a, $b, $c, $d, SHA256_K[$base + 12], w12);
+                let w13 = sched_step!(13);
+                sha256_round!($d, $e, $f, $g, $h, $a, $b, $c, SHA256_K[$base + 13], w13);
+                let w14 = sched_step!(14);
+                sha256_round!($c, $d, $e, $f, $g, $h, $a, $b, SHA256_K[$base + 14], w14);
+                let w15 = sched_step!(15);
+                sha256_round!($b, $c, $d, $e, $f, $g, $h, $a, SHA256_K[$base + 15], w15);
+            }};
+            ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $base:expr, final_group) => {{
+                let w0 = sched_step!(0);
+                sha256_round!($a, $b, $c, $d, $e, $f, $g, $h, SHA256_K[$base], w0);
+                let w1 = sched_step!(1);
+                sha256_round!($h, $a, $b, $c, $d, $e, $f, $g, SHA256_K[$base + 1], w1);
+                let w2 = sched_step!(2);
+                sha256_round!($g, $h, $a, $b, $c, $d, $e, $f, SHA256_K[$base + 2], w2);
+                let w3 = sched_step!(3);
+                sha256_round!($f, $g, $h, $a, $b, $c, $d, $e, SHA256_K[$base + 3], w3);
+                let w4 = sched_step!(4);
+                sha256_round!($e, $f, $g, $h, $a, $b, $c, $d, SHA256_K[$base + 4], w4);
+                let w5 = sched_step!(5);
+                sha256_round!($d, $e, $f, $g, $h, $a, $b, $c, SHA256_K[$base + 5], w5);
+                let w6 = sched_step!(6);
+                sha256_round!($c, $d, $e, $f, $g, $h, $a, $b, SHA256_K[$base + 6], w6);
+                let w7 = sched_step!(7);
+                sha256_round!($b, $c, $d, $e, $f, $g, $h, $a, SHA256_K[$base + 7], w7);
+
+                let w8 = sched_step!(8);
+                sha256_round!($a, $b, $c, $d, $e, $f, $g, $h, SHA256_K[$base + 8], w8);
+                let w9 = sched_step!(9);
+                sha256_round!($h, $a, $b, $c, $d, $e, $f, $g, SHA256_K[$base + 9], w9);
+                let w10 = sched_step!(10);
+                sha256_round!($g, $h, $a, $b, $c, $d, $e, $f, SHA256_K[$base + 10], w10);
+                let w11 = sched_step!(11);
+                sha256_round!($f, $g, $h, $a, $b, $c, $d, $e, SHA256_K[$base + 11], w11);
+                let w12 = sched_step!(12);
+                sha256_round!($e, $f, $g, $h, $a, $b, $c, $d, SHA256_K[$base + 12], w12);
+                let w13 = sched_step!(13);
+                sha256_round!($d, $e, $f, $g, $h, $a, $b, $c, SHA256_K[$base + 13], w13);
+                let w14 = sched_val!(14);
+                sha256_round!($c, $d, $e, $f, $g, $h, $a, $b, SHA256_K[$base + 14], w14);
+                let w15 = sched_val!(15);
+                sha256_round!($b, $c, $d, $e, $f, $g, $h, $a, SHA256_K[$base + 15], w15);
+            }};
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
 
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
+        // Rounds 0..16 (initial message schedule words).
+        sha256_round!(a, b, c, d, e, f, g, h, SHA256_K[0], w[0]);
+        sha256_round!(h, a, b, c, d, e, f, g, SHA256_K[1], w[1]);
+        sha256_round!(g, h, a, b, c, d, e, f, SHA256_K[2], w[2]);
+        sha256_round!(f, g, h, a, b, c, d, e, SHA256_K[3], w[3]);
+        sha256_round!(e, f, g, h, a, b, c, d, SHA256_K[4], w[4]);
+        sha256_round!(d, e, f, g, h, a, b, c, SHA256_K[5], w[5]);
+        sha256_round!(c, d, e, f, g, h, a, b, SHA256_K[6], w[6]);
+        sha256_round!(b, c, d, e, f, g, h, a, SHA256_K[7], w[7]);
+
+        sha256_round!(a, b, c, d, e, f, g, h, SHA256_K[8], w[8]);
+        sha256_round!(h, a, b, c, d, e, f, g, SHA256_K[9], w[9]);
+        sha256_round!(g, h, a, b, c, d, e, f, SHA256_K[10], w[10]);
+        sha256_round!(f, g, h, a, b, c, d, e, SHA256_K[11], w[11]);
+        sha256_round!(e, f, g, h, a, b, c, d, SHA256_K[12], w[12]);
+        sha256_round!(d, e, f, g, h, a, b, c, SHA256_K[13], w[13]);
+        sha256_round!(c, d, e, f, g, h, a, b, SHA256_K[14], w[14]);
+        sha256_round!(b, c, d, e, f, g, h, a, SHA256_K[15], w[15]);
+
+        // Rounds 16..64: fully unrolled with compile-time K constants and zero bounds checks.
+        round16_sched!(a, b, c, d, e, f, g, h, 16, store_tail);
+        round16_sched!(a, b, c, d, e, f, g, h, 32, store_tail);
+        round16_sched!(a, b, c, d, e, f, g, h, 48, final_group);
 
         state[0] = state[0].wrapping_add(a);
         state[1] = state[1].wrapping_add(b);
@@ -310,7 +413,7 @@ impl MerkleBatch {
         } else {
             data.len().div_ceil(CHUNK_SIZE)
         };
-        if self.descriptors.len() + chunk_count > MAX_BATCH_DESCRIPTORS {
+        if self.descriptors.len().saturating_add(chunk_count) > MAX_BATCH_DESCRIPTORS {
             return Err(MerkleBatchError::BatchDescriptorLimitExceeded {
                 current: self.descriptors.len(),
                 added: chunk_count,
@@ -329,14 +432,34 @@ impl MerkleBatch {
             return Ok(1);
         }
 
+        // Pre-validate final aligned payload length atomically before mutating self.
+        let pad_head = (4 - (self.payload.len() & 3)) & 3;
+        let pad_tail = (4 - (data.len() & 3)) & 3;
+        let final_len = self
+            .payload
+            .len()
+            .checked_add(pad_head)
+            .and_then(|v| v.checked_add(data.len()))
+            .and_then(|v| v.checked_add(pad_tail))
+            .ok_or(MerkleBatchError::PayloadOffsetOverflow)?;
+        if final_len > u32::MAX as usize {
+            return Err(MerkleBatchError::PayloadOffsetOverflow);
+        }
+
+        self.descriptors.reserve(chunk_count);
+        self.payload.reserve(pad_head + data.len() + pad_tail);
+        if pad_head > 0 {
+            self.payload.resize(self.payload.len() + pad_head, 0);
+        }
+        let base_offset = self.payload.len();
+        self.payload.extend_from_slice(data);
+        if pad_tail > 0 {
+            self.payload.resize(self.payload.len() + pad_tail, 0);
+        }
+
         for (chunk_idx, slice) in data.chunks(CHUNK_SIZE).enumerate() {
-            // Pad payload to 4-byte alignment for coalesced u32 SSBO reads on RTX 3070.
-            while self.payload.len() % 4 != 0 {
-                self.payload.push(0);
-            }
-            let offset = u32::try_from(self.payload.len())
-                .map_err(|_| MerkleBatchError::PayloadOffsetOverflow)?;
-            self.payload.extend_from_slice(slice);
+            // CHUNK_SIZE (65,536) is 4-byte aligned, so every chunk offset stays 4-byte aligned.
+            let offset = (base_offset + chunk_idx * CHUNK_SIZE) as u32;
             self.descriptors.push(HashBatchDescriptor {
                 file_id,
                 chunk_index: chunk_idx as u32,
@@ -344,16 +467,12 @@ impl MerkleBatch {
                 byte_len: slice.len() as u32,
             });
         }
-        // Final 4-byte tail alignment.
-        while self.payload.len() % 4 != 0 {
-            self.payload.push(0);
-        }
         Ok(chunk_count as u32)
     }
 
     /// Packs all descriptors into flat `u32` words for `@binding(0)`.
     pub fn descriptor_words(&self) -> Vec<u32> {
-        let mut out = Vec::with_capacity(self.descriptors.len() * 4);
+        let mut out = Vec::with_capacity(self.descriptors.len().saturating_mul(4));
         for d in &self.descriptors {
             out.extend_from_slice(&d.to_words());
         }
@@ -364,9 +483,9 @@ impl MerkleBatch {
     /// for the parallel chunk hashing pass.
     pub fn chunk_dispatch_plan(&self, vram_payload_offset: u64) -> ComputeDispatchPlan {
         let n = self.descriptors.len() as u64;
-        let desc_bytes = n * 16;
+        let desc_bytes = n.saturating_mul(16);
         let payload_bytes = self.payload.len() as u64;
-        let out_bytes = n * 32;
+        let out_bytes = n.saturating_mul(32);
         ComputeDispatchPlan {
             engine: ComputeEngineKind::MerkleChunkHash,
             nv_compute_class: NV_CLASS_AMPERE_COMPUTE,
@@ -400,7 +519,7 @@ impl MerkleBatch {
             ],
             dma_upload: Some(DmaCopyDescriptor {
                 engine_class: NV_CLASS_DMA_COPY_A,
-                src_byte_len: desc_bytes + payload_bytes,
+                src_byte_len: desc_bytes.saturating_add(payload_bytes),
                 dst_vram_offset: vram_payload_offset,
                 alignment: 256,
             }),
@@ -424,14 +543,14 @@ impl MerkleBatch {
                     binding: 0,
                     name: "nodes_in",
                     access: BufferAccess::ReadOnly,
-                    byte_len: (input_node_count as u64) * 32,
+                    byte_len: (input_node_count as u64).saturating_mul(32),
                 },
                 StorageBufferBinding {
                     set: 0,
                     binding: 1,
                     name: "nodes_out",
                     access: BufferAccess::ReadWrite,
-                    byte_len: out_count * 32,
+                    byte_len: out_count.saturating_mul(32),
                 },
             ],
             dma_upload: None,
@@ -440,34 +559,90 @@ impl MerkleBatch {
 }
 
 /// Computes the domain-separated leaf chunk hash: `SHA256(0x00 || chunk_index_le || data)`.
+#[inline]
 pub fn hash_leaf_chunk(chunk_index: u32, data: &[u8]) -> ChunkDigest {
+    let idx_bytes = chunk_index.to_le_bytes();
     let mut h = Sha256::new();
-    h.update(&[DOMAIN_LEAF]);
-    h.update(&chunk_index.to_le_bytes());
-    h.update(data);
+    let prefix = [
+        DOMAIN_LEAF,
+        idx_bytes[0],
+        idx_bytes[1],
+        idx_bytes[2],
+        idx_bytes[3],
+    ];
+    if data.len() >= 59 {
+        // Build the first 64-byte block directly on the stack to eliminate buffer-fill branches.
+        let mut first = [0u8; 64];
+        first[..5].copy_from_slice(&prefix);
+        first[5..64].copy_from_slice(&data[..59]);
+        Sha256::compress(&mut h.state, &first);
+        h.total_bytes = 64;
+        h.update(&data[59..]);
+    } else {
+        h.update(&prefix);
+        h.update(data);
+    }
     ChunkDigest(h.finalize())
 }
 
 /// Computes the domain-separated internal Merkle node hash: `SHA256(0x01 || left || right)`.
+#[inline]
 pub fn hash_internal_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(&[DOMAIN_NODE]);
-    h.update(left);
-    h.update(right);
-    h.finalize()
+    // Fixed 65-byte input (520 bits = 0x208): exactly two 64-byte SHA-256 blocks, zero buffering overhead.
+    let mut b0 = [0u8; 64];
+    b0[0] = DOMAIN_NODE;
+    b0[1..33].copy_from_slice(left);
+    b0[33..64].copy_from_slice(&right[..31]);
+
+    let mut b1 = [0u8; 64];
+    b1[0] = right[31];
+    b1[1] = 0x80;
+    b1[62] = 0x02;
+    b1[63] = 0x08;
+
+    let mut state = SHA256_H0;
+    Sha256::compress(&mut state, &b0);
+    Sha256::compress(&mut state, &b1);
+    Sha256::state_to_bytes(&state)
+}
+
+#[inline]
+fn descriptor_slice<'a>(payload: &'a [u8], d: &HashBatchDescriptor) -> &'a [u8] {
+    let start = d.byte_offset as usize;
+    start
+        .checked_add(d.byte_len as usize)
+        .and_then(|end| payload.get(start..end))
+        .unwrap_or(&[])
 }
 
 /// Bit-exact CPU reference executor for a [`MerkleBatch`].
 pub fn execute_batch_cpu(batch: &MerkleBatch) -> Vec<ChunkDigest> {
-    batch
-        .descriptors
-        .iter()
-        .map(|d| {
-            let start = d.byte_offset as usize;
-            let end = start + d.byte_len as usize;
-            hash_leaf_chunk(d.chunk_index, &batch.payload[start..end])
-        })
-        .collect()
+    let mut out = Vec::with_capacity(batch.descriptors.len());
+    for d in &batch.descriptors {
+        out.push(hash_leaf_chunk(d.chunk_index, descriptor_slice(&batch.payload, d)));
+    }
+    out
+}
+
+/// Reduces a mutable slice of 32-byte digests in-place into a single Merkle root.
+#[inline]
+fn reduce_levels_in_place(buf: &mut [[u8; 32]]) -> [u8; 32] {
+    let mut len = buf.len();
+    while len > 1 {
+        let pairs = len / 2;
+        for j in 0..pairs {
+            let left = buf[j * 2];
+            let right = buf[j * 2 + 1];
+            buf[j] = hash_internal_node(&left, &right);
+        }
+        if (len & 1) != 0 {
+            buf[pairs] = buf[len - 1];
+            len = pairs + 1;
+        } else {
+            len = pairs;
+        }
+    }
+    buf[0]
 }
 
 /// Reduces a slice of chunk digests into a single 32-byte Merkle root digest.
@@ -475,37 +650,49 @@ pub fn execute_batch_cpu(batch: &MerkleBatch) -> Vec<ChunkDigest> {
 /// Odd trailing nodes at any level are promoted directly without duplication, matching
 /// the GPU reduction shader's boundary rule.
 pub fn reduce_merkle_root_cpu(digests: &[ChunkDigest]) -> [u8; 32] {
-    if digests.is_empty() {
-        return sha256(&[DOMAIN_LEAF]);
-    }
-    let mut level: Vec<[u8; 32]> = digests.iter().map(|d| d.0).collect();
-    while level.len() > 1 {
-        let mut next = Vec::with_capacity(level.len().div_ceil(2));
-        let mut i = 0;
-        while i < level.len() {
-            if i + 1 < level.len() {
-                next.push(hash_internal_node(&level[i], &level[i + 1]));
-            } else {
-                next.push(level[i]);
+    match digests.len() {
+        0 => sha256(&[DOMAIN_LEAF]),
+        1 => digests[0].0,
+        2 => hash_internal_node(&digests[0].0, &digests[1].0),
+        n => {
+            let next_len = n.div_ceil(2);
+            let mut level = Vec::with_capacity(next_len);
+            let pairs = n / 2;
+            for j in 0..pairs {
+                level.push(hash_internal_node(&digests[j * 2].0, &digests[j * 2 + 1].0));
             }
-            i += 2;
+            if (n & 1) != 0 {
+                level.push(digests[n - 1].0);
+            }
+            reduce_levels_in_place(&mut level)
         }
-        level = next;
     }
-    level[0]
 }
 
 /// Hashes an entire file tree `(file_id, path_hash, bytes)` into per-file Merkle roots
 /// and a combined tree root digest.
 pub fn hash_file_tree_cpu(files: &[(u32, u64, &[u8])]) -> (Vec<FileTreeEntry>, [u8; 32]) {
     let mut entries = Vec::with_capacity(files.len());
-    let mut file_roots = Vec::with_capacity(files.len());
+    let mut file_roots: Vec<[u8; 32]> = Vec::with_capacity(files.len());
+    let mut chunk_scratch: Vec<[u8; 32]> = Vec::new();
 
     for &(file_id, path_hash, data) in files {
-        let mut batch = MerkleBatch::new();
-        let chunk_count = batch.push_file(file_id, data).unwrap_or(0);
-        let chunk_digests = execute_batch_cpu(&batch);
-        let root_digest = reduce_merkle_root_cpu(&chunk_digests);
+        let (root_digest, chunk_count) = if data.len() <= CHUNK_SIZE {
+            // Fast path: 0-byte or single-chunk file — zero copies, zero extra allocations.
+            (hash_leaf_chunk(0, data).0, 1u32)
+        } else {
+            let chunks = data.len().div_ceil(CHUNK_SIZE);
+            if chunks > MAX_BATCH_DESCRIPTORS {
+                (sha256(&[DOMAIN_LEAF]), 0u32)
+            } else {
+                chunk_scratch.clear();
+                chunk_scratch.reserve(chunks);
+                for (chunk_idx, slice) in data.chunks(CHUNK_SIZE).enumerate() {
+                    chunk_scratch.push(hash_leaf_chunk(chunk_idx as u32, slice).0);
+                }
+                (reduce_levels_in_place(&mut chunk_scratch), chunks as u32)
+            }
+        };
         entries.push(FileTreeEntry {
             file_id,
             path_hash,
@@ -513,37 +700,119 @@ pub fn hash_file_tree_cpu(files: &[(u32, u64, &[u8])]) -> (Vec<FileTreeEntry>, [
             byte_len: data.len() as u64,
             chunk_count,
         });
-        file_roots.push(ChunkDigest(root_digest));
+        file_roots.push(root_digest);
     }
 
-    let tree_root = reduce_merkle_root_cpu(&file_roots);
+    let tree_root = if file_roots.is_empty() {
+        sha256(&[DOMAIN_LEAF])
+    } else {
+        reduce_levels_in_place(&mut file_roots)
+    };
     (entries, tree_root)
+}
+
+#[inline]
+fn is_strictly_sorted_by_id(entries: &[FileTreeEntry]) -> bool {
+    entries.windows(2).all(|w| w[0].file_id < w[1].file_id)
+}
+
+/// Normalizes an unsorted or duplicate-ID slice into strictly ascending `(file_id, last_index)`
+/// matching `BTreeMap::collect` last-write-wins semantics.
+fn normalize_entries(entries: &[FileTreeEntry]) -> Vec<(u32, usize)> {
+    let mut idx: Vec<(u32, usize)> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.file_id, i))
+        .collect();
+    idx.sort_unstable();
+    let mut write = 0usize;
+    let mut read = 0usize;
+    while read < idx.len() {
+        let fid = idx[read].0;
+        let mut last_i = idx[read].1;
+        read += 1;
+        while read < idx.len() && idx[read].0 == fid {
+            last_i = idx[read].1;
+            read += 1;
+        }
+        idx[write] = (fid, last_i);
+        write += 1;
+    }
+    idx.truncate(write);
+    idx
 }
 
 /// Computes an incremental dirty-file diff between `old` and `new` tree snapshots.
 pub fn diff_trees(old: &[FileTreeEntry], new: &[FileTreeEntry]) -> TreeDiff {
-    let old_map: BTreeMap<u32, &FileTreeEntry> = old.iter().map(|e| (e.file_id, e)).collect();
-    let new_map: BTreeMap<u32, &FileTreeEntry> = new.iter().map(|e| (e.file_id, e)).collect();
-
     let mut diff = TreeDiff::default();
-    for (&id, new_entry) in &new_map {
-        match old_map.get(&id) {
-            None => diff.added.push(id),
-            Some(old_entry) => {
-                if old_entry.root_digest == new_entry.root_digest
-                    && old_entry.byte_len == new_entry.byte_len
-                {
-                    diff.unchanged.push(id);
+
+    // Fast path: both snapshots strictly sorted by file_id -> O(N + M) zero-intermediate-alloc merge join.
+    if is_strictly_sorted_by_id(old) && is_strictly_sorted_by_id(new) {
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < old.len() && j < new.len() {
+            let oe = &old[i];
+            let ne = &new[j];
+            if oe.file_id < ne.file_id {
+                diff.removed.push(oe.file_id);
+                i += 1;
+            } else if oe.file_id > ne.file_id {
+                diff.added.push(ne.file_id);
+                j += 1;
+            } else {
+                if oe.root_digest == ne.root_digest && oe.byte_len == ne.byte_len {
+                    diff.unchanged.push(ne.file_id);
                 } else {
-                    diff.modified.push(id);
+                    diff.modified.push(ne.file_id);
                 }
+                i += 1;
+                j += 1;
             }
         }
-    }
-    for &id in old_map.keys() {
-        if !new_map.contains_key(&id) {
-            diff.removed.push(id);
+        while i < old.len() {
+            diff.removed.push(old[i].file_id);
+            i += 1;
         }
+        while j < new.len() {
+            diff.added.push(new[j].file_id);
+            j += 1;
+        }
+        return diff;
+    }
+
+    // General path: sort compact (file_id, index) pairs and merge join.
+    let old_idx = normalize_entries(old);
+    let new_idx = normalize_entries(new);
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < old_idx.len() && j < new_idx.len() {
+        let (oid, oi) = old_idx[i];
+        let (nid, ni) = new_idx[j];
+        if oid < nid {
+            diff.removed.push(oid);
+            i += 1;
+        } else if oid > nid {
+            diff.added.push(nid);
+            j += 1;
+        } else {
+            let oe = &old[oi];
+            let ne = &new[ni];
+            if oe.root_digest == ne.root_digest && oe.byte_len == ne.byte_len {
+                diff.unchanged.push(nid);
+            } else {
+                diff.modified.push(nid);
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    while i < old_idx.len() {
+        diff.removed.push(old_idx[i].0);
+        i += 1;
+    }
+    while j < new_idx.len() {
+        diff.added.push(new_idx[j].0);
+        j += 1;
     }
     diff
 }
@@ -553,14 +822,19 @@ pub fn verify_chunk_parity(
     batch: &MerkleBatch,
     gpu_digests: &[ChunkDigest],
 ) -> Result<(), MerkleBatchError> {
-    let cpu_digests = execute_batch_cpu(batch);
-    if cpu_digests.len() != gpu_digests.len() {
+    if batch.descriptors.len() != gpu_digests.len() {
         return Err(MerkleBatchError::DigestCountMismatch {
-            expected: cpu_digests.len(),
+            expected: batch.descriptors.len(),
             actual: gpu_digests.len(),
         });
     }
-    for (idx, (&expected, &actual)) in cpu_digests.iter().zip(gpu_digests.iter()).enumerate() {
+    for (idx, (desc, &actual)) in batch
+        .descriptors
+        .iter()
+        .zip(gpu_digests.iter())
+        .enumerate()
+    {
+        let expected = hash_leaf_chunk(desc.chunk_index, descriptor_slice(&batch.payload, desc));
         if expected != actual {
             return Err(MerkleBatchError::DigestParityMismatch {
                 chunk_idx: idx,

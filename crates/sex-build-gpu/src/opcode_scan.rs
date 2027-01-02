@@ -49,20 +49,14 @@ impl OpcodeKind {
 /// - `0F 01 EF` => `Wrpkru`
 /// - `0F AE modrm` with `((modrm >> 3) & 7) == 5 && (modrm >> 6) != 3` => `Xrstor`
 /// - `0F C7 modrm` with `((modrm >> 3) & 7) == 3 && (modrm >> 6) != 3` => `Xrstors`
-#[inline]
+#[inline(always)]
 pub const fn classify_after_0f(b1: u8, b2: u8) -> Option<OpcodeKind> {
-    if b1 == 0x01 && b2 == 0xEF {
-        return Some(OpcodeKind::Wrpkru);
+    match b1 {
+        0x01 if b2 == 0xEF => Some(OpcodeKind::Wrpkru),
+        0xAE if (b2 & 0x38) == 0x28 && b2 < 0xC0 => Some(OpcodeKind::Xrstor),
+        0xC7 if (b2 & 0x38) == 0x18 && b2 < 0xC0 => Some(OpcodeKind::Xrstors),
+        _ => None,
     }
-    let reg = (b2 >> 3) & 7;
-    let is_memory = (b2 >> 6) != 3;
-    if b1 == 0xAE && reg == 5 && is_memory {
-        return Some(OpcodeKind::Xrstor);
-    }
-    if b1 == 0xC7 && reg == 3 && is_memory {
-        return Some(OpcodeKind::Xrstors);
-    }
-    None
 }
 
 /// Flat SSBO descriptor for one executable `.text` segment in a whole-OS scan batch (24 bytes).
@@ -143,20 +137,37 @@ impl TextScanBatch {
         flags: u32,
         text: &[u8],
     ) -> Result<(), ScanError> {
-        while self.flat_text.len() % 4 != 0 {
-            self.flat_text.push(0x90);
-        }
+        let pad_head = (4 - (self.flat_text.len() & 3)) & 3;
+        let flat_offset_usize = self
+            .flat_text
+            .len()
+            .checked_add(pad_head)
+            .ok_or(ScanError::BufferOffsetOverflow)?;
         let flat_offset =
-            u32::try_from(self.flat_text.len()).map_err(|_| ScanError::BufferOffsetOverflow)?;
+            u32::try_from(flat_offset_usize).map_err(|_| ScanError::BufferOffsetOverflow)?;
         let byte_len = u32::try_from(text.len()).map_err(|_| ScanError::BufferOffsetOverflow)?;
-        self.flat_text.extend_from_slice(text);
         // Ensure at least 2 safe NOP bytes after the segment and 4-byte alignment so GPU
         // u32 loads at segment tail never read out-of-bounds or bleed across segments.
-        self.flat_text.push(0x90);
-        self.flat_text.push(0x90);
-        while self.flat_text.len() % 4 != 0 {
-            self.flat_text.push(0x90);
+        let unaligned_tail = flat_offset_usize
+            .checked_add(text.len())
+            .and_then(|v| v.checked_add(2))
+            .ok_or(ScanError::BufferOffsetOverflow)?;
+        let pad_tail = (4 - (unaligned_tail & 3)) & 3;
+        let final_len = unaligned_tail
+            .checked_add(pad_tail)
+            .ok_or(ScanError::BufferOffsetOverflow)?;
+        if final_len > u32::MAX as usize {
+            return Err(ScanError::BufferOffsetOverflow);
         }
+
+        self.flat_text.reserve(pad_head + text.len() + 2 + pad_tail);
+        if pad_head > 0 {
+            self.flat_text.resize(self.flat_text.len() + pad_head, 0x90);
+        }
+        self.flat_text.extend_from_slice(text);
+        self.flat_text
+            .resize(self.flat_text.len() + 2 + pad_tail, 0x90);
+
         self.segments.push(TextSegmentDesc {
             binary_id,
             flat_offset,
@@ -170,7 +181,7 @@ impl TextScanBatch {
 
     /// Serializes segment descriptors into flat `u32` words for `@binding(0)`.
     pub fn descriptor_words(&self) -> Vec<u32> {
-        let mut out = Vec::with_capacity(self.segments.len() * 6);
+        let mut out = Vec::with_capacity(self.segments.len().saturating_mul(6));
         for s in &self.segments {
             out.extend_from_slice(&s.to_words());
         }
@@ -180,8 +191,8 @@ impl TextScanBatch {
     /// Builds the `0xC7C0` compute dispatch plan for scanning every byte offset in parallel.
     pub fn dispatch_plan(&self, max_violations: u32, vram_offset: u64) -> ComputeDispatchPlan {
         let total_bytes = self.flat_text.len() as u64;
-        let desc_bytes = (self.segments.len() as u64) * 24;
-        let out_bytes = 4 + (max_violations as u64) * 12;
+        let desc_bytes = (self.segments.len() as u64).saturating_mul(24);
+        let out_bytes = 4u64.saturating_add((max_violations as u64).saturating_mul(12));
         ComputeDispatchPlan {
             engine: ComputeEngineKind::OpcodeScan,
             nv_compute_class: NV_CLASS_AMPERE_COMPUTE,
@@ -218,7 +229,7 @@ impl TextScanBatch {
             ],
             dma_upload: Some(DmaCopyDescriptor {
                 engine_class: NV_CLASS_DMA_COPY_A,
-                src_byte_len: desc_bytes + total_bytes,
+                src_byte_len: desc_bytes.saturating_add(total_bytes),
                 dst_vram_offset: vram_offset,
                 alignment: 256,
             }),
@@ -226,22 +237,74 @@ impl TextScanBatch {
     }
 }
 
-/// Bit-exact 64-bit SWAR CPU reference scanner for a single `.text` segment.
-///
-/// Uses SWAR byte-broadcast (`0x0F0F_0F0F_0F0F_0F0F`) to skip clean 8-byte words in O(1)
-/// and inspects every candidate `0x0F` offset with exact boundary handling.
-pub fn scan_segment_swar(binary_id: u32, bytes: &[u8]) -> Vec<OpcodeViolation> {
-    let mut violations = Vec::new();
-    if bytes.len() < 3 {
-        return violations;
-    }
-    let limit = bytes.len() - 2;
-
+#[inline(always)]
+fn swar_mask_0f(word: u64) -> u64 {
     const MASK_0F: u64 = 0x0F0F_0F0F_0F0F_0F0F;
     const LO_BITS: u64 = 0x0101_0101_0101_0101;
     const HI_BITS: u64 = 0x8080_8080_8080_8080;
+    let x = word ^ MASK_0F;
+    x.wrapping_sub(LO_BITS) & !x & HI_BITS
+}
 
+#[inline(always)]
+fn drain_swar_hits(
+    binary_id: u32,
+    bytes: &[u8],
+    base: usize,
+    mut hits: u64,
+    violations: &mut Vec<OpcodeViolation>,
+) {
+    while hits != 0 {
+        let lane = (hits.trailing_zeros() >> 3) as usize;
+        let pos = base + lane;
+        if let Some(kind) = classify_after_0f(bytes[pos + 1], bytes[pos + 2]) {
+            violations.push(OpcodeViolation {
+                binary_id,
+                offset: pos as u32,
+                kind,
+            });
+        }
+        hits &= hits - 1;
+    }
+}
+
+fn scan_segment_swar_into(binary_id: u32, bytes: &[u8], violations: &mut Vec<OpcodeViolation>) {
+    if bytes.len() < 3 {
+        return;
+    }
+    let limit = bytes.len() - 2;
     let mut i = 0usize;
+
+    // 4x unrolled 32-byte SWAR scan for maximum memory-level & instruction-level parallelism.
+    while i + 32 <= limit {
+        let blk = &bytes[i..i + 32];
+        let w0 = u64::from_le_bytes([blk[0], blk[1], blk[2], blk[3], blk[4], blk[5], blk[6], blk[7]]);
+        let w1 = u64::from_le_bytes([blk[8], blk[9], blk[10], blk[11], blk[12], blk[13], blk[14], blk[15]]);
+        let w2 = u64::from_le_bytes([blk[16], blk[17], blk[18], blk[19], blk[20], blk[21], blk[22], blk[23]]);
+        let w3 = u64::from_le_bytes([blk[24], blk[25], blk[26], blk[27], blk[28], blk[29], blk[30], blk[31]]);
+
+        let h0 = swar_mask_0f(w0);
+        let h1 = swar_mask_0f(w1);
+        let h2 = swar_mask_0f(w2);
+        let h3 = swar_mask_0f(w3);
+
+        if (h0 | h1 | h2 | h3) != 0 {
+            if h0 != 0 {
+                drain_swar_hits(binary_id, bytes, i, h0, violations);
+            }
+            if h1 != 0 {
+                drain_swar_hits(binary_id, bytes, i + 8, h1, violations);
+            }
+            if h2 != 0 {
+                drain_swar_hits(binary_id, bytes, i + 16, h2, violations);
+            }
+            if h3 != 0 {
+                drain_swar_hits(binary_id, bytes, i + 24, h3, violations);
+            }
+        }
+        i += 32;
+    }
+
     while i + 8 <= limit {
         let word = u64::from_le_bytes([
             bytes[i],
@@ -253,19 +316,9 @@ pub fn scan_segment_swar(binary_id: u32, bytes: &[u8]) -> Vec<OpcodeViolation> {
             bytes[i + 6],
             bytes[i + 7],
         ]);
-        let x = word ^ MASK_0F;
-        let mut hits = x.wrapping_sub(LO_BITS) & !x & HI_BITS;
-        while hits != 0 {
-            let lane = (hits.trailing_zeros() / 8) as usize;
-            let pos = i + lane;
-            if let Some(kind) = classify_after_0f(bytes[pos + 1], bytes[pos + 2]) {
-                violations.push(OpcodeViolation {
-                    binary_id,
-                    offset: pos as u32,
-                    kind,
-                });
-            }
-            hits &= hits - 1;
+        let hits = swar_mask_0f(word);
+        if hits != 0 {
+            drain_swar_hits(binary_id, bytes, i, hits, violations);
         }
         i += 8;
     }
@@ -282,7 +335,15 @@ pub fn scan_segment_swar(binary_id: u32, bytes: &[u8]) -> Vec<OpcodeViolation> {
         }
         i += 1;
     }
+}
 
+/// Bit-exact 64-bit SWAR CPU reference scanner for a single `.text` segment.
+///
+/// Uses 4x-unrolled 64-bit SWAR byte-broadcast (`0x0F0F_0F0F_0F0F_0F0F`) to skip clean
+/// 32-byte blocks in O(1) and inspects every candidate `0x0F` offset with exact boundary handling.
+pub fn scan_segment_swar(binary_id: u32, bytes: &[u8]) -> Vec<OpcodeViolation> {
+    let mut violations = Vec::new();
+    scan_segment_swar_into(binary_id, bytes, &mut violations);
     violations
 }
 
@@ -311,9 +372,12 @@ pub fn scan_batch_cpu(batch: &TextScanBatch) -> Vec<OpcodeViolation> {
     let mut all = Vec::new();
     for seg in &batch.segments {
         let start = seg.flat_offset as usize;
-        let end = start + seg.byte_len as usize;
-        let hits = scan_segment_swar(seg.binary_id, &batch.flat_text[start..end]);
-        all.extend(hits);
+        if let Some(slice) = start
+            .checked_add(seg.byte_len as usize)
+            .and_then(|end| batch.flat_text.get(start..end))
+        {
+            scan_segment_swar_into(seg.binary_id, slice, &mut all);
+        }
     }
     all
 }
@@ -324,9 +388,18 @@ pub fn verify_scan_parity(
     gpu_violations: &[OpcodeViolation],
 ) -> Result<(), ScanError> {
     let mut cpu = scan_batch_cpu(batch);
+    if cpu.len() != gpu_violations.len() {
+        return Err(ScanError::ParityMismatch {
+            cpu_count: cpu.len(),
+            gpu_count: gpu_violations.len(),
+        });
+    }
+    if cpu.as_slice() == gpu_violations {
+        return Ok(());
+    }
     let mut gpu = gpu_violations.to_vec();
-    cpu.sort();
-    gpu.sort();
+    cpu.sort_unstable();
+    gpu.sort_unstable();
     if cpu != gpu {
         return Err(ScanError::ParityMismatch {
             cpu_count: cpu.len(),

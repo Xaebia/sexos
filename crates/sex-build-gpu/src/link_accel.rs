@@ -10,7 +10,6 @@
 //! Each stage emits a WGSL + valid SPIR-V 1.5 compute shader, an Ampere `0xC7C0`
 //! dispatch plan, and a bit-exact CPU reference executor.
 
-use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -76,8 +75,139 @@ impl MergedStringTable {
     /// Looks up the merged NUL-terminated string bytes for a given remap record.
     pub fn slice_for(&self, remap: &StringRemap) -> &[u8] {
         let start = remap.new_offset as usize;
-        let end = start + remap.len as usize;
-        &self.data[start..end]
+        start
+            .checked_add(remap.len as usize)
+            .and_then(|end| self.data.get(start..end))
+            .unwrap_or(&[])
+    }
+}
+
+/// 64-bit SWAR NUL-byte scanner returning the relative index of the first `0x00` byte,
+/// or `bytes.len()` if none is found.
+#[inline]
+fn memchr_zero_swar(bytes: &[u8]) -> usize {
+    const LO_BITS: u64 = 0x0101_0101_0101_0101;
+    const HI_BITS: u64 = 0x8080_8080_8080_8080;
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        let z = w.wrapping_sub(LO_BITS) & !w & HI_BITS;
+        if z != 0 {
+            return i + ((z.trailing_zeros() >> 3) as usize);
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+#[derive(Clone, Copy)]
+struct InternSlot {
+    hash: u64,
+    offset: u32,
+    len: u32,
+}
+
+const INTERN_EMPTY: u32 = u32::MAX;
+
+#[inline(always)]
+fn mix_intern_hash(h: u64) -> usize {
+    let x = h ^ (h >> 33);
+    x.wrapping_mul(0xff51_afd7_ed55_8ccd) as usize
+}
+
+/// Flat zero-copy open-addressed string interning table referencing `out_data` slices directly.
+struct FlatStringInterner {
+    slots: Vec<InternSlot>,
+    mask: usize,
+    len: usize,
+}
+
+impl FlatStringInterner {
+    fn with_capacity(initial_pow2: usize) -> Self {
+        let cap = initial_pow2.max(64).next_power_of_two();
+        Self {
+            slots: vec![
+                InternSlot {
+                    hash: 0,
+                    offset: INTERN_EMPTY,
+                    len: 0,
+                };
+                cap
+            ],
+            mask: cap - 1,
+            len: 0,
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_cap = self.slots.len().saturating_mul(2);
+        let new_mask = new_cap - 1;
+        let mut new_slots = vec![
+            InternSlot {
+                hash: 0,
+                offset: INTERN_EMPTY,
+                len: 0,
+            };
+            new_cap
+        ];
+        for s in &self.slots {
+            if s.offset != INTERN_EMPTY {
+                let mut idx = mix_intern_hash(s.hash) & new_mask;
+                while new_slots[idx].offset != INTERN_EMPTY {
+                    idx = (idx + 1) & new_mask;
+                }
+                new_slots[idx] = *s;
+            }
+        }
+        self.slots = new_slots;
+        self.mask = new_mask;
+    }
+
+    #[inline]
+    fn intern(&mut self, hash: u64, slice: &[u8], out_data: &mut Vec<u8>) -> u32 {
+        if self.len.saturating_mul(2) >= self.slots.len() {
+            self.grow();
+        }
+        let slice_len = slice.len() as u32;
+        let mut idx = mix_intern_hash(hash) & self.mask;
+        loop {
+            let entry = self.slots[idx];
+            if entry.offset == INTERN_EMPTY {
+                let off = out_data.len() as u32;
+                out_data.extend_from_slice(slice);
+                out_data.push(0);
+                self.slots[idx] = InternSlot {
+                    hash,
+                    offset: off,
+                    len: slice_len,
+                };
+                self.len += 1;
+                return off;
+            }
+            if entry.hash == hash && entry.len == slice_len {
+                let off = entry.offset as usize;
+                if &out_data[off..off + slice.len()] == slice {
+                    return entry.offset;
+                }
+            }
+            idx = (idx + 1) & self.mask;
+        }
     }
 }
 
@@ -86,33 +216,23 @@ impl MergedStringTable {
 /// Extracts every NUL-terminated string from all input sections, deduplicates identical
 /// strings deterministically in encounter order, and emits per-input offset remaps.
 pub fn merge_string_sections_cpu(sections: &[StringSectionInput]) -> MergedStringTable {
-    let mut out_data = Vec::new();
-    let mut remaps = Vec::new();
-    // Keyed by (fnv1a_64, exact bytes) to guarantee collision-free deduplication.
-    let mut intern: BTreeMap<(u64, Vec<u8>), u32> = BTreeMap::new();
+    let total_bytes: usize = sections.iter().map(|s| s.data.len()).sum();
+    let mut out_data = Vec::with_capacity((total_bytes / 4).min(262_144));
+    let mut remaps = Vec::with_capacity(total_bytes / 24);
+    let init_slots = (total_bytes / 256)
+        .clamp(64, 4_096)
+        .next_power_of_two();
+    let mut intern = FlatStringInterner::with_capacity(init_slots);
     let mut input_count = 0usize;
 
     for sec in sections {
+        let data = sec.data.as_slice();
         let mut pos = 0usize;
-        while pos < sec.data.len() {
-            let rel_nul = sec.data[pos..]
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(sec.data.len() - pos);
-            let slice = &sec.data[pos..pos + rel_nul];
+        while pos < data.len() {
+            let rel_nul = memchr_zero_swar(&data[pos..]);
+            let slice = &data[pos..pos + rel_nul];
             let hash = fnv1a_64(slice);
-            let key = (hash, slice.to_vec());
-
-            let new_offset = match intern.get(&key) {
-                Some(&off) => off,
-                None => {
-                    let off = out_data.len() as u32;
-                    out_data.extend_from_slice(slice);
-                    out_data.push(0);
-                    intern.insert(key, off);
-                    off
-                }
-            };
+            let new_offset = intern.intern(hash, slice, &mut out_data);
 
             remaps.push(StringRemap {
                 object_id: sec.object_id,
@@ -122,14 +242,14 @@ pub fn merge_string_sections_cpu(sections: &[StringSectionInput]) -> MergedStrin
                 hash,
             });
             input_count += 1;
-            pos += rel_nul + 1;
+            pos = pos.saturating_add(rel_nul).saturating_add(1);
         }
     }
 
     MergedStringTable {
         data: out_data,
         remaps,
-        unique_count: intern.len(),
+        unique_count: intern.len,
         input_count,
     }
 }
@@ -151,7 +271,7 @@ pub fn string_merge_dispatch_plan(total_strings: usize, raw_bytes: usize) -> Com
                 binding: 0,
                 name: "string_descs",
                 access: BufferAccess::ReadOnly,
-                byte_len: n * 16,
+                byte_len: n.saturating_mul(16),
             },
             StorageBufferBinding {
                 set: 0,
@@ -165,7 +285,7 @@ pub fn string_merge_dispatch_plan(total_strings: usize, raw_bytes: usize) -> Com
                 binding: 2,
                 name: "hashes_out",
                 access: BufferAccess::ReadWrite,
-                byte_len: n * 8,
+                byte_len: n.saturating_mul(8),
             },
         ],
         dma_upload: None,
@@ -187,10 +307,13 @@ pub struct SymbolInput {
 
 impl SymbolInput {
     /// Extracts this symbol's name bytes from `string_pool`.
+    #[inline]
     pub fn name<'a>(&self, string_pool: &'a [u8]) -> &'a [u8] {
         let start = self.name_offset as usize;
-        let end = start + self.name_len as usize;
-        &string_pool[start..end]
+        start
+            .checked_add(self.name_len as usize)
+            .and_then(|end| string_pool.get(start..end))
+            .unwrap_or(&[])
     }
 }
 
@@ -214,7 +337,7 @@ impl SymbolHashTable {
     /// Builds a deterministic open-addressed symbol hash table (load factor <= 0.5).
     pub fn build_cpu(string_pool: &[u8], symbols: &[SymbolInput]) -> Self {
         let min_cap = (symbols.len().saturating_mul(2)).max(8);
-        let capacity = min_cap.next_power_of_two();
+        let capacity = min_cap.checked_next_power_of_two().unwrap_or(1 << 30);
         let mask = capacity - 1;
         let mut buckets = vec![
             SymbolBucket {
@@ -247,19 +370,26 @@ impl SymbolHashTable {
     }
 
     /// Resolves a symbol by exact name against `string_pool`.
+    #[inline]
     pub fn lookup(&self, string_pool: &[u8], name: &[u8]) -> Option<&SymbolInput> {
+        let cap = self.capacity;
+        if cap == 0 || !cap.is_power_of_two() || self.buckets.len() < cap {
+            return None;
+        }
+        let buckets = &self.buckets[..cap];
         let h = elf_gnu_hash(name);
-        let mask = self.capacity - 1;
+        let mask = cap - 1;
         let mut slot = (h as usize) & mask;
-        for _ in 0..self.capacity {
-            let bucket = self.buckets[slot];
+        for _ in 0..cap {
+            let bucket = buckets[slot];
             if bucket.symbol_index == EMPTY_BUCKET {
                 return None;
             }
             if bucket.gnu_hash == h {
-                let sym = &self.symbols[bucket.symbol_index as usize];
-                if sym.name(string_pool) == name {
-                    return Some(sym);
+                if let Some(sym) = self.symbols.get(bucket.symbol_index as usize) {
+                    if sym.name_len as usize == name.len() && sym.name(string_pool) == name {
+                        return Some(sym);
+                    }
                 }
             }
             slot = (slot + 1) & mask;
@@ -288,7 +418,7 @@ pub fn symbol_hash_dispatch_plan(
                 binding: 0,
                 name: "symbol_descs",
                 access: BufferAccess::ReadOnly,
-                byte_len: n * 16,
+                byte_len: n.saturating_mul(16),
             },
             StorageBufferBinding {
                 set: 0,
@@ -302,7 +432,7 @@ pub fn symbol_hash_dispatch_plan(
                 binding: 2,
                 name: "hash_buckets",
                 access: BufferAccess::ReadWrite,
-                byte_len: (table_capacity as u64) * 8,
+                byte_len: (table_capacity as u64).saturating_mul(8),
             },
         ],
         dma_upload: None,
@@ -379,68 +509,72 @@ impl RelocBatch {
 
     /// Bit-exact CPU reference executor applying all batched ELF64 relocations to `output`.
     pub fn apply_relocations_cpu(&self, output: &mut [u8]) -> Result<usize, RelocError> {
+        let out_len = output.len();
+        let base_vaddr = self.base_vaddr;
+        let got_vaddr = self.got_vaddr as i128;
+
         for (idx, r) in self.entries.iter().enumerate() {
             let off = r.target_offset as usize;
             match r.kind {
                 RelocKind::Abs64 => {
-                    if off + 8 > output.len() {
+                    let Some(dst) = off.checked_add(8).and_then(|end| output.get_mut(off..end)) else {
                         return Err(RelocError::OutOfBounds {
                             index: idx,
                             offset: r.target_offset,
                             width: 8,
-                            buf_len: output.len(),
+                            buf_len: out_len,
                         });
-                    }
-                    let val = (r.symbol_vaddr as i128 + r.addend as i128) as u64;
-                    output[off..off + 8].copy_from_slice(&val.to_le_bytes());
+                    };
+                    let val = r.symbol_vaddr.wrapping_add_signed(r.addend);
+                    dst.copy_from_slice(&val.to_le_bytes());
                 }
                 RelocKind::Relative => {
-                    if off + 8 > output.len() {
+                    let Some(dst) = off.checked_add(8).and_then(|end| output.get_mut(off..end)) else {
                         return Err(RelocError::OutOfBounds {
                             index: idx,
                             offset: r.target_offset,
                             width: 8,
-                            buf_len: output.len(),
+                            buf_len: out_len,
                         });
-                    }
-                    let val = (self.base_vaddr as i128 + r.addend as i128) as u64;
-                    output[off..off + 8].copy_from_slice(&val.to_le_bytes());
+                    };
+                    let val = base_vaddr.wrapping_add_signed(r.addend);
+                    dst.copy_from_slice(&val.to_le_bytes());
                 }
                 RelocKind::Pc32 | RelocKind::Plt32 => {
-                    if off + 4 > output.len() {
+                    let Some(dst) = off.checked_add(4).and_then(|end| output.get_mut(off..end)) else {
                         return Err(RelocError::OutOfBounds {
                             index: idx,
                             offset: r.target_offset,
                             width: 4,
-                            buf_len: output.len(),
+                            buf_len: out_len,
                         });
-                    }
+                    };
                     let val = (r.symbol_vaddr as i128) + (r.addend as i128) - (r.place_vaddr as i128);
                     let narrowed = i32::try_from(val).map_err(|_| RelocError::Signed32Overflow {
                         index: idx,
                         value: val,
                     })?;
-                    output[off..off + 4].copy_from_slice(&narrowed.to_le_bytes());
+                    dst.copy_from_slice(&narrowed.to_le_bytes());
                 }
                 RelocKind::GotPcRel => {
-                    if off + 4 > output.len() {
+                    let Some(dst) = off.checked_add(4).and_then(|end| output.get_mut(off..end)) else {
                         return Err(RelocError::OutOfBounds {
                             index: idx,
                             offset: r.target_offset,
                             width: 4,
-                            buf_len: output.len(),
+                            buf_len: out_len,
                         });
-                    }
+                    };
                     // G + GOT + A - P (where symbol_vaddr carries G, the GOT slot offset)
                     let val = (r.symbol_vaddr as i128)
-                        + (self.got_vaddr as i128)
+                        + got_vaddr
                         + (r.addend as i128)
                         - (r.place_vaddr as i128);
                     let narrowed = i32::try_from(val).map_err(|_| RelocError::Signed32Overflow {
                         index: idx,
                         value: val,
                     })?;
-                    output[off..off + 4].copy_from_slice(&narrowed.to_le_bytes());
+                    dst.copy_from_slice(&narrowed.to_le_bytes());
                 }
             }
         }
@@ -464,7 +598,7 @@ impl RelocBatch {
                     binding: 0,
                     name: "reloc_entries",
                     access: BufferAccess::ReadOnly,
-                    byte_len: n * 32,
+                    byte_len: n.saturating_mul(32),
                 },
                 StorageBufferBinding {
                     set: 0,
