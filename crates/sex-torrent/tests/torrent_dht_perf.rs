@@ -901,6 +901,93 @@ fn session_remove_cleans_owners_and_aliases() {
     assert!(!sess.on_peer_bytes(200, &hs2, 30).is_empty());
 }
 
+#[test]
+fn session_sequential_skips_inflight_pieces_across_peers() {
+    let num_pieces: u32 = 16;
+    let piece_len: u32 = 4 * BLOCK_SIZE; // 4 blocks per piece
+    let layout = TorrentLayout::single("seq.bin", num_pieces as u64 * piece_len as u64, piece_len).unwrap();
+    let ih = InfoHashes::V1(InfoHashV1([0x77; 20]));
+
+    let mut params = TorrentParams::new(ih, PeerId([0x11; 20]));
+    params.layout = Some(layout);
+    params.config.peer.min_queue = 8;
+    params.config.peer.max_queue = 8;
+    let mut t = Torrent::new(params, 0);
+    let _ = t.take_actions();
+    let _ = t.set_sequential(true, 0);
+
+    let full_bf = Bitfield::full(num_pieces);
+    // Peer 1 takes pieces 0 and 1 (4 blocks each = 8 blocks total).
+    let _ = t.add_peer(1, make_addr_v4(1), true, 10);
+    let a1 = t.on_peer_bytes(1, &make_peer_wire_handshake_bitfield_unchoke(ih.wire(), 1, &full_bf, true), 10);
+    let p1_pieces: Vec<u32> = extract_requests(&a1).into_iter().map(|(_, b)| b.piece).collect();
+    assert_eq!(p1_pieces, vec![0, 0, 0, 0, 1, 1, 1, 1]);
+
+    // Peer 2 MUST skip fully requested pieces 0 & 1 and pick sequential pieces 2 & 3 (NOT rarest-first).
+    let _ = t.add_peer(2, make_addr_v4(2), true, 20);
+    let a2 = t.on_peer_bytes(2, &make_peer_wire_handshake_bitfield_unchoke(ih.wire(), 2, &full_bf, true), 20);
+    let p2_pieces: Vec<u32> = extract_requests(&a2).into_iter().map(|(_, b)| b.piece).collect();
+    assert_eq!(p2_pieces, vec![2, 2, 2, 2, 3, 3, 3, 3]);
+}
+
+#[test]
+fn dht_table_timeout_repl_skips_duplicate_addr_across_buckets() {
+    let own = [0u8; 20];
+    let mut table = Table::new(own, 0);
+
+    // Split own bucket so bucket 0 (MSB=1) and bucket 1 (01...) are distinct buckets.
+    for i in 0..K as u8 {
+        let mut id = [0u8; 20];
+        id[0] = 0x80;
+        id[19] = i + 1;
+        table.insert(id, make_addr_v4(10 + i as usize), 1, true);
+    }
+    for i in 0..K as u8 {
+        let mut id = [0u8; 20];
+        id[0] = 0x40;
+        id[19] = i + 1;
+        table.insert(id, make_addr_v4(100 + i as usize), 1, true);
+    }
+    assert!(table.bucket_count() >= 2);
+
+    // Add (id_r, shared_addr) to bucket 0's replacement cache (bucket 0 is full).
+    let shared_addr = make_addr_v4(999);
+    let mut id_r = [0u8; 20];
+    id_r[0] = 0x80;
+    id_r[19] = 0xfe;
+    table.insert(id_r, shared_addr, 2, true);
+
+    // Now insert (id_j, shared_addr) into a different bucket (bucket >= 2, prefix 00...).
+    let mut id_j = [0u8; 20];
+    id_j[0] = 0x20;
+    id_j[19] = 0x01;
+    table.insert(id_j, shared_addr, 3, true);
+
+    // Trigger 3 timeouts on a node in bucket 0: id_r MUST NOT be promoted because shared_addr is live in id_j.
+    let victim = table.nodes().find(|e| e.id[0] == 0x80).map(|e| (e.id, e.addr)).unwrap();
+    for _ in 0..5 {
+        table.on_timeout(&victim.0, &victim.1);
+    }
+    assert!(!table.nodes().any(|e| e.id == id_r), "duplicate addr from repl must not be promoted");
+
+    // Verify no duplicate PeerAddr exists anywhere in the table and len() matches nodes().count().
+    let mut seen_addrs = BTreeSet::new();
+    for e in table.nodes() {
+        assert!(seen_addrs.insert(e.addr), "duplicate addr {:?} in routing table", e.addr);
+    }
+    assert_eq!(table.len(), table.nodes().count());
+
+    // After id_j times out 5 times, shared_addr is completely removed and can be cleanly re-inserted.
+    for _ in 0..5 {
+        table.on_timeout(&id_j, &shared_addr);
+    }
+    assert!(!table.nodes().any(|e| e.addr == shared_addr));
+    assert_eq!(table.len(), table.nodes().count());
+    table.insert(id_r, shared_addr, 4, true);
+    assert!(table.nodes().any(|e| e.id == id_r && e.addr == shared_addr));
+    assert_eq!(table.len(), table.nodes().count());
+}
+
 // ---------------------------------------------------------------------------
 // 5. Ignored Performance Benchmark Harness (run with --release -- --ignored --nocapture)
 // ---------------------------------------------------------------------------

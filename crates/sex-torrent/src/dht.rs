@@ -1003,15 +1003,24 @@ impl Table {
         let Some(p) = b.nodes.iter().position(|e| e.id == *id && e.addr == *addr) else { return };
         b.nodes[p].fails = b.nodes[p].fails.saturating_add(1);
         let f = b.nodes[p].fails;
-        if f >= 3 && !b.repl.is_empty() {
-            if let Some(r) = b.repl.pop() {
+        if f >= 3 {
+            let mut promoted = None;
+            while let Some(r) = b.repl.pop() {
+                if !self.addrs.contains(&r.addr) {
+                    promoted = Some(r);
+                    break;
+                }
+            }
+            if let Some(r) = promoted {
                 let old_addr = b.nodes[p].addr;
                 let new_addr = r.addr;
                 b.nodes[p] = r;
                 self.addrs.remove(&old_addr);
                 self.addrs.insert(new_addr);
+                return;
             }
-        } else if f >= 5 {
+        }
+        if f >= 5 {
             let old_addr = b.nodes[p].addr;
             b.nodes.remove(p);
             self.addrs.remove(&old_addr);

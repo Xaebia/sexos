@@ -747,8 +747,14 @@ impl FastPicker {
                     let p = ((wi as u32) << 6) + lz;
                     if p >= self.num_pieces { break; }
                     if only.is_none_or(|o| o.contains(&p)) {
-                        chosen.push(p);
-                        est_blocks += self.blocks_in(p) as usize;
+                        let free = match self.partial.get(&p) {
+                            None => self.blocks_in(p) as usize,
+                            Some(part) => part.blocks.iter().filter(|b| **b == FBlock::Free).count(),
+                        };
+                        if free > 0 {
+                            chosen.push(p);
+                            est_blocks += free;
+                        }
                     }
                     cand ^= 0x8000_0000_0000_0000u64 >> lz;
                 }
@@ -904,6 +910,7 @@ impl FastPicker {
     }
 
     fn piece_failed(&mut self, piece: u32) -> Vec<PeerKey> {
+        if piece >= self.num_pieces { return Vec::new(); }
         let mut who = Vec::new();
         if let Some(part) = self.partial.remove(&piece) {
             for b in part.blocks {
@@ -922,6 +929,7 @@ impl FastPicker {
         if self.prio[piece as usize] > 0 {
             self.wanted_left += 1;
             self.set_wanted_word_bit(piece, true);
+            self.seq_cursor = self.seq_cursor.min(piece);
         }
         self.link(piece);
     }
