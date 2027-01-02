@@ -8,6 +8,7 @@
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -75,12 +76,13 @@ impl BuildTarget {
         }
     }
 
-    fn from_wire_id(id: u8, custom: String) -> Self {
+    fn from_wire_id(id: u8, custom: String) -> Option<Self> {
         match id {
-            1 => Self::X86_64Sex,
-            2 => Self::X86_64SexApp,
-            3 => Self::X86_64SexStd,
-            _ => Self::Custom(custom),
+            0 => Some(Self::Custom(custom)),
+            1 => Some(Self::X86_64Sex),
+            2 => Some(Self::X86_64SexApp),
+            3 => Some(Self::X86_64SexStd),
+            _ => None,
         }
     }
 }
@@ -245,18 +247,109 @@ impl fmt::Display for SpecError {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TomlSection {
+    Root,
+    Spec,
+    ForbiddenEnv,
+    Allowed,
+    Stage,
+}
+
+/// Returns `true` if `s` contains any forbidden raw C0 control character
+/// (excluding `\t`, `\n`, `\r`), DEL (`0x7F`), or C1 control (`U+0080..=U+009F`).
+#[inline]
+fn contains_forbidden_control(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 {
+            if b != b'\t' && b != b'\n' && b != b'\r' {
+                return true;
+            }
+        } else if b == 0x7F {
+            return true;
+        } else if b == 0xC2 {
+            if let Some(&next) = bytes.get(i + 1) {
+                if (0x80..=0x9F).contains(&next) {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Fast SIMD-friendly whole-document pre-check: returns `true` iff every byte
+/// in `input` is printable ASCII (`0x20..=0x7E`) or `\t`, `\n`, `\r`.
+/// When `false`, the caller performs an exact line-by-line C0/DEL/C1 check.
+#[inline]
+fn is_fast_clean_ascii(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut chunks = bytes.chunks_exact(16);
+    for chunk in &mut chunks {
+        let mut bad = [0u8; 16];
+        for i in 0..16 {
+            let b = chunk[i];
+            let ok = (b >= 0x20 && b < 0x7F) || b == b'\n' || b == b'\r' || b == b'\t';
+            bad[i] = u8::from(!ok);
+        }
+        if u128::from_ne_bytes(bad) != 0 {
+            return false;
+        }
+    }
+    for &b in chunks.remainder() {
+        let ok = (b >= 0x20 && b < 0x7F) || b == b'\n' || b == b'\r' || b == b'\t';
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strips `# ...` comments outside double-quoted strings with a fast `contains` bypass.
+#[inline]
+fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    if !bytes.contains(&b'#') {
+        return line;
+    }
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = !in_quotes;
+        } else if b == b'#' && !in_quotes {
+            return &line[..i];
+        }
+    }
+    line
+}
+
 /// Parses `sexos_build_spec.toml` in pure `no_std` Rust.
 pub fn parse_build_spec(input: &str) -> Result<BuildSpec, SpecError> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Section {
-        Root,
-        Spec,
-        ForbiddenEnv,
-        Allowed,
-        Stage,
+    if !is_fast_clean_ascii(input) {
+        for (idx, raw_line) in input.lines().enumerate() {
+            if contains_forbidden_control(raw_line) {
+                return Err(SpecError::ParseError {
+                    line: idx + 1,
+                    message: "forbidden control character (C0/DEL/C1) in TOML input".to_string(),
+                });
+            }
+        }
     }
 
-    let mut section = Section::Root;
+    let mut section = TomlSection::Root;
     let mut version = String::new();
     let mut abi_version_hash = String::new();
     let mut contract_sha256 = String::new();
@@ -264,10 +357,10 @@ pub fn parse_build_spec(input: &str) -> Result<BuildSpec, SpecError> {
     let mut forbidden_env_vars = Vec::new();
     let mut forbidden_env_prefixes = Vec::new();
     let mut allowed_crates = Vec::new();
-    let mut stages: Vec<BuildStage> = Vec::new();
+    let mut stages: Vec<BuildStage> = Vec::with_capacity((input.len() / 256).min(512));
 
-    // Pending multi-line array state: (section, key, accumulator).
-    let mut pending_array: Option<(Section, String, Vec<String>)> = None;
+    // Pending multi-line array state: (section, key, start_line, accumulator).
+    let mut pending_array: Option<(TomlSection, &str, usize, Vec<String>)> = None;
 
     for (idx, raw_line) in input.lines().enumerate() {
         let line_no = idx + 1;
@@ -277,13 +370,13 @@ pub fn parse_build_spec(input: &str) -> Result<BuildSpec, SpecError> {
         }
 
         // Continue an open multi-line array.
-        if let Some((arr_sec, arr_key, mut items)) = pending_array.take() {
+        if let Some((arr_sec, arr_key, arr_start_line, mut items)) = pending_array.take() {
             let (parsed_items, closed) = parse_array_fragment(line, line_no)?;
             items.extend(parsed_items);
             if closed {
                 apply_array(
                     arr_sec,
-                    &arr_key,
+                    arr_key,
                     items,
                     &mut forbidden_env_vars,
                     &mut forbidden_env_prefixes,
@@ -291,48 +384,50 @@ pub fn parse_build_spec(input: &str) -> Result<BuildSpec, SpecError> {
                     stages.last_mut(),
                 );
             } else {
-                pending_array = Some((arr_sec, arr_key, items));
+                pending_array = Some((arr_sec, arr_key, arr_start_line, items));
             }
             continue;
         }
 
-        if line == "[spec]" {
-            section = Section::Spec;
-            continue;
-        }
-        if line == "[forbidden_env]" {
-            section = Section::ForbiddenEnv;
-            continue;
-        }
-        if line == "[allowed]" {
-            section = Section::Allowed;
-            continue;
-        }
-        if line == "[[stage]]" {
-            section = Section::Stage;
-            stages.push(BuildStage {
-                id: String::new(),
-                action: StageAction::Custom(String::new()),
-                target: default_target.clone(),
-                profile: BuildProfile::Release,
-                package: None,
-                manifest: None,
-                project: None,
-                program: None,
-                build_std: None,
-                rustflags: String::new(),
-                source_artifact: None,
-                dest_artifact: None,
-                src: None,
-                dst: None,
-                consumed_inputs: Vec::new(),
-                artifacts: Vec::new(),
-            });
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = Section::Root;
-            continue;
+        if line.as_bytes()[0] == b'[' {
+            if line == "[spec]" {
+                section = TomlSection::Spec;
+                continue;
+            }
+            if line == "[forbidden_env]" {
+                section = TomlSection::ForbiddenEnv;
+                continue;
+            }
+            if line == "[allowed]" {
+                section = TomlSection::Allowed;
+                continue;
+            }
+            if line == "[[stage]]" {
+                section = TomlSection::Stage;
+                stages.push(BuildStage {
+                    id: String::new(),
+                    action: StageAction::Custom(String::new()),
+                    target: default_target.clone(),
+                    profile: BuildProfile::Release,
+                    package: None,
+                    manifest: None,
+                    project: None,
+                    program: None,
+                    build_std: None,
+                    rustflags: String::new(),
+                    source_artifact: None,
+                    dest_artifact: None,
+                    src: None,
+                    dst: None,
+                    consumed_inputs: Vec::new(),
+                    artifacts: Vec::new(),
+                });
+                continue;
+            }
+            if line.ends_with(']') {
+                section = TomlSection::Root;
+                continue;
+            }
         }
 
         let Some((k, v)) = line.split_once('=') else {
@@ -357,21 +452,21 @@ pub fn parse_build_spec(input: &str) -> Result<BuildSpec, SpecError> {
                     stages.last_mut(),
                 );
             } else {
-                pending_array = Some((section, key.to_string(), items));
+                pending_array = Some((section, key, line_no, items));
             }
             continue;
         }
 
         let s = parse_toml_string(val, line_no)?;
         match section {
-            Section::Spec => match key {
+            TomlSection::Spec => match key {
                 "version" => version = s,
                 "abi_version_hash" => abi_version_hash = s,
                 "contract_sha256" => contract_sha256 = s,
                 "target" => default_target = BuildTarget::parse(&s),
                 _ => {}
             },
-            Section::Stage => {
+            TomlSection::Stage => {
                 if let Some(st) = stages.last_mut() {
                     match key {
                         "id" => st.id = s,
@@ -396,6 +491,13 @@ pub fn parse_build_spec(input: &str) -> Result<BuildSpec, SpecError> {
         }
     }
 
+    if let Some((_, _, start_line, _)) = pending_array {
+        return Err(SpecError::ParseError {
+            line: start_line,
+            message: "unterminated TOML array at EOF".to_string(),
+        });
+    }
+
     if version.is_empty() {
         return Err(SpecError::MissingField("spec.version"));
     }
@@ -413,7 +515,7 @@ pub fn parse_build_spec(input: &str) -> Result<BuildSpec, SpecError> {
 }
 
 fn apply_array(
-    section: impl Copy,
+    section: TomlSection,
     key: &str,
     items: Vec<String>,
     forbidden_env_vars: &mut Vec<String>,
@@ -421,17 +523,16 @@ fn apply_array(
     allowed_crates: &mut Vec<String>,
     current_stage: Option<&mut BuildStage>,
 ) {
-    let _ = section;
-    match key {
-        "vars" => *forbidden_env_vars = items,
-        "prefixes" => *forbidden_env_prefixes = items,
-        "crates" => *allowed_crates = items,
-        "consumed_inputs" => {
+    match (section, key) {
+        (TomlSection::ForbiddenEnv, "vars") => *forbidden_env_vars = items,
+        (TomlSection::ForbiddenEnv, "prefixes") => *forbidden_env_prefixes = items,
+        (TomlSection::Allowed, "crates") => *allowed_crates = items,
+        (TomlSection::Stage, "consumed_inputs") => {
             if let Some(st) = current_stage {
                 st.consumed_inputs = items;
             }
         }
-        "artifacts" => {
+        (TomlSection::Stage, "artifacts") => {
             if let Some(st) = current_stage {
                 st.artifacts = items;
             }
@@ -440,32 +541,14 @@ fn apply_array(
     }
 }
 
-/// Strips `# ...` comments outside of double-quoted strings.
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (i, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && in_quotes {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            in_quotes = !in_quotes;
-        } else if ch == '#' && !in_quotes {
-            return &line[..i];
-        }
-    }
-    line
-}
-
 fn parse_toml_string(raw: &str, line_no: usize) -> Result<String, SpecError> {
     let s = raw.trim();
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
         let inner = &s[1..s.len() - 1];
+        if !inner.as_bytes().contains(&b'\\') {
+            return Ok(inner.to_string());
+        }
         let mut out = String::with_capacity(inner.len());
         let mut chars = inner.chars();
         while let Some(c) = chars.next() {
@@ -487,7 +570,7 @@ fn parse_toml_string(raw: &str, line_no: usize) -> Result<String, SpecError> {
             }
         }
         Ok(out)
-    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+    } else if bytes.len() >= 2 && bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'' {
         Ok(s[1..s.len() - 1].to_string())
     } else {
         Err(SpecError::ParseError {
@@ -498,59 +581,81 @@ fn parse_toml_string(raw: &str, line_no: usize) -> Result<String, SpecError> {
 }
 
 fn parse_array_fragment(fragment: &str, line_no: usize) -> Result<(Vec<String>, bool), SpecError> {
+    let bytes = fragment.as_bytes();
     let mut items = Vec::new();
     let mut closed = false;
-    let mut in_quotes = false;
-    let mut escaped = false;
-    let mut cur = String::new();
-    let mut has_token = false;
+    let mut i = 0usize;
 
-    for ch in fragment.chars() {
-        if in_quotes {
-            if escaped {
-                match ch {
-                    'n' => cur.push('\n'),
-                    't' => cur.push('\t'),
-                    '"' => cur.push('"'),
-                    '\\' => cur.push('\\'),
-                    other => cur.push(other),
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                let start = i;
+                let mut has_escape = false;
+                let mut found_end = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        has_escape = true;
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        found_end = true;
+                        break;
+                    }
+                    i += 1;
                 }
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_quotes = false;
-                items.push(core::mem::take(&mut cur));
-                has_token = false;
-            } else {
-                cur.push(ch);
-            }
-        } else {
-            match ch {
-                '"' => {
-                    in_quotes = true;
-                    has_token = true;
-                }
-                ']' => {
-                    closed = true;
-                    break;
-                }
-                ',' | ' ' | '\t' | '\r' => {}
-                other => {
+                if !found_end {
                     return Err(SpecError::ParseError {
                         line: line_no,
-                        message: format!("unexpected char '{other}' inside TOML string array"),
+                        message: "unterminated string inside TOML array".to_string(),
                     });
                 }
+                let inner = &fragment[start..i];
+                i += 1;
+                if !has_escape {
+                    items.push(inner.to_string());
+                } else {
+                    let mut cur = String::with_capacity(inner.len());
+                    let mut chars = inner.chars();
+                    while let Some(c) = chars.next() {
+                        if c == '\\' {
+                            match chars.next() {
+                                Some('n') => cur.push('\n'),
+                                Some('t') => cur.push('\t'),
+                                Some('r') => cur.push('\r'),
+                                Some('"') => cur.push('"'),
+                                Some('\\') => cur.push('\\'),
+                                Some(other) => cur.push(other),
+                                None => {
+                                    return Err(SpecError::ParseError {
+                                        line: line_no,
+                                        message: "unterminated string inside TOML array".to_string(),
+                                    });
+                                }
+                            }
+                        } else {
+                            cur.push(c);
+                        }
+                    }
+                    items.push(cur);
+                }
+            }
+            b']' => {
+                closed = true;
+                break;
+            }
+            b',' | b' ' | b'\t' | b'\r' => {
+                i += 1;
+            }
+            _ => {
+                let other = fragment[i..].chars().next().unwrap_or('?');
+                return Err(SpecError::ParseError {
+                    line: line_no,
+                    message: format!("unexpected char '{other}' inside TOML string array"),
+                });
             }
         }
-    }
-
-    if in_quotes || has_token {
-        return Err(SpecError::ParseError {
-            line: line_no,
-            message: "unterminated string inside TOML array".to_string(),
-        });
     }
 
     Ok((items, closed))
@@ -587,34 +692,52 @@ impl BuildSpec {
     /// packaging chain (`boot_image` -> `package_iso` -> `limine_bios_install`).
     pub fn to_build_graph(&self) -> BuildGraph {
         let mut g = BuildGraph::new();
-        let mut artifact_producer: BTreeMap<String, String> = BTreeMap::new();
-        let mut prep_stage_id: Option<String> = None;
-        let mut all_content_stages: Vec<String> = Vec::new();
-        let mut boot_image_id: Option<String> = None;
-        let mut package_iso_id: Option<String> = None;
+        // Map artifact path -> producing stage index in `self.stages`.
+        let mut artifact_producer: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut prep_stage_idx: Option<usize> = None;
+        let mut all_content_stages: Vec<usize> = Vec::with_capacity(self.stages.len());
+        let mut boot_image_idx: Option<usize> = None;
+        let mut package_iso_idx: Option<usize> = None;
 
-        for st in &self.stages {
+        // O(1) per-stage dependency deduplication via generation stamps.
+        let mut seen_dep = vec![0u32; self.stages.len()];
+        let mut stamp = 0u32;
+
+        for (stage_idx, st) in self.stages.iter().enumerate() {
             if st.id.is_empty() {
                 continue;
             }
             if st.action == StageAction::PrepIsoRoot {
-                prep_stage_id = Some(st.id.clone());
+                prep_stage_idx = Some(stage_idx);
             }
 
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                seen_dep.fill(0);
+                stamp = 1;
+            }
+            seen_dep[stage_idx] = stamp;
+
             let mut deps: Vec<String> = Vec::new();
+            let mut push_dep = |dep_idx: usize, seen: &mut [u32]| {
+                if seen[dep_idx] != stamp {
+                    seen[dep_idx] = stamp;
+                    deps.push(self.stages[dep_idx].id.clone());
+                }
+            };
 
             // Every stage after prep_iso_root depends on prep_iso_root.
             if st.action != StageAction::PrepIsoRoot {
-                if let Some(ref prep) = prep_stage_id {
-                    deps.push(prep.clone());
+                if let Some(prep) = prep_stage_idx {
+                    push_dep(prep, &mut seen_dep);
                 }
             }
 
             // Wire explicit `consumed_inputs` -> producer stage.
             for input in &st.consumed_inputs {
-                if let Some(prod) = artifact_producer.get(input) {
-                    if prod != &st.id && !deps.contains(prod) {
-                        deps.push(prod.clone());
+                if let Some(&prod_idx) = artifact_producer.get(input.as_str()) {
+                    if self.stages[prod_idx].id != st.id {
+                        push_dep(prod_idx, &mut seen_dep);
                     }
                 }
             }
@@ -622,75 +745,52 @@ impl BuildSpec {
             // Wire final image packaging funnel.
             match st.action {
                 StageAction::BootImage => {
-                    for s in &all_content_stages {
-                        if !deps.contains(s) {
-                            deps.push(s.clone());
-                        }
+                    for &s_idx in &all_content_stages {
+                        push_dep(s_idx, &mut seen_dep);
                     }
-                    boot_image_id = Some(st.id.clone());
+                    boot_image_idx = Some(stage_idx);
                 }
                 StageAction::PackageIso => {
-                    if let Some(ref b) = boot_image_id {
-                        if !deps.contains(b) {
-                            deps.push(b.clone());
-                        }
+                    if let Some(b_idx) = boot_image_idx {
+                        push_dep(b_idx, &mut seen_dep);
                     } else {
-                        for s in &all_content_stages {
-                            if !deps.contains(s) {
-                                deps.push(s.clone());
-                            }
+                        for &s_idx in &all_content_stages {
+                            push_dep(s_idx, &mut seen_dep);
                         }
                     }
-                    package_iso_id = Some(st.id.clone());
+                    package_iso_idx = Some(stage_idx);
                 }
                 StageAction::LimineBiosInstall => {
-                    if let Some(ref p) = package_iso_id {
-                        if !deps.contains(p) {
-                            deps.push(p.clone());
-                        }
+                    if let Some(p_idx) = package_iso_idx {
+                        push_dep(p_idx, &mut seen_dep);
                     }
                 }
                 StageAction::PrepIsoRoot => {}
                 _ => {
-                    all_content_stages.push(st.id.clone());
+                    all_content_stages.push(stage_idx);
                 }
             }
 
             let (meta_ms, cg_ms, link_ms, pack_ms, is_bin) = estimate_stage_durations(st);
-            let mut node = if is_bin {
-                CrateNode::binary(
-                    st.id.clone(),
-                    st.target.as_str(),
-                    st.profile.as_str(),
-                    meta_ms,
-                    cg_ms,
-                    link_ms,
-                    pack_ms,
-                    &[],
-                )
-            } else {
-                CrateNode {
-                    name: st.id.clone(),
-                    target: st.target.as_str().to_string(),
-                    profile: st.profile.as_str().to_string(),
-                    deps: Vec::new(),
-                    metadata_ms: meta_ms,
-                    codegen_ms: cg_ms,
-                    link_ms,
-                    pack_ms,
-                    is_binary: false,
-                    rustflags: st.rustflags.clone(),
-                }
+            let node = CrateNode {
+                name: st.id.clone(),
+                target: st.target.as_str().to_string(),
+                profile: st.profile.as_str().to_string(),
+                deps,
+                metadata_ms: meta_ms,
+                codegen_ms: cg_ms,
+                link_ms,
+                pack_ms,
+                is_binary: is_bin,
+                rustflags: st.rustflags.clone(),
             };
-            node.deps = deps;
-            node.rustflags = st.rustflags.clone();
 
             if g.add_crate(node).is_ok() {
                 if let Some(ref dst) = st.dest_artifact {
-                    artifact_producer.insert(dst.clone(), st.id.clone());
+                    artifact_producer.insert(dst.as_str(), stage_idx);
                 }
                 for art in &st.artifacts {
-                    artifact_producer.insert(art.clone(), st.id.clone());
+                    artifact_producer.insert(art.as_str(), stage_idx);
                 }
             }
         }
@@ -858,8 +958,10 @@ impl HotswapDeployDescriptor {
     /// Serializes the descriptor into `SXSX` v1 binary wire format with a
     /// trailing FIPS 180-4 SHA-256 integrity digest.
     pub fn encode(&self) -> Vec<u8> {
-        let name_bytes = self.crate_name.as_bytes();
-        let target_bytes = self.target.as_str().as_bytes();
+        let raw_name = self.crate_name.as_bytes();
+        let name_bytes = &raw_name[..raw_name.len().min(u16::MAX as usize)];
+        let raw_target = self.target.as_str().as_bytes();
+        let target_bytes = &raw_target[..raw_target.len().min(u16::MAX as usize)];
         let mut buf = Vec::with_capacity(128 + name_bytes.len() + target_bytes.len());
 
         buf.extend_from_slice(&SXSX_DEPLOY_MAGIC);
@@ -920,6 +1022,9 @@ impl HotswapDeployDescriptor {
         let codegen_backend =
             CodegenBackend::from_wire_id(body[25]).ok_or(SpecError::TruncatedDescriptor)?;
         let linker = LinkerBackend::from_wire_id(body[26]).ok_or(SpecError::TruncatedDescriptor)?;
+        if body[27] != 0 {
+            return Err(SpecError::TruncatedDescriptor);
+        }
         let max_drain_us = u64::from_le_bytes(body[28..36].try_into().unwrap());
         let target_rebuild_budget_ms = u64::from_le_bytes(body[36..44].try_into().unwrap());
 
@@ -937,9 +1042,15 @@ impl HotswapDeployDescriptor {
         if off + name_len + 2 > body.len() {
             return Err(SpecError::TruncatedDescriptor);
         }
-        let crate_name = core::str::from_utf8(&body[off..off + name_len])
-            .map_err(|_| SpecError::TruncatedDescriptor)?
-            .to_string();
+        let crate_name_str = core::str::from_utf8(&body[off..off + name_len])
+            .map_err(|_| SpecError::TruncatedDescriptor)?;
+        if contains_forbidden_control(crate_name_str) {
+            return Err(SpecError::ParseError {
+                line: 0,
+                message: "forbidden control character in SXSX crate_name".to_string(),
+            });
+        }
+        let crate_name = crate_name_str.to_string();
         off += name_len;
 
         let target_len = u16::from_le_bytes([body[off], body[off + 1]]) as usize;
@@ -948,8 +1059,15 @@ impl HotswapDeployDescriptor {
             return Err(SpecError::TruncatedDescriptor);
         }
         let target_str = core::str::from_utf8(&body[off..off + target_len])
-            .map_err(|_| SpecError::TruncatedDescriptor)?
-            .to_string();
+            .map_err(|_| SpecError::TruncatedDescriptor)?;
+        if contains_forbidden_control(target_str) {
+            return Err(SpecError::ParseError {
+                line: 0,
+                message: "forbidden control character in SXSX target".to_string(),
+            });
+        }
+        let target = BuildTarget::from_wire_id(target_id, target_str.to_string())
+            .ok_or(SpecError::TruncatedDescriptor)?;
         off += target_len;
 
         if off != body.len() {
@@ -961,7 +1079,7 @@ impl HotswapDeployDescriptor {
             service_id,
             pd_id,
             generation_epoch,
-            target: BuildTarget::from_wire_id(target_id, target_str),
+            target,
             codegen_backend,
             linker,
             elf_sha256: Digest(elf_sha),
