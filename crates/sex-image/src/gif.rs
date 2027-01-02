@@ -515,137 +515,203 @@ fn lzw_direct_opaque(
         table[i] = (i & 0xFF) as u32;
         first[i] = i as u8;
     }
-    let mut size = min + 1;
-    let mut mask = (1u64 << size) - 1;
-    let mut next = end + 1;
-    let mut prev = u32::MAX;
     let (mut acc, mut bits) = (0u64, 0u32);
     let mut out = 0usize;
     let limit = dst.len();
     let mut pos = at + 1;
     let mut block_end = pos;
 
-    loop {
-        if bits < size {
-            if pos + 8 <= block_end {
-                let k = ((63 - bits) >> 3) as usize;
-                let byte_mask = (1u64 << (k * 8)) - 1;
-                let chunk = u64::from_le_bytes([
-                    b[pos],
-                    b[pos + 1],
-                    b[pos + 2],
-                    b[pos + 3],
-                    b[pos + 4],
-                    b[pos + 5],
-                    b[pos + 6],
-                    b[pos + 7],
-                ]) & byte_mask;
-                acc |= chunk << bits;
-                pos += k;
-                bits += (k as u32) * 8;
-            } else if !refill_bits(b, &mut pos, &mut block_end, &mut acc, &mut bits, size)? {
+    // Outer loop runs once per CLEAR code (eliminates `prev == u32::MAX` check
+    // from the inner hot loop).
+    'reset: loop {
+        let mut size = min + 1;
+        let mut mask = (1u64 << size) - 1;
+        let mut bump = if size < 12 { 1u32 << size } else { u32::MAX };
+        let mut next = end + 1;
+
+        // Read first non-clear code after reset.
+        let mut prev;
+        let mut prev_first: u8;
+        let mut prev_len_m1: u32;
+        loop {
+            if bits < size {
+                if pos + 8 <= block_end {
+                    let k = ((63 - bits) >> 3) as usize;
+                    let byte_mask = (1u64 << (k * 8)) - 1;
+                    let chunk = u64::from_le_bytes([
+                        b[pos],
+                        b[pos + 1],
+                        b[pos + 2],
+                        b[pos + 3],
+                        b[pos + 4],
+                        b[pos + 5],
+                        b[pos + 6],
+                        b[pos + 7],
+                    ]) & byte_mask;
+                    acc |= chunk << bits;
+                    pos += k;
+                    bits += (k as u32) * 8;
+                } else if !refill_bits(b, &mut pos, &mut block_end, &mut acc, &mut bits, size)? {
+                    return Ok(());
+                }
+            }
+            let code = (acc & mask) as u32;
+            acc >>= size;
+            bits -= size;
+            if code == clear {
+                continue;
+            }
+            if code == end {
                 return Ok(());
             }
-        }
-        let code = (acc & mask) as u32;
-        acc >>= size;
-        bits -= size;
-        if code == clear {
-            size = min + 1;
-            mask = (1u64 << size) - 1;
-            next = end + 1;
-            prev = u32::MAX;
-            continue;
-        }
-        if code == end {
-            return Ok(());
-        }
-        if prev == u32::MAX {
             if code >= clear {
                 return Err(Error::Gif);
             }
-            dst[out] = colours[(code & 0xFF) as usize];
-            out += 1;
-            prev = code;
-            if out >= limit {
-                return Ok(());
-            }
-            continue;
-        }
-
-        let head = if code < clear {
             let idx = (code & 0xFF) as usize;
             dst[out] = colours[idx];
             out += 1;
-            idx as u8
-        } else {
-            let (entry, kwkwk, run_len) = if code < next {
-                let e = table[(code as usize) & 0xFFF];
-                (e, false, ((e >> 20) as usize) + 1)
-            } else if code == next {
-                let pe = table[(prev as usize) & 0xFFF];
-                (pe, true, ((pe >> 20) as usize) + 2)
-            } else {
-                return Err(Error::Gif);
-            };
-            let f0 = first[(prev as usize) & 0xFFF];
-            let head_byte = if kwkwk { f0 } else { first[(code as usize) & 0xFFF] };
-            let end_out = out + run_len;
-            if end_out <= limit {
-                if !kwkwk && run_len == 2 {
-                    dst[out] = colours[((entry >> 8) & 0xFF) as usize];
-                    dst[out + 1] = colours[(entry & 0xFF) as usize];
-                } else {
-                    let seg = &mut dst[out..end_out];
-                    let mut k = run_len;
-                    if kwkwk {
-                        k -= 1;
-                        seg[k] = colours[f0 as usize];
+            if out >= limit {
+                return Ok(());
+            }
+            prev = code;
+            prev_first = idx as u8;
+            prev_len_m1 = 0;
+            break;
+        }
+
+        // Inner hot loop: `prev`, `prev_first`, `prev_len_m1` are always valid in registers.
+        loop {
+            if bits < size {
+                if pos + 8 <= block_end {
+                    let k = ((63 - bits) >> 3) as usize;
+                    let byte_mask = (1u64 << (k * 8)) - 1;
+                    let chunk = u64::from_le_bytes([
+                        b[pos],
+                        b[pos + 1],
+                        b[pos + 2],
+                        b[pos + 3],
+                        b[pos + 4],
+                        b[pos + 5],
+                        b[pos + 6],
+                        b[pos + 7],
+                    ]) & byte_mask;
+                    acc |= chunk << bits;
+                    pos += k;
+                    bits += (k as u32) * 8;
+                } else if !refill_bits(b, &mut pos, &mut block_end, &mut acc, &mut bits, size)? {
+                    return Ok(());
+                }
+            }
+            let code = (acc & mask) as u32;
+            acc >>= size;
+            bits -= size;
+
+            let (head, cur_first, cur_len_m1) = if code < clear {
+                let idx = (code & 0xFF) as usize;
+                dst[out] = colours[idx];
+                out += 1;
+                (idx as u8, idx as u8, 0u32)
+            } else if code < next {
+                if code <= end {
+                    if code == clear {
+                        continue 'reset;
                     }
-                    let mut cur = entry;
+                    return Ok(());
+                }
+                let e = table[(code as usize) & 0xFFF];
+                let len_m1 = e >> 20;
+                let run_len = (len_m1 as usize) + 1;
+                let head_byte = first[(code as usize) & 0xFFF];
+                let end_out = out + run_len;
+                if end_out <= limit {
+                    if run_len == 2 {
+                        dst[out] = colours[head_byte as usize];
+                        dst[out + 1] = colours[(e & 0xFF) as usize];
+                    } else if run_len == 3 {
+                        let e1 = table[((e >> 8) & 0xFFF) as usize];
+                        dst[out] = colours[head_byte as usize];
+                        dst[out + 1] = colours[(e1 & 0xFF) as usize];
+                        dst[out + 2] = colours[(e & 0xFF) as usize];
+                    } else {
+                        let seg = &mut dst[out..end_out];
+                        let mut k = run_len;
+                        let mut cur = e;
+                        while k > 1 {
+                            k -= 1;
+                            seg[k] = colours[(cur & 0xFF) as usize];
+                            cur = table[((cur >> 8) & 0xFFF) as usize];
+                        }
+                        seg[0] = colours[head_byte as usize];
+                    }
+                } else {
+                    let mut k = run_len;
+                    let mut cur = e;
+                    while k > 1 {
+                        k -= 1;
+                        if out + k < limit {
+                            dst[out + k] = colours[(cur & 0xFF) as usize];
+                        }
+                        cur = table[((cur >> 8) & 0xFFF) as usize];
+                    }
+                    dst[out] = colours[head_byte as usize];
+                }
+                out = end_out;
+                (head_byte, head_byte, len_m1)
+            } else if code == next {
+                let len_m1 = prev_len_m1 + 1;
+                let run_len = (len_m1 as usize) + 1;
+                let f0 = prev_first;
+                let pe = table[(prev as usize) & 0xFFF];
+                let end_out = out + run_len;
+                if end_out <= limit {
+                    let seg = &mut dst[out..end_out];
+                    let mut k = run_len - 1;
+                    seg[k] = colours[f0 as usize];
+                    let mut cur = pe;
                     while k > 1 {
                         k -= 1;
                         seg[k] = colours[(cur & 0xFF) as usize];
                         cur = table[((cur >> 8) & 0xFFF) as usize];
                     }
-                    seg[0] = colours[(cur & 0xFF) as usize];
-                }
-            } else {
-                let mut k = run_len;
-                if kwkwk {
-                    k -= 1;
+                    seg[0] = colours[f0 as usize];
+                } else {
+                    let mut k = run_len - 1;
                     if out + k < limit {
                         dst[out + k] = colours[f0 as usize];
                     }
-                }
-                let mut cur = entry;
-                while k > 1 {
-                    k -= 1;
-                    if out + k < limit {
-                        dst[out + k] = colours[(cur & 0xFF) as usize];
+                    let mut cur = pe;
+                    while k > 1 {
+                        k -= 1;
+                        if out + k < limit {
+                            dst[out + k] = colours[(cur & 0xFF) as usize];
+                        }
+                        cur = table[((cur >> 8) & 0xFFF) as usize];
                     }
-                    cur = table[((cur >> 8) & 0xFFF) as usize];
+                    dst[out] = colours[f0 as usize];
                 }
-                dst[out] = colours[(cur & 0xFF) as usize];
-            }
-            out = end_out;
-            head_byte
-        };
+                out = end_out;
+                (f0, f0, len_m1)
+            } else {
+                return Err(Error::Gif);
+            };
 
-        if (next as usize) < MAX {
-            let ni = (next as usize) & 0xFFF;
-            let pi = (prev as usize) & 0xFFF;
-            table[ni] = pack_lzw(prev, head, (table[pi] >> 20) + 1);
-            first[ni] = first[pi];
-            next += 1;
-            if next == 1 << size && size < 12 {
-                size += 1;
-                mask = (1u64 << size) - 1;
+            if (next as usize) < MAX {
+                let ni = (next as usize) & 0xFFF;
+                table[ni] = pack_lzw(prev, head, prev_len_m1 + 1);
+                first[ni] = prev_first;
+                next += 1;
+                if next == bump {
+                    size += 1;
+                    mask = (1u64 << size) - 1;
+                    bump = if size < 12 { 1u32 << size } else { u32::MAX };
+                }
             }
-        }
-        prev = code;
-        if out >= limit {
-            return Ok(());
+            prev = code;
+            prev_first = cur_first;
+            prev_len_m1 = cur_len_m1;
+            if out >= limit {
+                return Ok(());
+            }
         }
     }
 }

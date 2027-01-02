@@ -22,6 +22,8 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 use alloc::vec::Vec;
 use zune_core::bytestream::ZCursor;
@@ -120,7 +122,8 @@ impl Image {
     /// The pixel at (`x`, `y`), or `None` outside the picture.
     pub fn pixel(&self, x: usize, y: usize) -> Option<u32> {
         if x < self.width && y < self.height {
-            self.pixels.get(y * self.width + x).copied()
+            let idx = y.checked_mul(self.width)?.checked_add(x)?;
+            self.pixels.get(idx).copied()
         } else {
             None
         }
@@ -130,7 +133,7 @@ impl Image {
     /// its aspect ratio, by averaging each source box (alpha weighted). A
     /// picture that already fits is returned unchanged.
     pub fn fit_within(self, max_width: usize, max_height: usize) -> Result<Image, Error> {
-        if max_width == 0 || max_height == 0 {
+        if max_width == 0 || max_height == 0 || self.width == 0 || self.height == 0 {
             return Err(Error::TooLarge);
         }
         let src_pixels = self.width.checked_mul(self.height).ok_or(Error::TooLarge)?;
@@ -208,12 +211,53 @@ impl Image {
             return Ok(Image { width: w, height: h, pixels: out });
         }
 
+        // Zero-scratch fused fast path for exact 3:2 downscales (e.g. 1200x900->800x600,
+        // 1920x1080->1280x720, 3840x2160->2560x1440).
+        let is_3_to_2_w = src_w.checked_mul(2) == w.checked_mul(3);
+        if is_3_to_2_w && src_h.checked_mul(2) == h.checked_mul(3) {
+            let mut saw_alpha = false;
+            let mut oy = 0usize;
+            let mut sy = 0usize;
+            while oy < h {
+                // Even output row `oy = 2k`: `y0 = 3k, y1 = 3k + 1` (`bh == 1`).
+                let r0 = &self.pixels[sy * src_w..(sy + 1) * src_w];
+                let out_row0 = &mut out[oy * w..(oy + 1) * w];
+                let try_op0 = !saw_alpha || simd::row_is_opaque(r0);
+                if try_op0 {
+                    if !simd::downsample_opaque_3_to_2_h1(r0, out_row0) {
+                        saw_alpha = true;
+                        simd::downsample_alpha_3_to_2_h1(r0, out_row0);
+                    }
+                } else {
+                    simd::downsample_alpha_3_to_2_h1(r0, out_row0);
+                }
+
+                // Odd output row `oy + 1 = 2k + 1`: `y0 = 3k + 1, y1 = 3k + 3` (`bh == 2`).
+                let r1 = &self.pixels[(sy + 1) * src_w..(sy + 2) * src_w];
+                let r2 = &self.pixels[(sy + 2) * src_w..(sy + 3) * src_w];
+                let out_row1 = &mut out[(oy + 1) * w..(oy + 2) * w];
+                let try_op1 = !saw_alpha
+                    || (simd::row_is_opaque(r1) && simd::row_is_opaque(r2));
+                if try_op1 {
+                    if !simd::downsample_opaque_3_to_2_h2(r1, r2, out_row1) {
+                        saw_alpha = true;
+                        simd::downsample_alpha_3_to_2_h2(r1, r2, out_row1);
+                    }
+                } else {
+                    simd::downsample_alpha_3_to_2_h2(r1, r2, out_row1);
+                }
+                oy += 2;
+                sy += 3;
+            }
+            return Ok(Image { width: w, height: h, pixels: out });
+        }
+
         // Precompute horizontal span boundaries once (`w <= src_w`, so every span
         // `[x_bounds[ox]..x_bounds[ox + 1])` has width `q` or `q + 1`, with `q >= 1`).
         let mut x_bounds = Vec::new();
         x_bounds.try_reserve_exact(w + 1).map_err(|_| Error::OutOfMemory)?;
         for ox in 0..=w {
-            x_bounds.push(ox * src_w / w);
+            x_bounds.push(((ox as u128) * (src_w as u128) / (w as u128)) as usize);
         }
 
         let max_bw = if uniform_bw { q } else { q + 1 };
@@ -239,8 +283,8 @@ impl Image {
         let mut saw_alpha = false;
 
         for oy in 0..h {
-            let y0 = oy * src_h / h;
-            let y1 = ((oy + 1) * src_h / h).max(y0 + 1);
+            let y0 = ((oy as u128) * (src_h as u128) / (h as u128)) as usize;
+            let y1 = ((((oy + 1) as u128) * (src_h as u128) / (h as u128)) as usize).max(y0 + 1);
             let bh = (y1 - y0) as u64;
             let out_row = &mut out[oy * w..(oy + 1) * w];
 
@@ -271,6 +315,19 @@ impl Image {
                     let r0 = &self.pixels[y0 * src_w..(y0 + 1) * src_w];
                     let r1 = &self.pixels[(y0 + 1) * src_w..(y0 + 2) * src_w];
                     if simd::downsample_opaque_2x2(r0, r1, out_row) {
+                        continue;
+                    }
+                    saw_alpha = true;
+                } else if is_3_to_2_w && bh == 1 {
+                    let r0 = &self.pixels[y0 * src_w..(y0 + 1) * src_w];
+                    if simd::downsample_opaque_3_to_2_h1(r0, out_row) {
+                        continue;
+                    }
+                    saw_alpha = true;
+                } else if is_3_to_2_w && bh == 2 {
+                    let r0 = &self.pixels[y0 * src_w..(y0 + 1) * src_w];
+                    let r1 = &self.pixels[(y0 + 1) * src_w..(y0 + 2) * src_w];
+                    if simd::downsample_opaque_3_to_2_h2(r0, r1, out_row) {
                         continue;
                     }
                     saw_alpha = true;
@@ -347,6 +404,13 @@ impl Image {
                 let r0 = &self.pixels[y0 * src_w..(y0 + 1) * src_w];
                 let r1 = &self.pixels[(y0 + 1) * src_w..(y0 + 2) * src_w];
                 simd::downsample_alpha_2x2(r0, r1, out_row);
+            } else if is_3_to_2_w && bh == 1 {
+                let r0 = &self.pixels[y0 * src_w..(y0 + 1) * src_w];
+                simd::downsample_alpha_3_to_2_h1(r0, out_row);
+            } else if is_3_to_2_w && bh == 2 {
+                let r0 = &self.pixels[y0 * src_w..(y0 + 1) * src_w];
+                let r1 = &self.pixels[(y0 + 1) * src_w..(y0 + 2) * src_w];
+                simd::downsample_alpha_3_to_2_h2(r0, r1, out_row);
             } else if max_box_n <= MAX_ALPHA_U32_BOX {
                 if strip_r.is_empty() {
                     strip_r = reserve_pixels(w)?;

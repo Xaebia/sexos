@@ -504,6 +504,266 @@ pub(crate) fn downsample_alpha_2x2_scalar(r0: &[u32], r1: &[u32], out_row: &mut 
     }
 }
 
+/// Fused 3:2 (`1.5x`) opaque downscale across 1 source row (`r0.len() == out_row.len() / 2 * 3`).
+/// Maps each 3 source pixels `[p0, p1, p2]` to `[p0, avg(p1, p2)]`.
+/// Returns `true` iff every input pixel in `r0` had `alpha == 0xFF`.
+#[inline]
+pub(crate) fn downsample_opaque_3_to_2_h1(r0: &[u32], out_row: &mut [u32]) -> bool {
+    let w = out_row.len();
+    debug_assert_eq!(w % 2, 0);
+    debug_assert_eq!(r0.len(), (w / 2) * 3);
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: NEON is enabled by target_feature and lengths match 3:2.
+        return unsafe { neon::downsample_opaque_3_to_2_h1(r0, out_row) };
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: SSE2 is enabled by target_feature and lengths match 3:2.
+        return unsafe { x86::downsample_opaque_3_to_2_h1_sse2(r0, out_row) };
+    }
+
+    #[allow(unreachable_code)]
+    downsample_opaque_3_to_2_h1_scalar(r0, out_row)
+}
+
+#[inline]
+pub(crate) fn downsample_opaque_3_to_2_h1_scalar(r0: &[u32], out_row: &mut [u32]) -> bool {
+    let mut all_a = 0xFF00_0000u32;
+    for (s, d) in r0.chunks_exact(3).zip(out_row.chunks_exact_mut(2)) {
+        let (p0, p1, p2) = (s[0], s[1], s[2]);
+        all_a &= p0 & p1 & p2;
+        d[0] = p0;
+        d[1] = (p1 | p2) - (((p1 ^ p2) & 0xFEFE_FEFE) >> 1);
+    }
+    (all_a >> 24) == 0xFF
+}
+
+/// Fused 3:2 (`1.5x`) opaque downscale across 2 source rows (`r0.len() == r1.len() == out_row.len() / 2 * 3`).
+/// Maps each 3x2 source block to `[avg(r0[0], r1[0]), avg(r0[1], r0[2], r1[1], r1[2])]`.
+/// Returns `true` iff every input pixel in both rows had `alpha == 0xFF`.
+#[inline]
+pub(crate) fn downsample_opaque_3_to_2_h2(r0: &[u32], r1: &[u32], out_row: &mut [u32]) -> bool {
+    let w = out_row.len();
+    debug_assert_eq!(w % 2, 0);
+    debug_assert_eq!(r0.len(), (w / 2) * 3);
+    debug_assert_eq!(r1.len(), (w / 2) * 3);
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: NEON is enabled by target_feature and lengths match 3:2.
+        return unsafe { neon::downsample_opaque_3_to_2_h2(r0, r1, out_row) };
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: SSE2 is enabled by target_feature and lengths match 3:2.
+        return unsafe { x86::downsample_opaque_3_to_2_h2_sse2(r0, r1, out_row) };
+    }
+
+    #[allow(unreachable_code)]
+    downsample_opaque_3_to_2_h2_scalar(r0, r1, out_row)
+}
+
+#[inline]
+pub(crate) fn downsample_opaque_3_to_2_h2_scalar(
+    r0: &[u32],
+    r1: &[u32],
+    out_row: &mut [u32],
+) -> bool {
+    let mut all_a = 0xFF00_0000u32;
+    for ((s0, s1), d) in r0
+        .chunks_exact(3)
+        .zip(r1.chunks_exact(3))
+        .zip(out_row.chunks_exact_mut(2))
+    {
+        let (a0, a1, a2) = (s0[0], s0[1], s0[2]);
+        let (b0, b1, b2) = (s1[0], s1[1], s1[2]);
+        all_a &= a0 & a1 & a2 & b0 & b1 & b2;
+        d[0] = (a0 | b0) - (((a0 ^ b0) & 0xFEFE_FEFE) >> 1);
+        let rb = (a1 & 0x00FF_00FF)
+            + (a2 & 0x00FF_00FF)
+            + (b1 & 0x00FF_00FF)
+            + (b2 & 0x00FF_00FF)
+            + 0x0002_0002;
+        let g = (a1 & 0x0000_FF00)
+            + (a2 & 0x0000_FF00)
+            + (b1 & 0x0000_FF00)
+            + (b2 & 0x0000_FF00)
+            + 0x0000_0200;
+        d[1] = 0xFF00_0000 | ((rb >> 2) & 0x00FF_00FF) | ((g >> 2) & 0x0000_FF00);
+    }
+    (all_a >> 24) == 0xFF
+}
+
+/// Fused 3:2 (`1.5x`) alpha-weighted downscale across 1 source row.
+#[inline]
+pub(crate) fn downsample_alpha_3_to_2_h1(r0: &[u32], out_row: &mut [u32]) {
+    let w = out_row.len();
+    debug_assert_eq!(w % 2, 0);
+    debug_assert_eq!(r0.len(), (w / 2) * 3);
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: NEON is enabled by target_feature and lengths match 3:2.
+        unsafe { neon::downsample_alpha_3_to_2_h1(r0, out_row) };
+        return;
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: SSE2 is enabled by target_feature and lengths match 3:2.
+        unsafe { x86::downsample_alpha_3_to_2_h1_sse2(r0, out_row) };
+        return;
+    }
+
+    #[allow(unreachable_code)]
+    downsample_alpha_3_to_2_h1_scalar(r0, out_row);
+}
+
+#[inline]
+pub(crate) fn downsample_alpha_3_to_2_h1_scalar(r0: &[u32], out_row: &mut [u32]) {
+    for (s, d) in r0.chunks_exact(3).zip(out_row.chunks_exact_mut(2)) {
+        let p0 = s[0];
+        d[0] = if (p0 >> 24) == 0 { 0 } else { p0 };
+        let (p1, p2) = (s[1], s[2]);
+        let a1 = p1 >> 24;
+        let a2 = p2 >> 24;
+        let sa = a1 + a2;
+        if sa == 0 {
+            d[1] = 0;
+        } else {
+            let rb1 = (p1 & 0x00FF_00FF) * a1;
+            let rb2 = (p2 & 0x00FF_00FF) * a2;
+            let sr = (rb1 >> 16) + (rb2 >> 16);
+            let sb = (rb1 & 0xFFFF) + (rb2 & 0xFFFF);
+            let sg = ((p1 >> 8) & 0xFF) * a1 + ((p2 >> 8) & 0xFF) * a2;
+            let ca = (sa + 1) >> 1;
+            let a = sa as u64;
+            let half_a = a >> 1;
+            let recip = ((1u64 << 52) + a - 1) / a;
+            let cr = (((sr as u64 + half_a) * recip) >> 52) as u32;
+            let cg = (((sg as u64 + half_a) * recip) >> 52) as u32;
+            let cb = (((sb as u64 + half_a) * recip) >> 52) as u32;
+            d[1] = (ca << 24) | (cr << 16) | (cg << 8) | cb;
+        }
+    }
+}
+
+/// Fused 3:2 (`1.5x`) alpha-weighted downscale across 2 source rows.
+#[inline]
+pub(crate) fn downsample_alpha_3_to_2_h2(r0: &[u32], r1: &[u32], out_row: &mut [u32]) {
+    let w = out_row.len();
+    debug_assert_eq!(w % 2, 0);
+    debug_assert_eq!(r0.len(), (w / 2) * 3);
+    debug_assert_eq!(r1.len(), (w / 2) * 3);
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: NEON is enabled by target_feature and lengths match 3:2.
+        unsafe { neon::downsample_alpha_3_to_2_h2(r0, r1, out_row) };
+        return;
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: SSE2 is enabled by target_feature and lengths match 3:2.
+        unsafe { x86::downsample_alpha_3_to_2_h2_sse2(r0, r1, out_row) };
+        return;
+    }
+
+    #[allow(unreachable_code)]
+    downsample_alpha_3_to_2_h2_scalar(r0, r1, out_row);
+}
+
+#[inline]
+pub(crate) fn downsample_alpha_3_to_2_h2_scalar(r0: &[u32], r1: &[u32], out_row: &mut [u32]) {
+    for ((s0, s1), d) in r0
+        .chunks_exact(3)
+        .zip(r1.chunks_exact(3))
+        .zip(out_row.chunks_exact_mut(2))
+    {
+        // 1x2 column 0
+        let (p0, p1) = (s0[0], s1[0]);
+        let (a0, a1) = (p0 >> 24, p1 >> 24);
+        let sa0 = a0 + a1;
+        if sa0 == 0 {
+            d[0] = 0;
+        } else {
+            let rb0 = (p0 & 0x00FF_00FF) * a0;
+            let rb1 = (p1 & 0x00FF_00FF) * a1;
+            let sr = (rb0 >> 16) + (rb1 >> 16);
+            let sb = (rb0 & 0xFFFF) + (rb1 & 0xFFFF);
+            let sg = ((p0 >> 8) & 0xFF) * a0 + ((p1 >> 8) & 0xFF) * a1;
+            let ca = (sa0 + 1) >> 1;
+            let a = sa0 as u64;
+            let half_a = a >> 1;
+            let recip = ((1u64 << 52) + a - 1) / a;
+            let cr = (((sr as u64 + half_a) * recip) >> 52) as u32;
+            let cg = (((sg as u64 + half_a) * recip) >> 52) as u32;
+            let cb = (((sb as u64 + half_a) * recip) >> 52) as u32;
+            d[0] = (ca << 24) | (cr << 16) | (cg << 8) | cb;
+        }
+
+        // 2x2 columns 1..3
+        let (mut sa, mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32, 0u32);
+        for p in [s0[1], s0[2], s1[1], s1[2]] {
+            let pa = p >> 24;
+            let rb_a = (p & 0x00FF_00FF) * pa;
+            sa += pa;
+            sr += rb_a >> 16;
+            sg += ((p >> 8) & 0xFF) * pa;
+            sb += rb_a & 0xFFFF;
+        }
+        if sa == 0 {
+            d[1] = 0;
+        } else {
+            let ca = (sa + 2) >> 2;
+            let a = sa as u64;
+            let half_a = a >> 1;
+            let recip = ((1u64 << 52) + a - 1) / a;
+            let cr = (((sr as u64 + half_a) * recip) >> 52) as u32;
+            let cg = (((sg as u64 + half_a) * recip) >> 52) as u32;
+            let cb = (((sb as u64 + half_a) * recip) >> 52) as u32;
+            d[1] = (ca << 24) | (cr << 16) | (cg << 8) | cb;
+        }
+    }
+}
+
 /// SIMD-accelerated `u32` alpha-weighted strip finalizer for uniform `n = bh * q`.
 /// Caller guarantees `1 <= n <= 65_536` and every `strip_a[ox] <= 255 * n`.
 #[inline]
@@ -578,6 +838,110 @@ pub(crate) fn reverse_u32s(src: &[u32], dst: &mut [u32]) {
     #[allow(unreachable_code)]
     for (d, &s) in dst.iter_mut().zip(src.iter().rev()) {
         *d = s;
+    }
+}
+
+/// 8x4 block 90° CW transpose-and-rotate for a strip of `tile_w` (multiple of 4) pixels.
+/// Emits 32-byte contiguous store pairs per destination row.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rotate_90_cw_strip8(
+    r0: &[u32],
+    r1: &[u32],
+    r2: &[u32],
+    r3: &[u32],
+    r4: &[u32],
+    r5: &[u32],
+    r6: &[u32],
+    r7: &[u32],
+    dst_band: &mut [u32],
+    h: usize,
+    dst_x: usize,
+) {
+    let tile_w = r0.len();
+    debug_assert_eq!(tile_w % 4, 0);
+    debug_assert!(tile_w == 0 || (tile_w - 1) * h + dst_x + 8 <= dst_band.len());
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: NEON is enabled by target_feature and bounds were checked by caller.
+        unsafe { neon::rotate_90_cw_strip8(r0, r1, r2, r3, r4, r5, r6, r7, dst_band, h, dst_x) };
+        return;
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: SSE2 is enabled by target_feature and bounds were checked by caller.
+        unsafe {
+            x86::rotate_90_cw_strip8_sse2(r0, r1, r2, r3, r4, r5, r6, r7, dst_band, h, dst_x);
+        }
+        return;
+    }
+
+    #[allow(unreachable_code)]
+    {
+        rotate_90_cw_strip4(r0, r1, r2, r3, dst_band, h, dst_x + 4);
+        rotate_90_cw_strip4(r4, r5, r6, r7, dst_band, h, dst_x);
+    }
+}
+
+/// 8x4 block 270° CW transpose-and-rotate for a strip of `tile_w` (multiple of 4) pixels.
+/// Emits 32-byte contiguous store pairs per destination row.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rotate_270_cw_strip8(
+    r0: &[u32],
+    r1: &[u32],
+    r2: &[u32],
+    r3: &[u32],
+    r4: &[u32],
+    r5: &[u32],
+    r6: &[u32],
+    r7: &[u32],
+    dst_band: &mut [u32],
+    h: usize,
+    y: usize,
+) {
+    let tile_w = r0.len();
+    debug_assert_eq!(tile_w % 4, 0);
+    debug_assert!(tile_w == 0 || (tile_w - 1) * h + y + 8 <= dst_band.len());
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: NEON is enabled by target_feature and bounds were checked by caller.
+        unsafe { neon::rotate_270_cw_strip8(r0, r1, r2, r3, r4, r5, r6, r7, dst_band, h, y) };
+        return;
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: SSE2 is enabled by target_feature and bounds were checked by caller.
+        unsafe {
+            x86::rotate_270_cw_strip8_sse2(r0, r1, r2, r3, r4, r5, r6, r7, dst_band, h, y);
+        }
+        return;
+    }
+
+    #[allow(unreachable_code)]
+    {
+        rotate_270_cw_strip4(r0, r1, r2, r3, dst_band, h, y);
+        rotate_270_cw_strip4(r4, r5, r6, r7, dst_band, h, y + 4);
     }
 }
 
@@ -719,6 +1083,17 @@ pub(crate) fn resample_row_3_of_4(src: &[u32], dst: &mut [u32]) {
         return;
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: SSE2 is enabled by target_feature and lengths are verified above.
+        unsafe { x86::resample_row_3_of_4_sse2(src, dst) };
+        return;
+    }
+
     #[allow(unreachable_code)]
     for g in 0..groups {
         let s = &src[g * 16..g * 16 + 16];
@@ -758,6 +1133,17 @@ pub(crate) fn resample_row_3_of_2(src: &[u32], dst: &mut [u32]) {
         return;
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: SSE2 is enabled by target_feature and lengths are verified above.
+        unsafe { x86::resample_row_3_of_2_sse2(src, dst) };
+        return;
+    }
+
     #[allow(unreachable_code)]
     for g in 0..groups {
         let s = &src[g * 8..g * 8 + 8];
@@ -794,10 +1180,58 @@ pub(crate) fn resample_row_x2(src: &[u32], dst: &mut [u32]) {
         return;
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: SSE2 is enabled by target_feature and `dst.len() == src.len() * 2`.
+        unsafe { x86::resample_row_x2_sse2(src, dst) };
+        return;
+    }
+
     #[allow(unreachable_code)]
     for (d, &s) in dst.chunks_exact_mut(2).zip(src.iter()) {
         d[0] = s;
         d[1] = s;
+    }
+}
+
+/// Nearest-neighbour horizontal resample for exact `4x` zoom (`sw == 4 * w`):
+/// duplicates each pixel in `src` four times into `dst` (`dst.len() == src.len() * 4`).
+#[inline]
+pub(crate) fn resample_row_x4(src: &[u32], dst: &mut [u32]) {
+    debug_assert_eq!(dst.len(), src.len() * 4);
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: NEON is enabled by target_feature and `dst.len() == src.len() * 4`.
+        unsafe { neon::resample_row_x4(src, dst) };
+        return;
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: SSE2 is enabled by target_feature and `dst.len() == src.len() * 4`.
+        unsafe { x86::resample_row_x4_sse2(src, dst) };
+        return;
+    }
+
+    #[allow(unreachable_code)]
+    for (d, &s) in dst.chunks_exact_mut(4).zip(src.iter()) {
+        d[0] = s;
+        d[1] = s;
+        d[2] = s;
+        d[3] = s;
     }
 }
 
@@ -818,8 +1252,53 @@ pub(crate) fn resample_row_half(src: &[u32], dst: &mut [u32]) {
         return;
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: SSE2 is enabled by target_feature and `src.len() >= dst.len() * 2`.
+        unsafe { x86::resample_row_half_sse2(src, dst) };
+        return;
+    }
+
     #[allow(unreachable_code)]
     for (d, s) in dst.iter_mut().zip(src.chunks_exact(2)) {
+        *d = s[0];
+    }
+}
+
+/// Nearest-neighbour horizontal resample for exact `0.25x` zoom (`sw * 4 == w`):
+/// takes every fourth pixel from `src` into `dst` (`src.len() >= dst.len() * 4`).
+#[inline]
+pub(crate) fn resample_row_quarter(src: &[u32], dst: &mut [u32]) {
+    debug_assert!(src.len() >= dst.len() * 4);
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: NEON is enabled by target_feature and `src.len() >= dst.len() * 4`.
+        unsafe { neon::resample_row_quarter(src, dst) };
+        return;
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "sse2",
+        target_endian = "little"
+    ))]
+    {
+        // SAFETY: SSE2 is enabled by target_feature and `src.len() >= dst.len() * 4`.
+        unsafe { x86::resample_row_quarter_sse2(src, dst) };
+        return;
+    }
+
+    #[allow(unreachable_code)]
+    for (d, s) in dst.iter_mut().zip(src.chunks_exact(4)) {
         *d = s[0];
     }
 }
@@ -1296,15 +1775,14 @@ mod neon {
 
     use super::{
         accum_alpha_row_x2_scalar, accum_alpha_row_x4_scalar, accum_opaque_row_x2_scalar,
-        accum_opaque_row_x4_scalar, downsample_alpha_2x2_scalar, downsample_alpha_4x4_scalar,
-        downsample_opaque_2x2_scalar, downsample_opaque_4x4_scalar, expand_luma_scalar,
+        accum_opaque_row_x4_scalar, downsample_alpha_2x2_scalar, downsample_alpha_3_to_2_h1_scalar,
+        downsample_alpha_3_to_2_h2_scalar, downsample_alpha_4x4_scalar,
+        downsample_opaque_2x2_scalar, downsample_opaque_3_to_2_h1_scalar,
+        downsample_opaque_3_to_2_h2_scalar, downsample_opaque_4x4_scalar, expand_luma_scalar,
         expand_lumaa_scalar, expand_rgb_scalar, expand_rgba_scalar,
     };
 
     const RGBA_TO_BGRA: [u8; 16] = [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
-    const RGB_TO_BGRA0: [u8; 16] = [
-        2, 1, 0, 0x80, 5, 4, 3, 0x80, 8, 7, 6, 0x80, 11, 10, 9, 0x80,
-    ];
     const LUMA_0: [u8; 16] = [0, 0, 0, 0x80, 1, 1, 1, 0x80, 2, 2, 2, 0x80, 3, 3, 3, 0x80];
     const LUMA_1: [u8; 16] = [4, 4, 4, 0x80, 5, 5, 5, 0x80, 6, 6, 6, 0x80, 7, 7, 7, 0x80];
     const LUMA_2: [u8; 16] = [
@@ -1349,39 +1827,30 @@ mod neon {
         }
     }
 
-    /// Expand 16 RGB pixels per iteration backwards (4x `vqtbl1q_u8`) into `[B, G, R, 0xFF]`.
+    /// Expand 16 RGB pixels per iteration backwards using non-overlapping
+    /// `vld3q_u8` + `vst4q_u8` into `[B, G, R, 0xFF]`.
     #[target_feature(enable = "neon")]
     pub(super) unsafe fn expand_rgb(buf: &mut [u8], count: usize) {
         let ptr = buf.as_mut_ptr();
         let mut rem = count;
         // SAFETY:
-        // - For `rem >= 16`: after `rem -= 16`, `rem <= count - 16`, so
-        //   `rem * 3 + 52 <= 3 * count + 4 <= 4 * count <= buf.len()`, and
-        //   `rem * 3 + 52 <= (rem + 16) * 4`, so all four 16-byte loads stay in
-        //   bounds and never read bytes overwritten by earlier iterations.
-        //   All four loads complete before any of the four stores execute.
-        // - For `rem >= 4`: after `rem -= 4`, `rem * 3 + 16 <= 3 * count + 4 <= 4 * count`
-        //   and `rem * 3 + 16 <= (rem + 4) * 4`.
+        // - For `rem >= 16`: after `rem -= 16`, `rem * 3 + 48 <= (rem + 16) * 4 <= count * 4 <= buf.len()`.
+        //   `vld3q_u8` loads all 48 source bytes into registers before `vst4q_u8` stores 64 bytes.
+        // - For `rem >= 8`: `rem * 3 + 24 <= (rem + 8) * 4 <= count * 4 <= buf.len()`.
         unsafe {
-            let tbl = vld1q_u8(RGB_TO_BGRA0.as_ptr());
-            let alpha = vreinterpretq_u8_u32(vdupq_n_u32(0xFF00_0000));
+            let ff16 = vdupq_n_u8(0xFF);
             while rem >= 16 {
                 rem -= 16;
-                let src = ptr.add(rem * 3);
-                let dst = ptr.add(rem * 4);
-                let v0 = vld1q_u8(src);
-                let v1 = vld1q_u8(src.add(12));
-                let v2 = vld1q_u8(src.add(24));
-                let v3 = vld1q_u8(src.add(36));
-                vst1q_u8(dst, vorrq_u8(vqtbl1q_u8(v0, tbl), alpha));
-                vst1q_u8(dst.add(16), vorrq_u8(vqtbl1q_u8(v1, tbl), alpha));
-                vst1q_u8(dst.add(32), vorrq_u8(vqtbl1q_u8(v2, tbl), alpha));
-                vst1q_u8(dst.add(48), vorrq_u8(vqtbl1q_u8(v3, tbl), alpha));
+                let rgb = vld3q_u8(ptr.add(rem * 3));
+                vst4q_u8(ptr.add(rem * 4), uint8x16x4_t(rgb.2, rgb.1, rgb.0, ff16));
             }
-            while rem >= 4 {
-                rem -= 4;
-                let v = vld1q_u8(ptr.add(rem * 3));
-                vst1q_u8(ptr.add(rem * 4), vorrq_u8(vqtbl1q_u8(v, tbl), alpha));
+            if rem >= 8 {
+                rem -= 8;
+                let rgb = vld3_u8(ptr.add(rem * 3));
+                vst4_u8(
+                    ptr.add(rem * 4),
+                    uint8x8x4_t(rgb.2, rgb.1, rgb.0, vdup_n_u8(0xFF)),
+                );
             }
         }
         if rem > 0 {
@@ -2030,6 +2499,299 @@ mod neon {
         }
     }
 
+    const D32_A_LO: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19];
+    const D32_B_LO: [u8; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 20, 21, 22, 23];
+    const D32_A_HI: [u8; 16] = [8, 9, 10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 26, 27];
+    const D32_B_HI: [u8; 16] = [8, 9, 10, 11, 16, 17, 18, 19, 20, 21, 22, 23, 28, 29, 30, 31];
+
+    /// Fused 3:2 opaque downscale on 1 row: 12 src -> 8 dst pixels per iter using `vrhaddq_u8`.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn downsample_opaque_3_to_2_h1(r0: &[u32], out_row: &mut [u32]) -> bool {
+        let w = out_row.len();
+        let chunks = w / 8;
+        let sp = r0.as_ptr().cast::<u8>();
+        let dp = out_row.as_mut_ptr().cast::<u8>();
+
+        // SAFETY: `c < w / 8` guarantees `c * 48 + 48 <= r0.len() * 4` and `c * 32 + 32 <= w * 4`.
+        let mut opaque = unsafe {
+            let ta_lo = vld1q_u8(D32_A_LO.as_ptr());
+            let tb_lo = vld1q_u8(D32_B_LO.as_ptr());
+            let ta_hi = vld1q_u8(D32_A_HI.as_ptr());
+            let tb_hi = vld1q_u8(D32_B_HI.as_ptr());
+            let mut all_a = vdupq_n_u32(0xFF00_0000);
+            for c in 0..chunks {
+                let s = sp.add(c * 48);
+                let d = dp.add(c * 32);
+                let v0 = vld1q_u8(s);
+                let v1 = vld1q_u8(s.add(16));
+                let v2 = vld1q_u8(s.add(32));
+                all_a = vandq_u32(
+                    all_a,
+                    vandq_u32(
+                        vandq_u32(vreinterpretq_u32_u8(v0), vreinterpretq_u32_u8(v1)),
+                        vreinterpretq_u32_u8(v2),
+                    ),
+                );
+                let a0 = vqtbl2q_u8(uint8x16x2_t(v0, v1), ta_lo);
+                let b0 = vqtbl2q_u8(uint8x16x2_t(v0, v1), tb_lo);
+                let a1 = vqtbl2q_u8(uint8x16x2_t(v1, v2), ta_hi);
+                let b1 = vqtbl2q_u8(uint8x16x2_t(v1, v2), tb_hi);
+                vst1q_u8(d, vrhaddq_u8(a0, b0));
+                vst1q_u8(d.add(16), vrhaddq_u8(a1, b1));
+            }
+            (vminvq_u32(all_a) >> 24) == 0xFF
+        };
+        let done = chunks * 8;
+        if done < w {
+            opaque &= downsample_opaque_3_to_2_h1_scalar(&r0[(done / 2) * 3..], &mut out_row[done..]);
+        }
+        opaque
+    }
+
+    /// Fused 3:2 opaque downscale on 2 rows: 12x2 src -> 8 dst pixels per iter.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn downsample_opaque_3_to_2_h2(
+        r0: &[u32],
+        r1: &[u32],
+        out_row: &mut [u32],
+    ) -> bool {
+        let w = out_row.len();
+        let chunks = w / 8;
+        let sp0 = r0.as_ptr().cast::<u8>();
+        let sp1 = r1.as_ptr().cast::<u8>();
+        let dp = out_row.as_mut_ptr().cast::<u8>();
+
+        // SAFETY: `c < w / 8` guarantees `c * 48 + 48 <= r{0,1}.len() * 4` and `c * 32 + 32 <= w * 4`.
+        let mut opaque = unsafe {
+            let ta_lo = vld1q_u8(D32_A_LO.as_ptr());
+            let tb_lo = vld1q_u8(D32_B_LO.as_ptr());
+            let ta_hi = vld1q_u8(D32_A_HI.as_ptr());
+            let tb_hi = vld1q_u8(D32_B_HI.as_ptr());
+            let mut all_a = vdupq_n_u32(0xFF00_0000);
+            for c in 0..chunks {
+                let s0 = sp0.add(c * 48);
+                let s1 = sp1.add(c * 48);
+                let d = dp.add(c * 32);
+                let p00 = vld1q_u8(s0);
+                let p01 = vld1q_u8(s0.add(16));
+                let p02 = vld1q_u8(s0.add(32));
+                let p10 = vld1q_u8(s1);
+                let p11 = vld1q_u8(s1.add(16));
+                let p12 = vld1q_u8(s1.add(32));
+                let m0 = vandq_u32(
+                    vandq_u32(vreinterpretq_u32_u8(p00), vreinterpretq_u32_u8(p01)),
+                    vreinterpretq_u32_u8(p02),
+                );
+                let m1 = vandq_u32(
+                    vandq_u32(vreinterpretq_u32_u8(p10), vreinterpretq_u32_u8(p11)),
+                    vreinterpretq_u32_u8(p12),
+                );
+                all_a = vandq_u32(all_a, vandq_u32(m0, m1));
+
+                let a0_lo = vqtbl2q_u8(uint8x16x2_t(p00, p01), ta_lo);
+                let b0_lo = vqtbl2q_u8(uint8x16x2_t(p00, p01), tb_lo);
+                let a1_lo = vqtbl2q_u8(uint8x16x2_t(p10, p11), ta_lo);
+                let b1_lo = vqtbl2q_u8(uint8x16x2_t(p10, p11), tb_lo);
+                let sum0_lo = vaddq_u16(
+                    vaddl_u8(vget_low_u8(a0_lo), vget_low_u8(b0_lo)),
+                    vaddl_u8(vget_low_u8(a1_lo), vget_low_u8(b1_lo)),
+                );
+                let sum0_hi = vaddq_u16(vaddl_high_u8(a0_lo, b0_lo), vaddl_high_u8(a1_lo, b1_lo));
+                vst1q_u8(
+                    d,
+                    vcombine_u8(vrshrn_n_u16::<2>(sum0_lo), vrshrn_n_u16::<2>(sum0_hi)),
+                );
+
+                let a0_hi = vqtbl2q_u8(uint8x16x2_t(p01, p02), ta_hi);
+                let b0_hi = vqtbl2q_u8(uint8x16x2_t(p01, p02), tb_hi);
+                let a1_hi = vqtbl2q_u8(uint8x16x2_t(p11, p12), ta_hi);
+                let b1_hi = vqtbl2q_u8(uint8x16x2_t(p11, p12), tb_hi);
+                let sum1_lo = vaddq_u16(
+                    vaddl_u8(vget_low_u8(a0_hi), vget_low_u8(b0_hi)),
+                    vaddl_u8(vget_low_u8(a1_hi), vget_low_u8(b1_hi)),
+                );
+                let sum1_hi = vaddq_u16(vaddl_high_u8(a0_hi, b0_hi), vaddl_high_u8(a1_hi, b1_hi));
+                vst1q_u8(
+                    d.add(16),
+                    vcombine_u8(vrshrn_n_u16::<2>(sum1_lo), vrshrn_n_u16::<2>(sum1_hi)),
+                );
+            }
+            (vminvq_u32(all_a) >> 24) == 0xFF
+        };
+        let done = chunks * 8;
+        if done < w {
+            opaque &= downsample_opaque_3_to_2_h2_scalar(
+                &r0[(done / 2) * 3..],
+                &r1[(done / 2) * 3..],
+                &mut out_row[done..],
+            );
+        }
+        opaque
+    }
+
+    #[inline(always)]
+    unsafe fn accum_px4_pair(
+        a_bytes: uint8x16_t,
+        b_bytes: uint8x16_t,
+        mask_ff: uint32x4_t,
+    ) -> (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t) {
+        // SAFETY: NEON is enabled by target_feature.
+        unsafe {
+            let va = vreinterpretq_u32_u8(a_bytes);
+            let vb = vreinterpretq_u32_u8(b_bytes);
+            let aa = vshrq_n_u32::<24>(va);
+            let ab = vshrq_n_u32::<24>(vb);
+            let ra = vandq_u32(vshrq_n_u32::<16>(va), mask_ff);
+            let rb = vandq_u32(vshrq_n_u32::<16>(vb), mask_ff);
+            let ga = vandq_u32(vshrq_n_u32::<8>(va), mask_ff);
+            let gb = vandq_u32(vshrq_n_u32::<8>(vb), mask_ff);
+            let ba = vandq_u32(va, mask_ff);
+            let bb = vandq_u32(vb, mask_ff);
+            (
+                vaddq_u32(aa, ab),
+                vmlaq_u32(vmulq_u32(ra, aa), rb, ab),
+                vmlaq_u32(vmulq_u32(ga, aa), gb, ab),
+                vmlaq_u32(vmulq_u32(ba, aa), bb, ab),
+            )
+        }
+    }
+
+    /// Fused 3:2 alpha-weighted downscale on 1 row: 12 src -> 8 dst pixels per iter.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn downsample_alpha_3_to_2_h1(r0: &[u32], out_row: &mut [u32]) {
+        let w = out_row.len();
+        let chunks = w / 8;
+        let sp = r0.as_ptr().cast::<u8>();
+        let dp = out_row.as_mut_ptr();
+
+        // SAFETY: `c < w / 8` guarantees `c * 48 + 48 <= r0.len() * 4` and `c * 8 + 8 <= w`.
+        unsafe {
+            let ta_lo = vld1q_u8(D32_A_LO.as_ptr());
+            let tb_lo = vld1q_u8(D32_B_LO.as_ptr());
+            let ta_hi = vld1q_u8(D32_A_HI.as_ptr());
+            let tb_hi = vld1q_u8(D32_B_HI.as_ptr());
+            let mask_ff = vdupq_n_u32(0xFF);
+            let half_n = vdupq_n_u32(1);
+            let zero = vdupq_n_u32(0);
+            let one_u32 = vdupq_n_u32(1);
+            let recip_num = vdupq_n_f32(f32::from_bits(0x3F80_0002));
+            for c in 0..chunks {
+                let s = sp.add(c * 48);
+                let v0 = vld1q_u8(s);
+                let v1 = vld1q_u8(s.add(16));
+                let v2 = vld1q_u8(s.add(32));
+
+                let (sa0, sr0, sg0, sb0) = accum_px4_pair(
+                    vqtbl2q_u8(uint8x16x2_t(v0, v1), ta_lo),
+                    vqtbl2q_u8(uint8x16x2_t(v0, v1), tb_lo),
+                    mask_ff,
+                );
+                let (sa1, sr1, sg1, sb1) = accum_px4_pair(
+                    vqtbl2q_u8(uint8x16x2_t(v1, v2), ta_hi),
+                    vqtbl2q_u8(uint8x16x2_t(v1, v2), tb_hi),
+                    mask_ff,
+                );
+                let px0 = pack_alpha4_f32::<1>(sa0, sr0, sg0, sb0, half_n, zero, one_u32, recip_num);
+                let px1 = pack_alpha4_f32::<1>(sa1, sr1, sg1, sb1, half_n, zero, one_u32, recip_num);
+                vst1q_u32(dp.add(c * 8), px0);
+                vst1q_u32(dp.add(c * 8 + 4), px1);
+            }
+        }
+        let done = chunks * 8;
+        if done < w {
+            downsample_alpha_3_to_2_h1_scalar(&r0[(done / 2) * 3..], &mut out_row[done..]);
+        }
+    }
+
+    /// Fused 3:2 alpha-weighted downscale on 2 rows: 12x2 src -> 8 dst pixels per iter.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn downsample_alpha_3_to_2_h2(
+        r0: &[u32],
+        r1: &[u32],
+        out_row: &mut [u32],
+    ) {
+        let w = out_row.len();
+        let chunks = w / 8;
+        let sp0 = r0.as_ptr().cast::<u8>();
+        let sp1 = r1.as_ptr().cast::<u8>();
+        let dp = out_row.as_mut_ptr();
+
+        // SAFETY: `c < w / 8` guarantees `c * 48 + 48 <= r{0,1}.len() * 4` and `c * 8 + 8 <= w`.
+        unsafe {
+            let ta_lo = vld1q_u8(D32_A_LO.as_ptr());
+            let tb_lo = vld1q_u8(D32_B_LO.as_ptr());
+            let ta_hi = vld1q_u8(D32_A_HI.as_ptr());
+            let tb_hi = vld1q_u8(D32_B_HI.as_ptr());
+            let mask_ff = vdupq_n_u32(0xFF);
+            let half_n = vdupq_n_u32(2);
+            let zero = vdupq_n_u32(0);
+            let one_u32 = vdupq_n_u32(1);
+            let recip_num = vdupq_n_f32(f32::from_bits(0x3F80_0002));
+            for c in 0..chunks {
+                let s0 = sp0.add(c * 48);
+                let s1 = sp1.add(c * 48);
+                let p00 = vld1q_u8(s0);
+                let p01 = vld1q_u8(s0.add(16));
+                let p02 = vld1q_u8(s0.add(32));
+                let p10 = vld1q_u8(s1);
+                let p11 = vld1q_u8(s1.add(16));
+                let p12 = vld1q_u8(s1.add(32));
+
+                let (a00, r00, g00, b00) = accum_px4_pair(
+                    vqtbl2q_u8(uint8x16x2_t(p00, p01), ta_lo),
+                    vqtbl2q_u8(uint8x16x2_t(p00, p01), tb_lo),
+                    mask_ff,
+                );
+                let (a10, r10, g10, b10) = accum_px4_pair(
+                    vqtbl2q_u8(uint8x16x2_t(p10, p11), ta_lo),
+                    vqtbl2q_u8(uint8x16x2_t(p10, p11), tb_lo),
+                    mask_ff,
+                );
+                let px0 = pack_alpha4_f32::<2>(
+                    vaddq_u32(a00, a10),
+                    vaddq_u32(r00, r10),
+                    vaddq_u32(g00, g10),
+                    vaddq_u32(b00, b10),
+                    half_n,
+                    zero,
+                    one_u32,
+                    recip_num,
+                );
+
+                let (a01, r01, g01, b01) = accum_px4_pair(
+                    vqtbl2q_u8(uint8x16x2_t(p01, p02), ta_hi),
+                    vqtbl2q_u8(uint8x16x2_t(p01, p02), tb_hi),
+                    mask_ff,
+                );
+                let (a11, r11, g11, b11) = accum_px4_pair(
+                    vqtbl2q_u8(uint8x16x2_t(p11, p12), ta_hi),
+                    vqtbl2q_u8(uint8x16x2_t(p11, p12), tb_hi),
+                    mask_ff,
+                );
+                let px1 = pack_alpha4_f32::<2>(
+                    vaddq_u32(a01, a11),
+                    vaddq_u32(r01, r11),
+                    vaddq_u32(g01, g11),
+                    vaddq_u32(b01, b11),
+                    half_n,
+                    zero,
+                    one_u32,
+                    recip_num,
+                );
+                vst1q_u32(dp.add(c * 8), px0);
+                vst1q_u32(dp.add(c * 8 + 4), px1);
+            }
+        }
+        let done = chunks * 8;
+        if done < w {
+            downsample_alpha_3_to_2_h2_scalar(
+                &r0[(done / 2) * 3..],
+                &r1[(done / 2) * 3..],
+                &mut out_row[done..],
+            );
+        }
+    }
+
     /// Vectorized `f64` alpha-weighted strip finalizer (2 pixels/iter), exact
     /// for all `1 <= n <= 65_536` and `0 <= a <= 255 * n < 2^24`.
     #[target_feature(enable = "neon")]
@@ -2136,6 +2898,146 @@ mod neon {
         while i < n {
             dst[i] = src[n - 1 - i];
             i += 1;
+        }
+    }
+
+    /// 8x4 in-register NEON 90° CW transpose writing 32-byte store pairs per dst row.
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn rotate_90_cw_strip8(
+        r0: &[u32],
+        r1: &[u32],
+        r2: &[u32],
+        r3: &[u32],
+        r4: &[u32],
+        r5: &[u32],
+        r6: &[u32],
+        r7: &[u32],
+        dst_band: &mut [u32],
+        h: usize,
+        dst_x: usize,
+    ) {
+        let tile_w = r0.len();
+        let p0 = r0.as_ptr();
+        let p1 = r1.as_ptr();
+        let p2 = r2.as_ptr();
+        let p3 = r3.as_ptr();
+        let p4 = r4.as_ptr();
+        let p5 = r5.as_ptr();
+        let p6 = r6.as_ptr();
+        let p7 = r7.as_ptr();
+        let dp = dst_band.as_mut_ptr();
+        let mut x_off = 0usize;
+        // SAFETY: caller guarantees `tile_w % 4 == 0` and `(tile_w - 1) * h + dst_x + 8 <= dst_band.len()`.
+        unsafe {
+            while x_off < tile_w {
+                let v0 = vld1q_u32(p0.add(x_off));
+                let v1 = vld1q_u32(p1.add(x_off));
+                let v2 = vld1q_u32(p2.add(x_off));
+                let v3 = vld1q_u32(p3.add(x_off));
+                let v4 = vld1q_u32(p4.add(x_off));
+                let v5 = vld1q_u32(p5.add(x_off));
+                let v6 = vld1q_u32(p6.add(x_off));
+                let v7 = vld1q_u32(p7.add(x_off));
+
+                let a0 = vreinterpretq_u64_u32(vtrn1q_u32(v7, v6));
+                let a1 = vreinterpretq_u64_u32(vtrn2q_u32(v7, v6));
+                let a2 = vreinterpretq_u64_u32(vtrn1q_u32(v5, v4));
+                let a3 = vreinterpretq_u64_u32(vtrn2q_u32(v5, v4));
+
+                let b0 = vreinterpretq_u64_u32(vtrn1q_u32(v3, v2));
+                let b1 = vreinterpretq_u64_u32(vtrn2q_u32(v3, v2));
+                let b2 = vreinterpretq_u64_u32(vtrn1q_u32(v1, v0));
+                let b3 = vreinterpretq_u64_u32(vtrn2q_u32(v1, v0));
+
+                let d0 = dp.add(x_off * h + dst_x);
+                vst1q_u32(d0, vreinterpretq_u32_u64(vtrn1q_u64(a0, a2)));
+                vst1q_u32(d0.add(4), vreinterpretq_u32_u64(vtrn1q_u64(b0, b2)));
+
+                let d1 = d0.add(h);
+                vst1q_u32(d1, vreinterpretq_u32_u64(vtrn1q_u64(a1, a3)));
+                vst1q_u32(d1.add(4), vreinterpretq_u32_u64(vtrn1q_u64(b1, b3)));
+
+                let d2 = d0.add(2 * h);
+                vst1q_u32(d2, vreinterpretq_u32_u64(vtrn2q_u64(a0, a2)));
+                vst1q_u32(d2.add(4), vreinterpretq_u32_u64(vtrn2q_u64(b0, b2)));
+
+                let d3 = d0.add(3 * h);
+                vst1q_u32(d3, vreinterpretq_u32_u64(vtrn2q_u64(a1, a3)));
+                vst1q_u32(d3.add(4), vreinterpretq_u32_u64(vtrn2q_u64(b1, b3)));
+
+                x_off += 4;
+            }
+        }
+    }
+
+    /// 8x4 in-register NEON 270° CW transpose writing 32-byte store pairs per dst row.
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn rotate_270_cw_strip8(
+        r0: &[u32],
+        r1: &[u32],
+        r2: &[u32],
+        r3: &[u32],
+        r4: &[u32],
+        r5: &[u32],
+        r6: &[u32],
+        r7: &[u32],
+        dst_band: &mut [u32],
+        h: usize,
+        y: usize,
+    ) {
+        let tile_w = r0.len();
+        let p0 = r0.as_ptr();
+        let p1 = r1.as_ptr();
+        let p2 = r2.as_ptr();
+        let p3 = r3.as_ptr();
+        let p4 = r4.as_ptr();
+        let p5 = r5.as_ptr();
+        let p6 = r6.as_ptr();
+        let p7 = r7.as_ptr();
+        let dp = dst_band.as_mut_ptr();
+        let mut x_off = 0usize;
+        // SAFETY: caller guarantees `tile_w % 4 == 0` and `(tile_w - 1) * h + y + 8 <= dst_band.len()`.
+        unsafe {
+            while x_off < tile_w {
+                let v0 = vld1q_u32(p0.add(x_off));
+                let v1 = vld1q_u32(p1.add(x_off));
+                let v2 = vld1q_u32(p2.add(x_off));
+                let v3 = vld1q_u32(p3.add(x_off));
+                let v4 = vld1q_u32(p4.add(x_off));
+                let v5 = vld1q_u32(p5.add(x_off));
+                let v6 = vld1q_u32(p6.add(x_off));
+                let v7 = vld1q_u32(p7.add(x_off));
+
+                let a0 = vreinterpretq_u64_u32(vtrn1q_u32(v0, v1));
+                let a1 = vreinterpretq_u64_u32(vtrn2q_u32(v0, v1));
+                let a2 = vreinterpretq_u64_u32(vtrn1q_u32(v2, v3));
+                let a3 = vreinterpretq_u64_u32(vtrn2q_u32(v2, v3));
+
+                let b0 = vreinterpretq_u64_u32(vtrn1q_u32(v4, v5));
+                let b1 = vreinterpretq_u64_u32(vtrn2q_u32(v4, v5));
+                let b2 = vreinterpretq_u64_u32(vtrn1q_u32(v6, v7));
+                let b3 = vreinterpretq_u64_u32(vtrn2q_u32(v6, v7));
+
+                let d0 = dp.add((tile_w - x_off - 4) * h + y);
+                vst1q_u32(d0, vreinterpretq_u32_u64(vtrn2q_u64(a1, a3)));
+                vst1q_u32(d0.add(4), vreinterpretq_u32_u64(vtrn2q_u64(b1, b3)));
+
+                let d1 = d0.add(h);
+                vst1q_u32(d1, vreinterpretq_u32_u64(vtrn2q_u64(a0, a2)));
+                vst1q_u32(d1.add(4), vreinterpretq_u32_u64(vtrn2q_u64(b0, b2)));
+
+                let d2 = d0.add(2 * h);
+                vst1q_u32(d2, vreinterpretq_u32_u64(vtrn1q_u64(a1, a3)));
+                vst1q_u32(d2.add(4), vreinterpretq_u32_u64(vtrn1q_u64(b1, b3)));
+
+                let d3 = d0.add(3 * h);
+                vst1q_u32(d3, vreinterpretq_u32_u64(vtrn1q_u64(a0, a2)));
+                vst1q_u32(d3.add(4), vreinterpretq_u32_u64(vtrn1q_u64(b0, b2)));
+
+                x_off += 4;
+            }
         }
     }
 
@@ -2328,6 +3230,30 @@ mod neon {
         }
     }
 
+    /// Streaming NEON 4x horizontal duplicate: 4 src -> 16 dst pixels per iteration.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn resample_row_x4(src: &[u32], dst: &mut [u32]) {
+        let n = src.len();
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        // SAFETY: `i + 4 <= n` guarantees `i * 4 + 16 <= dst.len()`.
+        unsafe {
+            while i + 4 <= n {
+                let d = dp.add(i * 4);
+                vst1q_u32(d, vdupq_n_u32(*sp.add(i)));
+                vst1q_u32(d.add(4), vdupq_n_u32(*sp.add(i + 1)));
+                vst1q_u32(d.add(8), vdupq_n_u32(*sp.add(i + 2)));
+                vst1q_u32(d.add(12), vdupq_n_u32(*sp.add(i + 3)));
+                i += 4;
+            }
+            while i < n {
+                vst1q_u32(dp.add(i * 4), vdupq_n_u32(*sp.add(i)));
+                i += 1;
+            }
+        }
+    }
+
     /// Streaming NEON 0.5x horizontal decimate: 16 src -> 8 dst pixels per iteration.
     #[target_feature(enable = "neon")]
     pub(super) unsafe fn resample_row_half(src: &[u32], dst: &mut [u32]) {
@@ -2360,6 +3286,27 @@ mod neon {
             i += 1;
         }
     }
+
+    /// Streaming NEON 0.25x horizontal decimate: 16 src -> 4 dst pixels per iteration.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn resample_row_quarter(src: &[u32], dst: &mut [u32]) {
+        let n = dst.len();
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        // SAFETY: `i + 4 <= n` guarantees `4 * i + 16 <= src.len()`.
+        unsafe {
+            while i + 4 <= n {
+                let q = vld4q_u32(sp.add(i * 4));
+                vst1q_u32(dp.add(i), q.0);
+                i += 4;
+            }
+        }
+        while i < n {
+            dst[i] = src[i * 4];
+            i += 1;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2376,9 +3323,11 @@ mod x86 {
 
     use super::{
         accum_alpha_row_x2_scalar, accum_alpha_row_x4_scalar, accum_opaque_row_x2_scalar,
-        accum_opaque_row_x4_scalar, downsample_alpha_2x2_scalar, downsample_alpha_4x4_scalar,
-        downsample_opaque_2x2_scalar, expand_luma_scalar, expand_lumaa_scalar, expand_rgb_scalar,
-        expand_rgba_scalar,
+        accum_opaque_row_x4_scalar, downsample_alpha_2x2_scalar, downsample_alpha_3_to_2_h1_scalar,
+        downsample_alpha_3_to_2_h2_scalar, downsample_alpha_4x4_scalar,
+        downsample_opaque_2x2_scalar, downsample_opaque_3_to_2_h1_scalar,
+        downsample_opaque_3_to_2_h2_scalar, expand_luma_scalar, expand_lumaa_scalar,
+        expand_rgb_scalar, expand_rgba_scalar,
     };
 
     /// Fast early-exit row opacity check (16 pixels per iteration).
@@ -2759,6 +3708,266 @@ mod x86 {
         }
     }
 
+    /// Fused 3:2 opaque downscale on 1 row (x86_64 SSE2): 6 src -> 4 dst pixels per iter using `_mm_avg_epu8`.
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn downsample_opaque_3_to_2_h1_sse2(r0: &[u32], out_row: &mut [u32]) -> bool {
+        let w = out_row.len();
+        let chunks = w / 4;
+        let sp = r0.as_ptr();
+        let dp = out_row.as_mut_ptr();
+        // SAFETY: `c < w / 4` guarantees `c * 6 + 6 <= r0.len()` and `c * 4 + 4 <= w`.
+        let mut opaque = unsafe {
+            let mask_a = _mm_set1_epi32(0xFF00_0000u32 as i32);
+            let mut all_a = mask_a;
+            for c in 0..chunks {
+                let s = sp.add(c * 6);
+                let p0 = *s as i32;
+                let p1 = *s.add(1) as i32;
+                let p2 = *s.add(2) as i32;
+                let p3 = *s.add(3) as i32;
+                let p4 = *s.add(4) as i32;
+                let p5 = *s.add(5) as i32;
+                let va = _mm_setr_epi32(p0, p1, p3, p4);
+                let vb = _mm_setr_epi32(p0, p2, p3, p5);
+                all_a = _mm_and_si128(all_a, _mm_and_si128(va, vb));
+                _mm_storeu_si128(dp.add(c * 4) as *mut __m128i, _mm_avg_epu8(va, vb));
+            }
+            let eq = _mm_cmpeq_epi32(_mm_and_si128(all_a, mask_a), mask_a);
+            _mm_movemask_epi8(eq) == 0xFFFF
+        };
+        let done = chunks * 4;
+        if done < w {
+            opaque &= downsample_opaque_3_to_2_h1_scalar(&r0[(done / 2) * 3..], &mut out_row[done..]);
+        }
+        opaque
+    }
+
+    /// Fused 3:2 opaque downscale on 2 rows (x86_64 SSE2): 6x2 src -> 4 dst pixels per iter.
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn downsample_opaque_3_to_2_h2_sse2(
+        r0: &[u32],
+        r1: &[u32],
+        out_row: &mut [u32],
+    ) -> bool {
+        let w = out_row.len();
+        let chunks = w / 4;
+        let sp0 = r0.as_ptr();
+        let sp1 = r1.as_ptr();
+        let dp = out_row.as_mut_ptr();
+        // SAFETY: `c < w / 4` guarantees `c * 6 + 6 <= r{0,1}.len()` and `c * 4 + 4 <= w`.
+        let mut opaque = unsafe {
+            let zero = _mm_setzero_si128();
+            let mask_a = _mm_set1_epi32(0xFF00_0000u32 as i32);
+            let round2 = _mm_set1_epi16(2);
+            let mut all_a = mask_a;
+            for c in 0..chunks {
+                let s0 = sp0.add(c * 6);
+                let s1 = sp1.add(c * 6);
+                let a0 = _mm_setr_epi32(*s0 as i32, *s0.add(1) as i32, *s0.add(3) as i32, *s0.add(4) as i32);
+                let b0 = _mm_setr_epi32(*s0 as i32, *s0.add(2) as i32, *s0.add(3) as i32, *s0.add(5) as i32);
+                let a1 = _mm_setr_epi32(*s1 as i32, *s1.add(1) as i32, *s1.add(3) as i32, *s1.add(4) as i32);
+                let b1 = _mm_setr_epi32(*s1 as i32, *s1.add(2) as i32, *s1.add(3) as i32, *s1.add(5) as i32);
+                all_a = _mm_and_si128(
+                    all_a,
+                    _mm_and_si128(_mm_and_si128(a0, b0), _mm_and_si128(a1, b1)),
+                );
+                let lo = _mm_add_epi16(
+                    _mm_add_epi16(_mm_unpacklo_epi8(a0, zero), _mm_unpacklo_epi8(b0, zero)),
+                    _mm_add_epi16(_mm_unpacklo_epi8(a1, zero), _mm_unpacklo_epi8(b1, zero)),
+                );
+                let hi = _mm_add_epi16(
+                    _mm_add_epi16(_mm_unpackhi_epi8(a0, zero), _mm_unpackhi_epi8(b0, zero)),
+                    _mm_add_epi16(_mm_unpackhi_epi8(a1, zero), _mm_unpackhi_epi8(b1, zero)),
+                );
+                let avg_lo = _mm_srli_epi16::<2>(_mm_add_epi16(lo, round2));
+                let avg_hi = _mm_srli_epi16::<2>(_mm_add_epi16(hi, round2));
+                _mm_storeu_si128(dp.add(c * 4) as *mut __m128i, _mm_packus_epi16(avg_lo, avg_hi));
+            }
+            let eq = _mm_cmpeq_epi32(_mm_and_si128(all_a, mask_a), mask_a);
+            _mm_movemask_epi8(eq) == 0xFFFF
+        };
+        let done = chunks * 4;
+        if done < w {
+            opaque &= downsample_opaque_3_to_2_h2_scalar(
+                &r0[(done / 2) * 3..],
+                &r1[(done / 2) * 3..],
+                &mut out_row[done..],
+            );
+        }
+        opaque
+    }
+
+    /// Fused 3:2 alpha-weighted downscale on 1 row (x86_64 SSE2).
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn downsample_alpha_3_to_2_h1_sse2(r0: &[u32], out_row: &mut [u32]) {
+        downsample_alpha_3_to_2_h1_scalar(r0, out_row);
+    }
+
+    /// Fused 3:2 alpha-weighted downscale on 2 rows (x86_64 SSE2).
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn downsample_alpha_3_to_2_h2_sse2(
+        r0: &[u32],
+        r1: &[u32],
+        out_row: &mut [u32],
+    ) {
+        downsample_alpha_3_to_2_h2_scalar(r0, r1, out_row);
+    }
+
+    /// Streaming SSE2 3/4 horizontal nearest resample: 16 src -> 12 dst pixels per iteration.
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn resample_row_3_of_4_sse2(src: &[u32], dst: &mut [u32]) {
+        let groups = dst.len() / 12;
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // SAFETY: `g < groups` guarantees `g * 16 + 16 <= src.len()` and `g * 12 + 12 <= dst.len()`.
+        unsafe {
+            for g in 0..groups {
+                let s = sp.add(g * 16);
+                let d = dp.add(g * 12);
+                let o0 = _mm_setr_epi32(
+                    *s as i32,
+                    *s.add(1) as i32,
+                    *s.add(2) as i32,
+                    *s.add(4) as i32,
+                );
+                let o1 = _mm_setr_epi32(
+                    *s.add(5) as i32,
+                    *s.add(6) as i32,
+                    *s.add(8) as i32,
+                    *s.add(9) as i32,
+                );
+                let o2 = _mm_setr_epi32(
+                    *s.add(10) as i32,
+                    *s.add(12) as i32,
+                    *s.add(13) as i32,
+                    *s.add(14) as i32,
+                );
+                _mm_storeu_si128(d as *mut __m128i, o0);
+                _mm_storeu_si128(d.add(4) as *mut __m128i, o1);
+                _mm_storeu_si128(d.add(8) as *mut __m128i, o2);
+            }
+        }
+    }
+
+    /// Streaming SSE2 3/2 horizontal nearest resample: 8 src -> 12 dst pixels per iteration.
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn resample_row_3_of_2_sse2(src: &[u32], dst: &mut [u32]) {
+        let groups = dst.len() / 12;
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        // SAFETY: `g < groups` guarantees `g * 8 + 8 <= src.len()` and `g * 12 + 12 <= dst.len()`.
+        unsafe {
+            for g in 0..groups {
+                let s = sp.add(g * 8);
+                let d = dp.add(g * 12);
+                let v0 = _mm_loadu_si128(s as *const __m128i);
+                let v1 = _mm_loadu_si128(s.add(4) as *const __m128i);
+                // o0 = [s0, s0, s1, s2], o2 = [s5, s6, s6, s7]
+                let o0 = _mm_shuffle_epi32::<0x90>(v0);
+                let o2 = _mm_shuffle_epi32::<0xE9>(v1);
+                // o1 = [s2, s3, s4, s4]
+                let hi0 = _mm_srli_si128::<8>(v0);
+                let lo1 = _mm_shuffle_epi32::<0x00>(v1);
+                let o1 = _mm_unpacklo_epi64(hi0, lo1);
+                _mm_storeu_si128(d as *mut __m128i, o0);
+                _mm_storeu_si128(d.add(4) as *mut __m128i, o1);
+                _mm_storeu_si128(d.add(8) as *mut __m128i, o2);
+            }
+        }
+    }
+
+    /// Streaming SSE2 2x horizontal duplicate: 4 src -> 8 dst pixels per iteration.
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn resample_row_x2_sse2(src: &[u32], dst: &mut [u32]) {
+        let n = src.len();
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        // SAFETY: `i + 4 <= n` guarantees `2 * i + 8 <= dst.len()`.
+        unsafe {
+            while i + 4 <= n {
+                let v = _mm_loadu_si128(sp.add(i) as *const __m128i);
+                let d = dp.add(i * 2);
+                _mm_storeu_si128(d as *mut __m128i, _mm_unpacklo_epi32(v, v));
+                _mm_storeu_si128(d.add(4) as *mut __m128i, _mm_unpackhi_epi32(v, v));
+                i += 4;
+            }
+        }
+        while i < n {
+            let p = src[i];
+            dst[i * 2] = p;
+            dst[i * 2 + 1] = p;
+            i += 1;
+        }
+    }
+
+    /// Streaming SSE2 4x horizontal duplicate: 1 src -> 4 dst pixels per iteration.
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn resample_row_x4_sse2(src: &[u32], dst: &mut [u32]) {
+        let n = src.len();
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        // SAFETY: `i < n` guarantees `i * 4 + 4 <= dst.len()`.
+        unsafe {
+            while i < n {
+                _mm_storeu_si128(dp.add(i * 4) as *mut __m128i, _mm_set1_epi32(*sp.add(i) as i32));
+                i += 1;
+            }
+        }
+    }
+
+    /// Streaming SSE2 0.5x horizontal decimate: 8 src -> 4 dst pixels per iteration.
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn resample_row_half_sse2(src: &[u32], dst: &mut [u32]) {
+        let n = dst.len();
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        // SAFETY: `i + 4 <= n` guarantees `2 * i + 8 <= src.len()`.
+        unsafe {
+            while i + 4 <= n {
+                let s = sp.add(i * 2);
+                let v0 = _mm_castsi128_ps(_mm_loadu_si128(s as *const __m128i));
+                let v1 = _mm_castsi128_ps(_mm_loadu_si128(s.add(4) as *const __m128i));
+                let out = _mm_castps_si128(_mm_shuffle_ps::<0x88>(v0, v1));
+                _mm_storeu_si128(dp.add(i) as *mut __m128i, out);
+                i += 4;
+            }
+        }
+        while i < n {
+            dst[i] = src[i * 2];
+            i += 1;
+        }
+    }
+
+    /// Streaming SSE2 0.25x horizontal decimate: 16 src -> 4 dst pixels per iteration.
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn resample_row_quarter_sse2(src: &[u32], dst: &mut [u32]) {
+        let n = dst.len();
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        // SAFETY: `i + 4 <= n` guarantees `4 * i + 16 <= src.len()`.
+        unsafe {
+            while i + 4 <= n {
+                let s = sp.add(i * 4);
+                let v = _mm_setr_epi32(
+                    *s as i32,
+                    *s.add(4) as i32,
+                    *s.add(8) as i32,
+                    *s.add(12) as i32,
+                );
+                _mm_storeu_si128(dp.add(i) as *mut __m128i, v);
+                i += 4;
+            }
+        }
+        while i < n {
+            dst[i] = src[i * 4];
+            i += 1;
+        }
+    }
+
     /// Reverses `src` into `dst` (4 pixels per iteration with SSE2 `pshufd`).
     #[target_feature(enable = "sse2")]
     pub(super) unsafe fn reverse_u32s_sse2(src: &[u32], dst: &mut [u32]) {
@@ -2778,6 +3987,144 @@ mod x86 {
         while i < n {
             dst[i] = src[n - 1 - i];
             i += 1;
+        }
+    }
+
+    /// 8x4 in-register SSE2 90° CW transpose writing 32-byte contiguous pairs per dst row.
+    #[target_feature(enable = "sse2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn rotate_90_cw_strip8_sse2(
+        r0: &[u32],
+        r1: &[u32],
+        r2: &[u32],
+        r3: &[u32],
+        r4: &[u32],
+        r5: &[u32],
+        r6: &[u32],
+        r7: &[u32],
+        dst_band: &mut [u32],
+        h: usize,
+        dst_x: usize,
+    ) {
+        let tile_w = r0.len();
+        let p0 = r0.as_ptr();
+        let p1 = r1.as_ptr();
+        let p2 = r2.as_ptr();
+        let p3 = r3.as_ptr();
+        let p4 = r4.as_ptr();
+        let p5 = r5.as_ptr();
+        let p6 = r6.as_ptr();
+        let p7 = r7.as_ptr();
+        let dp = dst_band.as_mut_ptr();
+        let mut x_off = 0usize;
+        // SAFETY: caller guarantees `tile_w % 4 == 0` and `(tile_w - 1) * h + dst_x + 8 <= dst_band.len()`.
+        unsafe {
+            while x_off < tile_w {
+                let v0 = _mm_loadu_si128(p0.add(x_off) as *const __m128i);
+                let v1 = _mm_loadu_si128(p1.add(x_off) as *const __m128i);
+                let v2 = _mm_loadu_si128(p2.add(x_off) as *const __m128i);
+                let v3 = _mm_loadu_si128(p3.add(x_off) as *const __m128i);
+                let v4 = _mm_loadu_si128(p4.add(x_off) as *const __m128i);
+                let v5 = _mm_loadu_si128(p5.add(x_off) as *const __m128i);
+                let v6 = _mm_loadu_si128(p6.add(x_off) as *const __m128i);
+                let v7 = _mm_loadu_si128(p7.add(x_off) as *const __m128i);
+
+                let a0 = _mm_unpacklo_epi32(v7, v6);
+                let a1 = _mm_unpackhi_epi32(v7, v6);
+                let a2 = _mm_unpacklo_epi32(v5, v4);
+                let a3 = _mm_unpackhi_epi32(v5, v4);
+
+                let b0 = _mm_unpacklo_epi32(v3, v2);
+                let b1 = _mm_unpackhi_epi32(v3, v2);
+                let b2 = _mm_unpacklo_epi32(v1, v0);
+                let b3 = _mm_unpackhi_epi32(v1, v0);
+
+                let d0 = dp.add(x_off * h + dst_x);
+                _mm_storeu_si128(d0 as *mut __m128i, _mm_unpacklo_epi64(a0, a2));
+                _mm_storeu_si128(d0.add(4) as *mut __m128i, _mm_unpacklo_epi64(b0, b2));
+
+                let d1 = d0.add(h);
+                _mm_storeu_si128(d1 as *mut __m128i, _mm_unpackhi_epi64(a0, a2));
+                _mm_storeu_si128(d1.add(4) as *mut __m128i, _mm_unpackhi_epi64(b0, b2));
+
+                let d2 = d0.add(2 * h);
+                _mm_storeu_si128(d2 as *mut __m128i, _mm_unpacklo_epi64(a1, a3));
+                _mm_storeu_si128(d2.add(4) as *mut __m128i, _mm_unpacklo_epi64(b1, b3));
+
+                let d3 = d0.add(3 * h);
+                _mm_storeu_si128(d3 as *mut __m128i, _mm_unpackhi_epi64(a1, a3));
+                _mm_storeu_si128(d3.add(4) as *mut __m128i, _mm_unpackhi_epi64(b1, b3));
+                x_off += 4;
+            }
+        }
+    }
+
+    /// 8x4 in-register SSE2 270° CW transpose writing 32-byte contiguous pairs per dst row.
+    #[target_feature(enable = "sse2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn rotate_270_cw_strip8_sse2(
+        r0: &[u32],
+        r1: &[u32],
+        r2: &[u32],
+        r3: &[u32],
+        r4: &[u32],
+        r5: &[u32],
+        r6: &[u32],
+        r7: &[u32],
+        dst_band: &mut [u32],
+        h: usize,
+        y: usize,
+    ) {
+        let tile_w = r0.len();
+        let p0 = r0.as_ptr();
+        let p1 = r1.as_ptr();
+        let p2 = r2.as_ptr();
+        let p3 = r3.as_ptr();
+        let p4 = r4.as_ptr();
+        let p5 = r5.as_ptr();
+        let p6 = r6.as_ptr();
+        let p7 = r7.as_ptr();
+        let dp = dst_band.as_mut_ptr();
+        let mut x_off = 0usize;
+        // SAFETY: caller guarantees `tile_w % 4 == 0` and `(tile_w - 1) * h + y + 8 <= dst_band.len()`.
+        unsafe {
+            while x_off < tile_w {
+                let v0 = _mm_loadu_si128(p0.add(x_off) as *const __m128i);
+                let v1 = _mm_loadu_si128(p1.add(x_off) as *const __m128i);
+                let v2 = _mm_loadu_si128(p2.add(x_off) as *const __m128i);
+                let v3 = _mm_loadu_si128(p3.add(x_off) as *const __m128i);
+                let v4 = _mm_loadu_si128(p4.add(x_off) as *const __m128i);
+                let v5 = _mm_loadu_si128(p5.add(x_off) as *const __m128i);
+                let v6 = _mm_loadu_si128(p6.add(x_off) as *const __m128i);
+                let v7 = _mm_loadu_si128(p7.add(x_off) as *const __m128i);
+
+                let a0 = _mm_unpacklo_epi32(v0, v1);
+                let a1 = _mm_unpackhi_epi32(v0, v1);
+                let a2 = _mm_unpacklo_epi32(v2, v3);
+                let a3 = _mm_unpackhi_epi32(v2, v3);
+
+                let b0 = _mm_unpacklo_epi32(v4, v5);
+                let b1 = _mm_unpackhi_epi32(v4, v5);
+                let b2 = _mm_unpacklo_epi32(v6, v7);
+                let b3 = _mm_unpackhi_epi32(v6, v7);
+
+                let d0 = dp.add((tile_w - x_off - 4) * h + y);
+                _mm_storeu_si128(d0 as *mut __m128i, _mm_unpackhi_epi64(a1, a3));
+                _mm_storeu_si128(d0.add(4) as *mut __m128i, _mm_unpackhi_epi64(b1, b3));
+
+                let d1 = d0.add(h);
+                _mm_storeu_si128(d1 as *mut __m128i, _mm_unpacklo_epi64(a1, a3));
+                _mm_storeu_si128(d1.add(4) as *mut __m128i, _mm_unpacklo_epi64(b1, b3));
+
+                let d2 = d0.add(2 * h);
+                _mm_storeu_si128(d2 as *mut __m128i, _mm_unpackhi_epi64(a0, a2));
+                _mm_storeu_si128(d2.add(4) as *mut __m128i, _mm_unpackhi_epi64(b0, b2));
+
+                let d3 = d0.add(3 * h);
+                _mm_storeu_si128(d3 as *mut __m128i, _mm_unpacklo_epi64(a0, a2));
+                _mm_storeu_si128(d3.add(4) as *mut __m128i, _mm_unpacklo_epi64(b0, b2));
+                x_off += 4;
+            }
         }
     }
 
@@ -2876,7 +4223,6 @@ mod x86 {
 
 #[cfg(test)]
 mod tests {
-    extern crate std;
     use alloc::vec;
     use alloc::vec::Vec;
     use core::hint::black_box;
