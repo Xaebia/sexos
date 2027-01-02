@@ -3821,7 +3821,7 @@ index 5359e663adbe217c4efb37f6d40520fb279d96ee..1b5c8db0713850b861249d260a275be1
 +
  #endif
 diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
-index c035c4712694b436dd4c74b6338ce2ea3310b5c3..272e564ed7b57d78e8bc19edd82e4432b4b213b0 100644
+index c035c4712694b436dd4c74b6338ce2ea3310b5c3..8c3511f7e0794e4d25d2648edad168d6fb09a5ce 100644
 --- a/src/nouveau/vulkan/nvk_device_memory.c
 +++ b/src/nouveau/vulkan/nvk_device_memory.c
 @@ -181,7 +181,8 @@ nvk_AllocateMemory(VkDevice device,
@@ -3834,25 +3834,37 @@ index c035c4712694b436dd4c74b6338ce2ea3310b5c3..272e564ed7b57d78e8bc19edd82e4432
           /* If it's a dedicated alloc and it's not modifiers or shared, then
            * it's marked for compression and larger pages, so we set the pinned
            * bit and up the alignment.
-@@ -204,7 +205,8 @@ nvk_AllocateMemory(VkDevice device,
+@@ -204,7 +205,10 @@ nvk_AllocateMemory(VkDevice device,
     }
  
     const enum nvkmd_mem_flags flags =
 -      nvk_memory_type_flags(type, handle_types, pinned_to_vram);
 +      nvk_memory_type_flags(type, handle_types, pinned_to_vram) |
-+      NVKMD_MEM_CLIENT;
++      NVKMD_MEM_CLIENT |
++      (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT
++          ? NVKMD_MEM_ZERO : 0);
  
     const uint64_t aligned_size =
        align64(pAllocateInfo->allocationSize, alignment);
-@@ -224,7 +226,7 @@ nvk_AllocateMemory(VkDevice device,
+@@ -224,7 +228,7 @@ nvk_AllocateMemory(VkDevice device,
        /* We can't really assert anything for dma-bufs because they could come
         * in from some other device.
         */
 -      assert(!(flags & ~mem->mem->flags & ~NVKMD_MEM_PLACEMENT_FLAGS));
-+      assert(!(flags & ~mem->mem->flags & ~(NVKMD_MEM_PLACEMENT_FLAGS | NVKMD_MEM_CLIENT)));
++      assert(!(flags & ~mem->mem->flags & ~(NVKMD_MEM_PLACEMENT_FLAGS | NVKMD_MEM_CLIENT | NVKMD_MEM_ZERO)));
     } else if (pte_kind != 0 || tile_mode != 0) {
        result = nvkmd_dev_alloc_tiled_mem(dev->nvkmd, &dev->vk.base,
                                           aligned_size, alignment,
+@@ -260,6 +264,9 @@ nvk_AllocateMemory(VkDevice device,
+          init = NVK_MEMORY_INIT_TRASH;
+       else
+          init = NVK_MEMORY_INIT_NONE;
++
++      if (init == NVK_MEMORY_INIT_ZERO && mem->mem->zeroed)
++         init = NVK_MEMORY_INIT_NONE;
+    }
+ 
+    if (init != NVK_MEMORY_INIT_NONE) {
 diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
 index 0ba9c29ab4ff3abfb788516f1a3838633502d491..899bcbe7ec8d0cd38df82c1db8c21bd51716585a 100644
 --- a/src/nouveau/vulkan/nvk_image.c
@@ -8660,7 +8672,7 @@ index 782a78851e47ca9c1b6be3125e3df5de8acb3394..c093ea7f7cd962ca88c9314a752868cc
  nvk_compile_nir_shader(struct nvk_device *dev, nir_shader *nir,
                         const VkAllocationCallbacks *alloc,
 diff --git a/src/nouveau/vulkan/nvk_wsi.c b/src/nouveau/vulkan/nvk_wsi.c
-index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..c0439f9d84f35562f01681a11e9fef8fbe41ac80 100644
+index ae36a8828f3fb2256b0543ffbd3e6aec71396c10..5706c978de914214ea44f7405925a49760d7812b 100644
 --- a/src/nouveau/vulkan/nvk_wsi.c
 +++ b/src/nouveau/vulkan/nvk_wsi.c
 @@ -7,6 +7,14 @@
@@ -9258,10 +9270,10 @@ index 3dacb0aeab084a1f90b67d9115a696fad1baa67a..65cdc2a42cc3e36f019c8c5787e1b4e2
  VkResult MUST_CHECK
  nvkmd_dev_alloc_mem(struct nvkmd_dev *dev,
 diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
-index 06f602f856443272aa80cf38efe55714f39df978..903e28641c9ae8e9402f75c5516440e7c79c0fa0 100644
+index 06f602f856443272aa80cf38efe55714f39df978..9c9d1cb91203fe9d409a294a1ede1de589826d2a 100644
 --- a/src/nouveau/vulkan/nvkmd/nvkmd.h
 +++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
-@@ -55,6 +55,13 @@ enum nvkmd_mem_flags {
+@@ -55,6 +55,20 @@ enum nvkmd_mem_flags {
  
     /** This memory object has coherent CPU maps */
     NVKMD_MEM_COHERENT   = 1 << 5,
@@ -9272,9 +9284,28 @@ index 06f602f856443272aa80cf38efe55714f39df978..903e28641c9ae8e9402f75c5516440e7
 +    * to the next, so the kernel may let GPU caches keep system memory.
 +    */
 +   NVKMD_MEM_CLIENT     = 1 << 6,
++
++   /** The application asked for this memory to be zero
++    *
++    * Only with NVKMD_MEM_CLIENT.  Client memory without it may hold what the
++    * same process left in it; everything else is always zero.
++    */
++   NVKMD_MEM_ZERO       = 1 << 7,
  };
  
  #define NVKMD_MEM_PLACEMENT_FLAGS \
+@@ -254,6 +268,11 @@ struct nvkmd_mem {
+    uint64_t size_B;
+    struct nvkmd_va *va;
+ 
++   /* Set by the back end when it hands out memory that is certainly all zero,
++    * so nobody has to clear it again.
++    */
++   bool zeroed;
++
+    simple_mtx_t map_mutex;
+    uint32_t map_cnt;
+    void *map;
 diff --git a/src/util/log.c b/src/util/log.c
 index b594a8f8c30b7c70e3f53ed644a71179e6ae9025..1acef3583e907570bdf28bc322886aa1d9ea79af 100644
 --- a/src/util/log.c

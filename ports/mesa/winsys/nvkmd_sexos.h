@@ -29,6 +29,14 @@ struct nvkmd_sexos_ctx {
 };
 
 struct nvkmd_sexos_mem;
+/* Memory objects kept for the next allocation, counted for the program's log. */
+struct sexos_nvk_memory_trace {
+   uint64_t washes, wash_bytes, wash_ns; /* cleared on the washer's thread */
+   uint64_t reused;                      /* allocations served by a kept object */
+   uint64_t cleared_bytes;               /* of those, cleared by the caller itself */
+   uint64_t fresh;                       /* allocations that asked for new memory */
+};
+void sexos_nvk_memory_trace_take(struct sexos_nvk_memory_trace *out);
 /* Longest single wait asked of the service; a longer wait is asked again. */
 #define NVKMD_SEXOS_WAIT_STEP_NS 1000000ull
 #define NVKMD_SEXOS_IDLE_MEMS 8
@@ -78,6 +86,8 @@ struct nvkmd_sexos_mem {
     * util_queue_drop_job on `washed`. */
    struct util_queue_fence washed;
    bool washing;
+   /* Its last owner needed zeros: it is washed when freed. */
+   bool wanted_zero;
    bool clean;
 };
 NVKMD_DECL_SUBCLASS(mem, sexos);

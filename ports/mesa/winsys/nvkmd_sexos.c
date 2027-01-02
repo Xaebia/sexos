@@ -485,12 +485,31 @@ sexos_vram_alloc(struct nvkmd_sexos_dev *dev, struct nvkmd_sexos_mem *mem, uint6
    return SEXOS_NVK_OK;
 }
 
+/* What keeping freed memory costs, for the program's log: `sexos_nvk_memory_trace_take`
+ * gives the numbers since its last call. */
+static struct sexos_nvk_memory_trace mem_trace;
+
+void
+sexos_nvk_memory_trace_take(struct sexos_nvk_memory_trace *out)
+{
+   out->washes = p_atomic_xchg(&mem_trace.washes, 0);
+   out->wash_bytes = p_atomic_xchg(&mem_trace.wash_bytes, 0);
+   out->wash_ns = p_atomic_xchg(&mem_trace.wash_ns, 0);
+   out->reused = p_atomic_xchg(&mem_trace.reused, 0);
+   out->cleared_bytes = p_atomic_xchg(&mem_trace.cleared_bytes, 0);
+   out->fresh = p_atomic_xchg(&mem_trace.fresh, 0);
+}
+
 static void
 wash_mem(void *job, void *global_data, int thread_index)
 {
    struct nvkmd_sexos_mem *mem = job;
+   const int64_t began = os_time_get_nano();
    memset(mem->mem.map, 0, mem->base.size_B);
    mem->clean = true;
+   p_atomic_inc(&mem_trace.washes);
+   p_atomic_add(&mem_trace.wash_bytes, mem->base.size_B);
+   p_atomic_add(&mem_trace.wash_ns, (uint64_t)(os_time_get_nano() - began));
 }
 
 /* Hands a freed object to the washer. Called with mem_mutex held. */
@@ -498,7 +517,8 @@ static void
 mem_start_washing(struct nvkmd_sexos_dev *dev, struct nvkmd_sexos_mem *mem)
 {
    mem->clean = false;
-   if (mem->base.size_B < NVKMD_SEXOS_WASH_MIN_B)
+   /* Whoever took it did not need zeros, so the next one like it won't either. */
+   if (!mem->wanted_zero || mem->base.size_B < NVKMD_SEXOS_WASH_MIN_B)
       return;
    if (dev->washer_state == NVKMD_SEXOS_WASHER_NEW)
       dev->washer_state = util_queue_init(&dev->washer, "nvkwash", NVKMD_SEXOS_IDLE_MEMS, 1,
@@ -547,8 +567,13 @@ nvkmd_sexos_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
     * caches: NVK must not flush cache lines around it. */
    flags |= NVKMD_MEM_COHERENT;
 
-   /* An idle object of this size and kind: zeroed like new memory, its GPU
-    * address already bound. */
+   /* NVK counts on zeros in its own memory. An application's memory is only zero
+    * when it asks (VK_EXT_zero_initialize_device_memory): vkd3d-proton takes and
+    * frees a 16 MiB block every frame and clears what it needs of it itself. */
+   const bool want_zero = !(flags & NVKMD_MEM_CLIENT) || (flags & NVKMD_MEM_ZERO);
+   flags &= ~NVKMD_MEM_ZERO;
+
+   /* An idle object of this size and kind, its GPU address already bound. */
    struct nvkmd_sexos_mem *idle = NULL;
    uint32_t slot = 0;
    simple_mtx_lock(&dev->mem_mutex);
@@ -558,8 +583,10 @@ nvkmd_sexos_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
           m->base.va->addr % va_align_B == 0) {
          idle = m;
          slot = i;
-         /* Best is one the washer is done with. */
-         if (!m->washing || util_queue_fence_is_signalled(&m->washed))
+         /* Best is one the washer is done with, or for one that needs no zeros
+          * one the washer never saw. */
+         if (want_zero == m->wanted_zero &&
+             (!m->washing || util_queue_fence_is_signalled(&m->washed)))
             break;
       }
    }
@@ -572,8 +599,15 @@ nvkmd_sexos_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
       simple_mtx_destroy(&idle->base.map_mutex);
       nvkmd_mem_init(&dev->base, &idle->base, &nvkmd_sexos_mem_ops, flags, size_B, mem_align_B);
       idle->base.va = va;
-      if (!idle->clean)
+      idle->wanted_zero = want_zero;
+      p_atomic_inc(&mem_trace.reused);
+      if (want_zero && !idle->clean) {
          memset(idle->mem.map, 0, size_B);
+         idle->clean = true;
+         p_atomic_add(&mem_trace.cleared_bytes, size_B);
+      }
+      /* NVK need not clear it again. */
+      idle->base.zeroed = idle->clean;
       *mem_out = &idle->base;
       return VK_SUCCESS;
    }
@@ -581,6 +615,8 @@ nvkmd_sexos_alloc_mem(struct nvkmd_dev *_dev, struct vk_object_base *log_obj,
    struct nvkmd_sexos_mem *mem = CALLOC_STRUCT(nvkmd_sexos_mem);
    if (mem == NULL)
       return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
+   mem->wanted_zero = want_zero;
+   p_atomic_inc(&mem_trace.fresh);
 
    /* Device-local memory nobody maps comes from VRAM, in 16 MiB pieces (the
     * service's limit per allocation), so large heaps such as wgpu's 64-256 MiB

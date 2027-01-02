@@ -34,6 +34,7 @@ use sex_crossdress_vk::cell::CellMem;
 use sex_crossdress_vk::{Bridge, Platform};
 use sex_libc as _;
 use sex_std::sex_app::{Event, Window};
+use sex_std::sex_pdx::mesh_stats::{self, Core};
 use sex_std::sex_pdx::vm::{self, Exit, State};
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -476,7 +477,17 @@ unsafe extern "C" {
     fn sexos_nvk_wsi_defer_presents(on: bool);
     fn sexos_nvk_wsi_show_pending() -> bool;
     fn sexos_nvk_wsi_may_skip() -> bool;
+    fn sexos_nvk_memory_trace_take(out: *mut MemoryTrace);
 }
+/// What keeping the game's freed memory for its next allocation costs.
+#[repr(C)]
+#[derive(Default)]
+struct MemoryTrace { washes: u64, wash_bytes: u64, wash_ns: u64, reused: u64, cleared_bytes: u64, fresh: u64 }
+#[cfg(not(feature = "nvk"))]
+unsafe fn sexos_nvk_memory_trace_take(_: *mut MemoryTrace) {}
+/// `--no-bind-cache`: every bind goes to the driver, to compare. (An environment variable
+/// can't say it: `--env` reaches only the Windows program.)
+static NO_BIND_CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `--present-wait`: a present waits for its frame, to compare with the early one.
 static PRESENT_WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `--display-wait`: a frame waits until Display has a page for it, to compare.
@@ -655,13 +666,50 @@ impl Program {
 /// Vulkan calls made, the time inside them, the three commands that took most (count,
 /// total and longest call in microseconds), and the memory lent to the cell.
 #[derive(Default)]
-struct Cost { window: Option<std::time::Instant>, calls: u64, us: u64, by: Vec<(u32, u64, u64)>, lends: u64, lend_pages: u64, lend_us: u64, frame: Option<std::time::Instant>, frame_calls: u64, frame_us: u64, frame_worst: (u64, u64), spikes: u64 }
+struct Cost { window: Option<std::time::Instant>, calls: u64, us: u64, by: Vec<(u32, u64, u64)>, lends: u64, lend_pages: u64, lend_us: u64, frame: Option<std::time::Instant>, frame_calls: u64, frame_us: u64, frame_worst: (u64, u64), spikes: u64, on: [u32; 32], cores: Cores }
+
+/// The local APIC id of the core this runs on: the x17's core n is 2n, from core 8 on
+/// 2(n - 8) + 1, the second thread of core n - 8. CPUID, as TSC_AUX names the task.
+fn apic() -> usize { (core::arch::x86_64::__cpuid_count(0xB, 0).edx & 31) as usize }
+
+/// How busy every core of the machine is, and which domain it was seen running most often:
+/// a neighbour on the other thread of the game's core, or on the RTX service's, takes a
+/// good part of its speed.
+#[derive(Default)]
+struct Cores { began: Vec<Core>, seen: Vec<Vec<(u32, u32)>>, next: usize }
+
+impl Cores {
+    fn start() -> Cores {
+        let began: Vec<Core> = (0..64).map_while(mesh_stats::core).collect();
+        Cores { seen: vec![Vec::new(); began.len()], began, next: 0 }
+    }
+    /// Looks at one core, the next one each time.
+    fn look(&mut self) {
+        if self.began.is_empty() { return; }
+        let i = self.next % self.began.len();
+        self.next += 1;
+        let Some(pd) = mesh_stats::core(i as u32).map(|c| c.running).filter(|&pd| pd != 0) else { return };
+        match self.seen[i].iter_mut().find(|s| s.0 == pd) { Some(s) => s.1 += 1, None => self.seen[i].push((pd, 1)) }
+    }
+    /// `core:percent/domain` for every core busy at least 3 % of the time.
+    fn busy(&self) -> Vec<String> {
+        self.began.iter().enumerate().filter_map(|(i, a)| {
+            let b = mesh_stats::core(i as u32)?;
+            let whole = b.tsc.saturating_sub(a.tsc).max(1);
+            let busy = 100 - (b.idle_cycles.saturating_sub(a.idle_cycles) * 100 / whole).min(100);
+            let pd = self.seen[i].iter().max_by_key(|s| s.1).map_or(0, |s| s.0);
+            (busy >= 3).then(|| format!("{i}:{busy}/{pd}"))
+        }).collect()
+    }
+}
 
 impl Cost {
     fn add(&mut self, index: u64, us: u64) {
         if self.by.is_empty() { self.by = vec![(0, 0, 0); sex_crossdress_vk::tables::COMMANDS.len()]; }
         self.calls += 1;
         self.us += us;
+        if self.calls % 16 == 0 { self.on[apic()] += 1; }
+        if self.calls % 256 == 0 { self.cores.look(); }
         if let Some(c) = self.by.get_mut(index as usize) { c.0 += 1; c.1 += us; c.2 = c.2.max(us); }
         // A frame much longer than a 60 Hz refresh says where its time went: inside
         // Vulkan calls (and the longest of them) or outside (the program, the cell).
@@ -680,13 +728,19 @@ impl Cost {
             self.frame_us = 0;
             self.frame_worst = (0, 0);
         }
-        let window = *self.window.get_or_insert_with(std::time::Instant::now);
+        let window = *self.window.get_or_insert_with(|| { self.cores = Cores::start(); std::time::Instant::now() });
         if window.elapsed().as_millis() < 1000 { return; }
         let mut top: Vec<usize> = (0..self.by.len()).filter(|&i| self.by[i].0 != 0).collect();
         top.sort_by_key(|&i| core::cmp::Reverse(self.by[i].1));
         let top: Vec<String> = top.iter().take(3).map(|&i| format!("{}:{}/{}/{}", command_name(i as u64).trim_end_matches('\0'), self.by[i].0, self.by[i].1, self.by[i].2)).collect();
         log(&format!("[crossdress.vk.cost] calls={} vk_us={} top={} lends={} lend_pages={} lend_us={} copy_us={} show_us={} replaced={} may_skip={}", self.calls, self.us, top.join(","), self.lends, self.lend_pages, self.lend_us, COPY_US.swap(0, Relaxed), SHOW_US.swap(0, Relaxed), REPLACED.swap(0, Relaxed), unsafe { sexos_nvk_wsi_may_skip() } as u8));
-        *self = Cost { window: Some(std::time::Instant::now()), by: core::mem::take(&mut self.by), frame: self.frame, frame_calls: self.frame_calls, frame_us: self.frame_us, frame_worst: self.frame_worst, ..Cost::default() };
+        // On lines of their own: the log cuts a line at about 290 characters.
+        let on = self.on.iter().enumerate().filter(|c| *c.1 != 0).map(|(id, n)| format!("{id}:{n}")).collect::<Vec<_>>().join("+");
+        for part in self.cores.busy().chunks(16) { log(&format!("[crossdress.vk.cores] apic={on} cores={}", part.join("+"))); }
+        let mut m = MemoryTrace::default();
+        unsafe { sexos_nvk_memory_trace_take(&mut m); }
+        log(&format!("[crossdress.vk.memory] washes={} wash_mib={} wash_us={} reused={} cleared_mib={} fresh={}", m.washes, m.wash_bytes >> 20, m.wash_ns / 1000, m.reused, m.cleared_bytes >> 20, m.fresh));
+        *self = Cost { window: Some(std::time::Instant::now()), cores: Cores::start(), by: core::mem::take(&mut self.by), frame: self.frame, frame_calls: self.frame_calls, frame_us: self.frame_us, frame_worst: self.frame_worst, ..Cost::default() };
         self.by.iter_mut().for_each(|c| *c = (0, 0, 0));
     }
 }
@@ -966,7 +1020,7 @@ fn run(exe: &[u8], exe_name: &str, wine: Option<&WineFiles>, game: Option<&Game>
     }
     stage(2);
     let machine = vm::create().map_err(|s| format!("vm create status={s}"))?;
-    let mut p = Program { machine, bridge: { let mut b = Bridge::new(); b.poll_waits = wine.is_some(); b }, bind_cache: bind_cache::BindCache::from_env(), nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: 0, given_to: 0, waits: (0, 0), fine: None, cost: Cost::default(), swap: (0, 0, 0), lend_error: None, sound: None, sound_rate: 0, sound_dropped: 0, t0: sex_std::sex_pdx::get_ticks() };
+    let mut p = Program { machine, bridge: { let mut b = Bridge::new(); b.poll_waits = wine.is_some(); b }, bind_cache: if NO_BIND_CACHE.load(Relaxed) { bind_cache::BindCache::from_env_val(Some("0")) } else { bind_cache::BindCache::from_env() }, nvk: Nvk { window, surfaces: 0 }, line: Vec::new(), given: 0, given_to: 0, waits: (0, 0), fine: None, cost: Cost::default(), swap: (0, 0, 0), lend_error: None, sound: None, sound_rate: 0, sound_dropped: 0, t0: sex_std::sex_pdx::get_ticks() };
     let mut smp_summary: Option<smp_sched::SmpStats> = None;
     let result = (|| {
         stage(3);
@@ -1069,6 +1123,7 @@ fn main() {
             "--winver" => winver = it.next(),
             "--present-wait" => PRESENT_WAITS.store(true, Relaxed),
             "--display-wait" => DISPLAY_WAITS.store(true, Relaxed),
+            "--no-bind-cache" => NO_BIND_CACHE.store(true, Relaxed),
             "--smp" => cli_smp = true,
             "--vcpus" => cli_vcpus = it.next().and_then(|v| v.parse().ok()),
             // The first plain word is the program, the rest are its own arguments.
