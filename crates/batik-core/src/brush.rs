@@ -393,71 +393,17 @@ impl StrokeEngine {
         let pixels = &mut raster.pixels;
 
         if self.brush.eraser {
-            dispatch_dab_pixels(&params, width, offset_x, offset_y, selection, |idx, dab_weight| {
-                let (da, dr, dg, db) = split_argb(pixels[idx]);
-                let new_a = round_clamp_u8(da as f32 * (1.0 - dab_weight));
-                pixels[idx] = pack_argb(new_a, dr, dg, db);
-            });
+            let mut sink = EraserSink::new(pixels, params.op_flow);
+            dispatch_dab_spans(&params, width, offset_x, offset_y, selection, &mut sink);
         } else if raster.alpha_lock {
-            let sr_f = sr as f32;
-            let sg_f = sg as f32;
-            let sb_f = sb as f32;
-            dispatch_dab_pixels(&params, width, offset_x, offset_y, selection, |idx, dab_weight| {
-                let (da, dr, dg, db) = split_argb(pixels[idx]);
-                let nr = round_clamp_u8(dr as f32 + dab_weight * (sr_f - dr as f32));
-                let ng = round_clamp_u8(dg as f32 + dab_weight * (sg_f - dg as f32));
-                let nb = round_clamp_u8(db as f32 + dab_weight * (sb_f - db as f32));
-                pixels[idx] = pack_argb(da, nr, ng, nb);
-            });
+            let mut sink = AlphaLockSink::new(pixels, brush_color, sr, sg, sb, params.op_flow);
+            dispatch_dab_spans(&params, width, offset_x, offset_y, selection, &mut sink);
+        } else if sa_raw == 255 {
+            let mut sink = NormalOpaqueSrcSink::new(pixels, brush_color, sr, sg, sb, params.op_flow);
+            dispatch_dab_spans(&params, width, offset_x, offset_y, selection, &mut sink);
         } else {
-            let sa_base = sa_raw as f32 * INV_255;
-            let sr_f = sr as f32;
-            let sg_f = sg as f32;
-            let sb_f = sb as f32;
-            dispatch_dab_pixels(&params, width, offset_x, offset_y, selection, |idx, dab_weight| {
-                let brush_opacity_u8 = round_clamp_u8(dab_weight * 255.0);
-                if brush_opacity_u8 == 0 {
-                    return;
-                }
-                if brush_opacity_u8 == 255 && sa_raw == 255 {
-                    pixels[idx] = brush_color;
-                    return;
-                }
-                let dest = pixels[idx];
-                let (ba_raw, br_raw, bg_raw, bb_raw) = split_argb(dest);
-                if ba_raw == 0 {
-                    let out_a = if sa_raw == 255 {
-                        brush_opacity_u8
-                    } else {
-                        round_clamp_u8(sa_raw as f32 * (brush_opacity_u8 as f32 * INV_255))
-                    };
-                    pixels[idx] = pack_argb(out_a, sr, sg, sb);
-                    return;
-                }
-                let sa = sa_base * (brush_opacity_u8 as f32 * INV_255);
-                if ba_raw == 255 {
-                    let nr = round_clamp_u8(br_raw as f32 + sa * (sr_f - br_raw as f32));
-                    let ng = round_clamp_u8(bg_raw as f32 + sa * (sg_f - bg_raw as f32));
-                    let nb = round_clamp_u8(bb_raw as f32 + sa * (sb_f - bb_raw as f32));
-                    pixels[idx] = pack_argb(255, nr, ng, nb);
-                    return;
-                }
-                let ba = ba_raw as f32 * INV_255;
-                let oma = 1.0 - sa;
-                let ra = sa + ba * oma;
-                if ra <= 0.0 {
-                    pixels[idx] = 0;
-                    return;
-                }
-                let inv_ra = 1.0 / ra;
-                let w_s = sa * inv_ra;
-                let w_b = (oma * ba) * inv_ra;
-                let nr = round_clamp_u8(w_s * sr_f + w_b * (br_raw as f32));
-                let ng = round_clamp_u8(w_s * sg_f + w_b * (bg_raw as f32));
-                let nb = round_clamp_u8(w_s * sb_f + w_b * (bb_raw as f32));
-                let na = round_clamp_u8(ra * 255.0);
-                pixels[idx] = pack_argb(na, nr, ng, nb);
-            });
+            let mut sink = NormalTranslucentSrcSink::new(pixels, brush_color, sa_raw, sr, sg, sb, params.op_flow);
+            dispatch_dab_spans(&params, width, offset_x, offset_y, selection, &mut sink);
         }
     }
 
@@ -485,11 +431,8 @@ impl StrokeEngine {
             return;
         }
 
-        let target = mask_val as f32;
-        dispatch_dab_pixels(&params, width, offset_x, offset_y, selection, |idx, dab_weight| {
-            let cur = mask[idx] as f32;
-            mask[idx] = round_clamp_u8(cur + dab_weight * (target - cur));
-        });
+        let mut sink = MaskDabSink::new(mask, mask_val, params.op_flow);
+        dispatch_dab_spans(&params, width, offset_x, offset_y, selection, &mut sink);
     }
 
     fn prepare_dab_params(
@@ -540,20 +483,24 @@ impl StrokeEngine {
         let is_chisel = self.brush.chisel_ratio.is_finite()
             && self.brush.chisel_ratio < 0.99
             && self.brush.chisel_ratio > 0.01;
-        let (cos_a, sin_a, inv_chisel_ratio) = if is_chisel {
-            let angle = if self.brush.chisel_angle.is_finite() {
-                self.brush.chisel_angle
+        let (cos_a, sin_a, inv_chisel_ratio, inv_chisel_ratio_sq, chisel_a, chisel_inv_a, chisel_b_neg_inv_a) =
+            if is_chisel {
+                let angle = if self.brush.chisel_angle.is_finite() {
+                    self.brush.chisel_angle
+                } else {
+                    0.0
+                };
+                let c = libm::cosf(angle);
+                let s = libm::sinf(angle);
+                let k = 1.0 / self.brush.chisel_ratio;
+                let k2 = k * k;
+                let a = c * c + s * s * k2;
+                let inv_a = 1.0 / a;
+                let b_neg_inv_a = c * s * (k2 - 1.0) * inv_a;
+                (c, s, k, k2, a, inv_a, b_neg_inv_a)
             } else {
-                0.0
+                (1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0)
             };
-            (
-                libm::cosf(angle),
-                libm::sinf(angle),
-                1.0 / self.brush.chisel_ratio,
-            )
-        } else {
-            (1.0, 0.0, 1.0)
-        };
 
         Some(DabParams {
             lx,
@@ -571,12 +518,18 @@ impl StrokeEngine {
             cos_a,
             sin_a,
             inv_chisel_ratio,
+            inv_chisel_ratio_sq,
+            chisel_a,
+            chisel_inv_a,
+            chisel_b_neg_inv_a,
             op_flow,
         })
     }
 }
 
 const INV_255: f32 = 1.0 / 255.0;
+const INV_65025: f32 = 1.0 / 65025.0;
+const CHUNK: usize = 32;
 
 struct DabParams {
     lx: f32,
@@ -594,12 +547,41 @@ struct DabParams {
     cos_a: f32,
     sin_a: f32,
     inv_chisel_ratio: f32,
+    inv_chisel_ratio_sq: f32,
+    chisel_a: f32,
+    chisel_inv_a: f32,
+    chisel_b_neg_inv_a: f32,
     op_flow: f32,
 }
 
 #[inline(always)]
 fn round_clamp_u8(x: f32) -> u8 {
     (x + 0.5).clamp(0.0, 255.0) as u8
+}
+
+/// Exact nearest-integer rounding of `x / 255.0` for all `x` in `0..=65025`.
+#[inline(always)]
+fn div255_round(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+#[inline(always)]
+fn weight_to_q16(w: f32) -> u32 {
+    (w.clamp(0.0, 1.0) * 65536.0 + 0.5) as u32
+}
+
+/// Branchless inline `sqrtf` for non-negative `f32` achieving full 24-bit precision
+/// with zero cross-crate `libm` calls, enabling auto-vectorization over 32-pixel spans.
+#[inline(always)]
+fn fast_sqrt_branchless(x: f32) -> f32 {
+    let v = x.max(1e-30);
+    let half_v = 0.5 * v;
+    let mut r = f32::from_bits(0x5F37_5A86 - (v.to_bits() >> 1));
+    r = r * (1.5 - half_v * r * r);
+    r = r * (1.5 - half_v * r * r);
+    r = r * (1.5 - half_v * r * r);
+    v * r
 }
 
 #[inline(always)]
@@ -616,44 +598,803 @@ fn cosine_falloff_fast(t: f32) -> f32 {
 }
 
 #[inline(always)]
-fn dispatch_dab_pixels<F>(
-    params: &DabParams,
-    width: usize,
-    offset_x: i32,
-    offset_y: i32,
-    selection: &SelectionMask,
-    apply: F,
-) where
-    F: FnMut(usize, f32),
-{
-    if selection.active {
-        for_each_dab_pixel::<true, F>(params, width, offset_x, offset_y, selection, apply);
-    } else {
-        for_each_dab_pixel::<false, F>(params, width, offset_x, offset_y, selection, apply);
+fn lerp_opaque_swar(dest: u32, s_rb_op: u32, sg_op: u32, inv_op: u32) -> u32 {
+    let rb = (dest & 0x00FF_00FF) * inv_op + s_rb_op;
+    let rb_out = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let g = ((dest >> 8) & 0xFF) * inv_op + sg_op;
+    let g_out = (g + (g >> 8)) & 0xFF00;
+    0xFF00_0000 | rb_out | g_out
+}
+
+#[inline(always)]
+fn classify_alpha_span(slice: &[u32]) -> (u32, u32) {
+    let mut and_a = 0xFF00_0000u32;
+    let mut or_a = 0u32;
+    for &d in slice {
+        and_a &= d;
+        or_a |= d;
+    }
+    (and_a, or_a)
+}
+
+trait DabSink {
+    fn apply_hard_span(&mut self, row_offset: usize, x0: usize, x1: usize);
+    fn apply_weight_span(&mut self, row_offset: usize, x0: usize, weights: &[f32]);
+}
+
+struct NormalOpaqueSrcSink<'a> {
+    pixels: &'a mut [u32],
+    brush_color: u32,
+    s_rgb: u32,
+    s_rb: u32,
+    sg: u32,
+    sr_f: f32,
+    sg_f: f32,
+    sb_f: f32,
+    hard_op: u32,
+    hard_inv_op: u32,
+    hard_s_rb_op: u32,
+    hard_sg_op: u32,
+    hard_trans_pixel: u32,
+    hard_sa: f32,
+    hard_oma: f32,
+}
+
+impl<'a> NormalOpaqueSrcSink<'a> {
+    #[inline(always)]
+    fn new(pixels: &'a mut [u32], brush_color: u32, sr: u8, sg: u8, sb: u8, op_flow: f32) -> Self {
+        let hard_op = round_clamp_u8(op_flow * 255.0) as u32;
+        let s_rgb = brush_color & 0x00FF_FFFF;
+        let s_rb = brush_color & 0x00FF_00FF;
+        let hard_inv_op = 255 - hard_op;
+        let hard_s_rb_op = s_rb * hard_op + 0x0080_0080;
+        let hard_sg_op = (sg as u32) * hard_op + 128;
+        let hard_trans_pixel = (hard_op << 24) | s_rgb;
+        let hard_sa = (hard_op as f32) * INV_255;
+        Self {
+            pixels,
+            brush_color,
+            s_rgb,
+            s_rb,
+            sg: sg as u32,
+            sr_f: sr as f32,
+            sg_f: sg as f32,
+            sb_f: sb as f32,
+            hard_op,
+            hard_inv_op,
+            hard_s_rb_op,
+            hard_sg_op,
+            hard_trans_pixel,
+            hard_sa,
+            hard_oma: 1.0 - hard_sa,
+        }
+    }
+
+    #[inline(always)]
+    fn blend_translucent_scalar(dest: u32, sa: f32, oma: f32, sr_f: f32, sg_f: f32, sb_f: f32) -> u32 {
+        let ba = ((dest >> 24) as f32) * INV_255;
+        let ra = sa + ba * oma;
+        let inv_ra = 1.0 / ra;
+        let w_s = sa * inv_ra;
+        let w_b = (ba * oma) * inv_ra;
+        let br = ((dest >> 16) & 0xFF) as f32;
+        let bg = ((dest >> 8) & 0xFF) as f32;
+        let bb = (dest & 0xFF) as f32;
+        let nr = (w_s * sr_f + w_b * br + 0.5).min(255.0) as u32;
+        let ng = (w_s * sg_f + w_b * bg + 0.5).min(255.0) as u32;
+        let nb = (w_s * sb_f + w_b * bb + 0.5).min(255.0) as u32;
+        let na = (ra * 255.0 + 0.5).min(255.0) as u32;
+        (na << 24) | (nr << 16) | (ng << 8) | nb
+    }
+}
+
+impl DabSink for NormalOpaqueSrcSink<'_> {
+    #[inline(always)]
+    fn apply_hard_span(&mut self, row_offset: usize, x0: usize, x1: usize) {
+        if self.hard_op == 0 {
+            return;
+        }
+        let slice = &mut self.pixels[row_offset + x0..=row_offset + x1];
+        if self.hard_op == 255 {
+            slice.fill(self.brush_color);
+            return;
+        }
+        let (and_a, or_a) = classify_alpha_span(slice);
+        let inv_op = self.hard_inv_op;
+        let s_rb_op = self.hard_s_rb_op;
+        let sg_op = self.hard_sg_op;
+        let trans_pixel = self.hard_trans_pixel;
+
+        if and_a >= 0xFF00_0000 {
+            for px in slice.iter_mut() {
+                *px = lerp_opaque_swar(*px, s_rb_op, sg_op, inv_op);
+            }
+        } else if or_a < 0x0100_0000 {
+            slice.fill(trans_pixel);
+        } else if and_a >= 0x0100_0000 {
+            let sa = self.hard_sa;
+            let oma = self.hard_oma;
+            let sr_f = self.sr_f;
+            let sg_f = self.sg_f;
+            let sb_f = self.sb_f;
+            for px in slice.iter_mut() {
+                *px = Self::blend_translucent_scalar(*px, sa, oma, sr_f, sg_f, sb_f);
+            }
+        } else {
+            let sa = self.hard_sa;
+            let oma = self.hard_oma;
+            let sr_f = self.sr_f;
+            let sg_f = self.sg_f;
+            let sb_f = self.sb_f;
+            for px in slice.iter_mut() {
+                let dest = *px;
+                if dest >= 0xFF00_0000 {
+                    *px = lerp_opaque_swar(dest, s_rb_op, sg_op, inv_op);
+                } else if dest < 0x0100_0000 {
+                    *px = trans_pixel;
+                } else {
+                    *px = Self::blend_translucent_scalar(dest, sa, oma, sr_f, sg_f, sb_f);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn apply_weight_span(&mut self, row_offset: usize, x0: usize, weights: &[f32]) {
+        let slice = &mut self.pixels[row_offset + x0..row_offset + x0 + weights.len()];
+        let (and_a, or_a) = classify_alpha_span(slice);
+        let s_rb = self.s_rb;
+        let sg = self.sg;
+        let s_rgb = self.s_rgb;
+
+        if and_a >= 0xFF00_0000 {
+            // 100% branchless opaque-dest SWAR loop (handles op == 0 and op == 255 exactly)
+            for (px, &w) in slice.iter_mut().zip(weights.iter()) {
+                let op = (w * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+                let inv_op = 255 - op;
+                *px = lerp_opaque_swar(*px, s_rb * op + 0x0080_0080, sg * op + 128, inv_op);
+            }
+        } else if or_a < 0x0100_0000 {
+            // 100% branchless transparent-dest loop
+            for (px, &w) in slice.iter_mut().zip(weights.iter()) {
+                let op = (w * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+                let d = *px;
+                let painted = (op << 24) | s_rgb;
+                *px = if op == 0 { d } else { painted };
+            }
+        } else if and_a >= 0x0100_0000 {
+            // 100% branchless translucent-dest loop (ba >= 1 guarantees ra > 0)
+            let sr_f = self.sr_f;
+            let sg_f = self.sg_f;
+            let sb_f = self.sb_f;
+            for (px, &w) in slice.iter_mut().zip(weights.iter()) {
+                let op = (w * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+                let sa = (op as f32) * INV_255;
+                *px = Self::blend_translucent_scalar(*px, sa, 1.0 - sa, sr_f, sg_f, sb_f);
+            }
+        } else {
+            let brush_color = self.brush_color;
+            let sr_f = self.sr_f;
+            let sg_f = self.sg_f;
+            let sb_f = self.sb_f;
+            for (px, &w) in slice.iter_mut().zip(weights.iter()) {
+                let op = (w * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+                if op == 0 {
+                    continue;
+                }
+                if op == 255 {
+                    *px = brush_color;
+                    continue;
+                }
+                let dest = *px;
+                if dest >= 0xFF00_0000 {
+                    let inv_op = 255 - op;
+                    *px = lerp_opaque_swar(dest, s_rb * op + 0x0080_0080, sg * op + 128, inv_op);
+                } else if dest < 0x0100_0000 {
+                    *px = (op << 24) | s_rgb;
+                } else {
+                    let sa = (op as f32) * INV_255;
+                    *px = Self::blend_translucent_scalar(dest, sa, 1.0 - sa, sr_f, sg_f, sb_f);
+                }
+            }
+        }
+    }
+}
+
+struct NormalTranslucentSrcSink<'a> {
+    pixels: &'a mut [u32],
+    s_rgb: u32,
+    sa_raw: u32,
+    sr: u32,
+    sg: u32,
+    sb: u32,
+    sr_f: f32,
+    sg_f: f32,
+    sb_f: f32,
+    sa_scale: f32,
+    hard_op: u32,
+    hard_trans_pixel: u32,
+    hard_inv_w16: u32,
+    hard_sr_w16: u32,
+    hard_sg_w16: u32,
+    hard_sb_w16: u32,
+    hard_sa: f32,
+    hard_oma: f32,
+}
+
+impl<'a> NormalTranslucentSrcSink<'a> {
+    #[inline(always)]
+    fn new(
+        pixels: &'a mut [u32],
+        brush_color: u32,
+        sa_raw: u8,
+        sr: u8,
+        sg: u8,
+        sb: u8,
+        op_flow: f32,
+    ) -> Self {
+        let sa_u32 = sa_raw as u32;
+        let hard_op = round_clamp_u8(op_flow * 255.0) as u32;
+        let sa_num = sa_u32 * hard_op;
+        let out_a = div255_round(sa_num);
+        let s_rgb = brush_color & 0x00FF_FFFF;
+        let w16 = ((sa_num << 16) + 32512) / 65025;
+        let inv_w16 = 65536 - w16;
+        let sr_u32 = sr as u32;
+        let sg_u32 = sg as u32;
+        let sb_u32 = sb as u32;
+        let sa_scale = (sa_u32 as f32) * INV_65025;
+        let hard_sa = (sa_num as f32) * INV_65025;
+        Self {
+            pixels,
+            s_rgb,
+            sa_raw: sa_u32,
+            sr: sr_u32,
+            sg: sg_u32,
+            sb: sb_u32,
+            sr_f: sr as f32,
+            sg_f: sg as f32,
+            sb_f: sb as f32,
+            sa_scale,
+            hard_op,
+            hard_trans_pixel: (out_a << 24) | s_rgb,
+            hard_inv_w16: inv_w16,
+            hard_sr_w16: sr_u32 * w16 + 32768,
+            hard_sg_w16: sg_u32 * w16 + 32768,
+            hard_sb_w16: sb_u32 * w16 + 32768,
+            hard_sa,
+            hard_oma: 1.0 - hard_sa,
+        }
+    }
+}
+
+impl DabSink for NormalTranslucentSrcSink<'_> {
+    #[inline(always)]
+    fn apply_hard_span(&mut self, row_offset: usize, x0: usize, x1: usize) {
+        if self.hard_op == 0 {
+            return;
+        }
+        let slice = &mut self.pixels[row_offset + x0..=row_offset + x1];
+        let (and_a, or_a) = classify_alpha_span(slice);
+        let inv_w16 = self.hard_inv_w16;
+        let sr_w16 = self.hard_sr_w16;
+        let sg_w16 = self.hard_sg_w16;
+        let sb_w16 = self.hard_sb_w16;
+        let trans_pixel = self.hard_trans_pixel;
+
+        if and_a >= 0xFF00_0000 {
+            for px in slice.iter_mut() {
+                let dest = *px;
+                let nr = (((dest >> 16) & 0xFF) * inv_w16 + sr_w16) >> 16;
+                let ng = (((dest >> 8) & 0xFF) * inv_w16 + sg_w16) >> 16;
+                let nb = ((dest & 0xFF) * inv_w16 + sb_w16) >> 16;
+                *px = 0xFF00_0000 | (nr << 16) | (ng << 8) | nb;
+            }
+        } else if or_a < 0x0100_0000 {
+            slice.fill(trans_pixel);
+        } else if and_a >= 0x0100_0000 {
+            let sa = self.hard_sa;
+            let oma = self.hard_oma;
+            let sr_f = self.sr_f;
+            let sg_f = self.sg_f;
+            let sb_f = self.sb_f;
+            for px in slice.iter_mut() {
+                *px = NormalOpaqueSrcSink::blend_translucent_scalar(*px, sa, oma, sr_f, sg_f, sb_f);
+            }
+        } else {
+            let sa = self.hard_sa;
+            let oma = self.hard_oma;
+            let sr_f = self.sr_f;
+            let sg_f = self.sg_f;
+            let sb_f = self.sb_f;
+            for px in slice.iter_mut() {
+                let dest = *px;
+                if dest >= 0xFF00_0000 {
+                    let nr = (((dest >> 16) & 0xFF) * inv_w16 + sr_w16) >> 16;
+                    let ng = (((dest >> 8) & 0xFF) * inv_w16 + sg_w16) >> 16;
+                    let nb = ((dest & 0xFF) * inv_w16 + sb_w16) >> 16;
+                    *px = 0xFF00_0000 | (nr << 16) | (ng << 8) | nb;
+                } else if dest < 0x0100_0000 {
+                    *px = trans_pixel;
+                } else {
+                    *px = NormalOpaqueSrcSink::blend_translucent_scalar(dest, sa, oma, sr_f, sg_f, sb_f);
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn apply_weight_span(&mut self, row_offset: usize, x0: usize, weights: &[f32]) {
+        let slice = &mut self.pixels[row_offset + x0..row_offset + x0 + weights.len()];
+        let (and_a, or_a) = classify_alpha_span(slice);
+        let sa_raw = self.sa_raw;
+        let sr = self.sr;
+        let sg = self.sg;
+        let sb = self.sb;
+        let s_rgb = self.s_rgb;
+
+        if and_a >= 0xFF00_0000 {
+            // 100% branchless opaque-dest Q16 loop
+            let sa_scale_q16 = (sa_raw as f32) * (65536.0 / 65025.0);
+            for (px, &w) in slice.iter_mut().zip(weights.iter()) {
+                let op = (w * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+                let w16 = ((op as f32) * sa_scale_q16 + 0.5) as u32;
+                let inv_w16 = 65536 - w16;
+                let dest = *px;
+                let nr = (((dest >> 16) & 0xFF) * inv_w16 + sr * w16 + 32768) >> 16;
+                let ng = (((dest >> 8) & 0xFF) * inv_w16 + sg * w16 + 32768) >> 16;
+                let nb = ((dest & 0xFF) * inv_w16 + sb * w16 + 32768) >> 16;
+                *px = 0xFF00_0000 | (nr << 16) | (ng << 8) | nb;
+            }
+        } else if or_a < 0x0100_0000 {
+            // 100% branchless transparent-dest loop
+            for (px, &w) in slice.iter_mut().zip(weights.iter()) {
+                let op = (w * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+                let out_a = div255_round(sa_raw * op);
+                let d = *px;
+                let painted = (out_a << 24) | s_rgb;
+                *px = if op == 0 { d } else { painted };
+            }
+        } else if and_a >= 0x0100_0000 {
+            // 100% branchless translucent-dest loop
+            let sa_scale = self.sa_scale;
+            let sr_f = self.sr_f;
+            let sg_f = self.sg_f;
+            let sb_f = self.sb_f;
+            for (px, &w) in slice.iter_mut().zip(weights.iter()) {
+                let op = (w * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+                let sa = (op as f32) * sa_scale;
+                *px = NormalOpaqueSrcSink::blend_translucent_scalar(*px, sa, 1.0 - sa, sr_f, sg_f, sb_f);
+            }
+        } else {
+            let sa_scale = self.sa_scale;
+            let sa_scale_q16 = (sa_raw as f32) * (65536.0 / 65025.0);
+            let sr_f = self.sr_f;
+            let sg_f = self.sg_f;
+            let sb_f = self.sb_f;
+            for (px, &w) in slice.iter_mut().zip(weights.iter()) {
+                let op = (w * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+                if op == 0 {
+                    continue;
+                }
+                let dest = *px;
+                if dest >= 0xFF00_0000 {
+                    let w16 = ((op as f32) * sa_scale_q16 + 0.5) as u32;
+                    let inv_w16 = 65536 - w16;
+                    let nr = (((dest >> 16) & 0xFF) * inv_w16 + sr * w16 + 32768) >> 16;
+                    let ng = (((dest >> 8) & 0xFF) * inv_w16 + sg * w16 + 32768) >> 16;
+                    let nb = ((dest & 0xFF) * inv_w16 + sb * w16 + 32768) >> 16;
+                    *px = 0xFF00_0000 | (nr << 16) | (ng << 8) | nb;
+                } else if dest < 0x0100_0000 {
+                    let out_a = div255_round(sa_raw * op);
+                    *px = (out_a << 24) | s_rgb;
+                } else {
+                    let sa = (op as f32) * sa_scale;
+                    *px = NormalOpaqueSrcSink::blend_translucent_scalar(dest, sa, 1.0 - sa, sr_f, sg_f, sb_f);
+                }
+            }
+        }
+    }
+}
+
+struct EraserSink<'a> {
+    pixels: &'a mut [u32],
+    hard_inv_w16: u32,
+}
+
+impl<'a> EraserSink<'a> {
+    #[inline(always)]
+    fn new(pixels: &'a mut [u32], op_flow: f32) -> Self {
+        let hard_inv_w16 = weight_to_q16(1.0 - op_flow);
+        Self {
+            pixels,
+            hard_inv_w16,
+        }
+    }
+}
+
+impl DabSink for EraserSink<'_> {
+    #[inline(always)]
+    fn apply_hard_span(&mut self, row_offset: usize, x0: usize, x1: usize) {
+        let inv_w16 = self.hard_inv_w16;
+        let slice = &mut self.pixels[row_offset + x0..=row_offset + x1];
+        if inv_w16 == 0 {
+            for px in slice.iter_mut() {
+                *px &= 0x00FF_FFFF;
+            }
+        } else {
+            for px in slice.iter_mut() {
+                let d = *px;
+                let na = ((d >> 24) * inv_w16 + 32768) >> 16;
+                *px = (na << 24) | (d & 0x00FF_FFFF);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn apply_weight_span(&mut self, row_offset: usize, x0: usize, weights: &[f32]) {
+        let slice = &mut self.pixels[row_offset + x0..row_offset + x0 + weights.len()];
+        for (px, &w) in slice.iter_mut().zip(weights.iter()) {
+            let d = *px;
+            let inv_w16 = ((1.0 - w).clamp(0.0, 1.0) * 65536.0 + 0.5) as u32;
+            let na = ((d >> 24) * inv_w16 + 32768) >> 16;
+            *px = (na << 24) | (d & 0x00FF_FFFF);
+        }
+    }
+}
+
+struct AlphaLockSink<'a> {
+    pixels: &'a mut [u32],
+    s_rgb: u32,
+    sr: u32,
+    sg: u32,
+    sb: u32,
+    hard_w16: u32,
+    hard_inv_w16: u32,
+    hard_sr_w16: u32,
+    hard_sg_w16: u32,
+    hard_sb_w16: u32,
+}
+
+impl<'a> AlphaLockSink<'a> {
+    #[inline(always)]
+    fn new(pixels: &'a mut [u32], brush_color: u32, sr: u8, sg: u8, sb: u8, op_flow: f32) -> Self {
+        let hard_w16 = weight_to_q16(op_flow);
+        let hard_inv_w16 = 65536 - hard_w16;
+        let sr_u32 = sr as u32;
+        let sg_u32 = sg as u32;
+        let sb_u32 = sb as u32;
+        Self {
+            pixels,
+            s_rgb: brush_color & 0x00FF_FFFF,
+            sr: sr_u32,
+            sg: sg_u32,
+            sb: sb_u32,
+            hard_w16,
+            hard_inv_w16,
+            hard_sr_w16: sr_u32 * hard_w16 + 32768,
+            hard_sg_w16: sg_u32 * hard_w16 + 32768,
+            hard_sb_w16: sb_u32 * hard_w16 + 32768,
+        }
+    }
+}
+
+impl DabSink for AlphaLockSink<'_> {
+    #[inline(always)]
+    fn apply_hard_span(&mut self, row_offset: usize, x0: usize, x1: usize) {
+        let slice = &mut self.pixels[row_offset + x0..=row_offset + x1];
+        if self.hard_w16 == 65536 {
+            let s_rgb = self.s_rgb;
+            for px in slice.iter_mut() {
+                *px = (*px & 0xFF00_0000) | s_rgb;
+            }
+            return;
+        }
+        let inv_w16 = self.hard_inv_w16;
+        let sr_w16 = self.hard_sr_w16;
+        let sg_w16 = self.hard_sg_w16;
+        let sb_w16 = self.hard_sb_w16;
+        for px in slice.iter_mut() {
+            let dest = *px;
+            let nr = (((dest >> 16) & 0xFF) * inv_w16 + sr_w16) >> 16;
+            let ng = (((dest >> 8) & 0xFF) * inv_w16 + sg_w16) >> 16;
+            let nb = ((dest & 0xFF) * inv_w16 + sb_w16) >> 16;
+            *px = (dest & 0xFF00_0000) | (nr << 16) | (ng << 8) | nb;
+        }
+    }
+
+    #[inline(always)]
+    fn apply_weight_span(&mut self, row_offset: usize, x0: usize, weights: &[f32]) {
+        let slice = &mut self.pixels[row_offset + x0..row_offset + x0 + weights.len()];
+        let sr = self.sr;
+        let sg = self.sg;
+        let sb = self.sb;
+        for (px, &w) in slice.iter_mut().zip(weights.iter()) {
+            let w16 = (w.clamp(0.0, 1.0) * 65536.0 + 0.5) as u32;
+            let inv_w16 = 65536 - w16;
+            let dest = *px;
+            let nr = (((dest >> 16) & 0xFF) * inv_w16 + sr * w16 + 32768) >> 16;
+            let ng = (((dest >> 8) & 0xFF) * inv_w16 + sg * w16 + 32768) >> 16;
+            let nb = ((dest & 0xFF) * inv_w16 + sb * w16 + 32768) >> 16;
+            *px = (dest & 0xFF00_0000) | (nr << 16) | (ng << 8) | nb;
+        }
+    }
+}
+
+struct MaskDabSink<'a> {
+    mask: &'a mut [u8],
+    mask_val: u8,
+    target_u32: u32,
+    hard_w16: u32,
+    hard_inv_w16: u32,
+    hard_target_w16: u32,
+}
+
+impl<'a> MaskDabSink<'a> {
+    #[inline(always)]
+    fn new(mask: &'a mut [u8], mask_val: u8, op_flow: f32) -> Self {
+        let hard_w16 = weight_to_q16(op_flow);
+        let hard_inv_w16 = 65536 - hard_w16;
+        let target_u32 = mask_val as u32;
+        Self {
+            mask,
+            mask_val,
+            target_u32,
+            hard_w16,
+            hard_inv_w16,
+            hard_target_w16: target_u32 * hard_w16 + 32768,
+        }
+    }
+}
+
+impl DabSink for MaskDabSink<'_> {
+    #[inline(always)]
+    fn apply_hard_span(&mut self, row_offset: usize, x0: usize, x1: usize) {
+        let slice = &mut self.mask[row_offset + x0..=row_offset + x1];
+        if self.hard_w16 == 65536 {
+            slice.fill(self.mask_val);
+            return;
+        }
+        let inv_w16 = self.hard_inv_w16;
+        let target_w16 = self.hard_target_w16;
+        for m in slice.iter_mut() {
+            *m = (((*m as u32) * inv_w16 + target_w16) >> 16) as u8;
+        }
+    }
+
+    #[inline(always)]
+    fn apply_weight_span(&mut self, row_offset: usize, x0: usize, weights: &[f32]) {
+        let slice = &mut self.mask[row_offset + x0..row_offset + x0 + weights.len()];
+        let target_u32 = self.target_u32;
+        for (m, &w) in slice.iter_mut().zip(weights.iter()) {
+            let w16 = (w.clamp(0.0, 1.0) * 65536.0 + 0.5) as u32;
+            let inv_w16 = 65536 - w16;
+            *m = (((*m as u32) * inv_w16 + target_u32 * w16 + 32768) >> 16) as u8;
+        }
     }
 }
 
 #[inline(always)]
-fn for_each_dab_pixel<const SEL_ACTIVE: bool, F>(
+fn circle_row_span(
+    lx: f32,
+    dy2: f32,
+    r_sq: f32,
+    clamp_min: usize,
+    clamp_max: usize,
+) -> Option<(usize, usize)> {
+    let rem = r_sq - dy2;
+    if !(rem >= 0.0) {
+        return None;
+    }
+    let half = fast_sqrt_branchless(rem);
+    let left_f = lx - 0.5 - half;
+    let right_f = lx - 0.5 + half;
+    if right_f < clamp_min as f32 || left_f > clamp_max as f32 {
+        return None;
+    }
+    let mut lo = left_f.max(clamp_min as f32) as usize;
+    let mut hi = (right_f.min(clamp_max as f32) as usize).saturating_add(1).min(clamp_max);
+    while lo <= hi {
+        let dx = lo as f32 + 0.5 - lx;
+        if dx * dx + dy2 <= r_sq {
+            break;
+        }
+        lo += 1;
+    }
+    if lo > hi {
+        return None;
+    }
+    while hi > lo {
+        let dx = hi as f32 + 0.5 - lx;
+        if dx * dx + dy2 <= r_sq {
+            break;
+        }
+        hi -= 1;
+    }
+    Some((lo, hi))
+}
+
+#[inline(always)]
+fn chisel_row_span(
+    params: &DabParams,
+    dy: f32,
+    dy_sin: f32,
+    dy_cos: f32,
+    r_sq: f32,
+    clamp_min: usize,
+    clamp_max: usize,
+) -> Option<(usize, usize)> {
+    let disc = params.chisel_a * r_sq - params.inv_chisel_ratio_sq * (dy * dy);
+    if !(disc >= 0.0) {
+        return None;
+    }
+    let center_dx = dy * params.chisel_b_neg_inv_a;
+    let half_dx = fast_sqrt_branchless(disc) * params.chisel_inv_a;
+    let left_f = params.lx - 0.5 + center_dx - half_dx;
+    let right_f = params.lx - 0.5 + center_dx + half_dx;
+    if right_f < clamp_min as f32 || left_f > clamp_max as f32 {
+        return None;
+    }
+    let mut lo = left_f.max(clamp_min as f32) as usize;
+    let mut hi = (right_f.min(clamp_max as f32) as usize).saturating_add(1).min(clamp_max);
+    while lo <= hi {
+        let dx = lo as f32 + 0.5 - params.lx;
+        let rx = dx * params.cos_a + dy_sin;
+        let ry_s = (-dx * params.sin_a + dy_cos) * params.inv_chisel_ratio;
+        if rx * rx + ry_s * ry_s <= r_sq {
+            break;
+        }
+        lo += 1;
+    }
+    if lo > hi {
+        return None;
+    }
+    while hi > lo {
+        let dx = hi as f32 + 0.5 - params.lx;
+        let rx = dx * params.cos_a + dy_sin;
+        let ry_s = (-dx * params.sin_a + dy_cos) * params.inv_chisel_ratio;
+        if rx * rx + ry_s * ry_s <= r_sq {
+            break;
+        }
+        hi -= 1;
+    }
+    Some((lo, hi))
+}
+
+#[inline(always)]
+fn dispatch_dab_spans<S: DabSink>(
     params: &DabParams,
     width: usize,
     offset_x: i32,
     offset_y: i32,
     selection: &SelectionMask,
-    mut apply: F,
-) where
-    F: FnMut(usize, f32),
-{
+    sink: &mut S,
+) {
+    match (selection.active, params.is_chisel) {
+        (false, false) => for_each_dab_spans::<false, false, S>(params, width, offset_x, offset_y, selection, sink),
+        (false, true) => for_each_dab_spans::<false, true, S>(params, width, offset_x, offset_y, selection, sink),
+        (true, false) => for_each_dab_spans::<true, false, S>(params, width, offset_x, offset_y, selection, sink),
+        (true, true) => for_each_dab_spans::<true, true, S>(params, width, offset_x, offset_y, selection, sink),
+    }
+}
+
+#[inline(always)]
+fn sample_sel_row(sel_row: &[u8], px: usize, offset_x: i32) -> u8 {
+    let doc_x = (px as i32 + offset_x).max(0) as usize;
+    if doc_x < sel_row.len() {
+        sel_row[doc_x]
+    } else {
+        0
+    }
+}
+
+#[inline(always)]
+fn fill_feather_weights_circle(
+    w_buf: &mut [f32],
+    base_dx: f32,
+    dy2: f32,
+    inner_radius: f32,
+    inv_feather: f32,
+    op_flow: f32,
+) {
+    for (i, w) in w_buf.iter_mut().enumerate() {
+        let dx = base_dx + (i as f32);
+        let d2 = dx * dx + dy2;
+        let d = fast_sqrt_branchless(d2);
+        let t = ((d - inner_radius) * inv_feather).clamp(0.0, 1.0);
+        *w = cosine_falloff_fast(t) * op_flow;
+    }
+}
+
+#[inline(always)]
+fn fill_feather_weights_chisel(
+    w_buf: &mut [f32],
+    base_dx: f32,
+    dy_sin: f32,
+    dy_cos: f32,
+    params: &DabParams,
+) {
+    let cos_a = params.cos_a;
+    let sin_a = params.sin_a;
+    let inv_cr = params.inv_chisel_ratio;
+    let inner_radius = params.inner_radius;
+    let inv_feather = params.inv_feather;
+    let op_flow = params.op_flow;
+    for (i, w) in w_buf.iter_mut().enumerate() {
+        let dx = base_dx + (i as f32);
+        let rx = dx * cos_a + dy_sin;
+        let ry_s = (-dx * sin_a + dy_cos) * inv_cr;
+        let d2 = rx * rx + ry_s * ry_s;
+        let d = fast_sqrt_branchless(d2);
+        let t = ((d - inner_radius) * inv_feather).clamp(0.0, 1.0);
+        *w = cosine_falloff_fast(t) * op_flow;
+    }
+}
+
+#[inline(always)]
+fn apply_sel_weights(w_buf: &mut [f32], sel_row: &[u8], x: usize, offset_x: i32) -> bool {
+    let n = w_buf.len();
+    if offset_x >= 0 {
+        let start = x + (offset_x as usize);
+        if start >= sel_row.len() {
+            return false;
+        }
+        let avail = (sel_row.len() - start).min(n);
+        let sel_slice = &sel_row[start..start + avail];
+        let mut any = 0u8;
+        for &m in sel_slice {
+            any |= m;
+        }
+        if any == 0 {
+            return false;
+        }
+        for (w, &m) in w_buf[..avail].iter_mut().zip(sel_slice.iter()) {
+            *w *= (m as f32) * INV_255;
+        }
+        for w in &mut w_buf[avail..] {
+            *w = 0.0;
+        }
+        true
+    } else {
+        let mut any = 0u8;
+        for (i, w) in w_buf.iter_mut().enumerate() {
+            let m = sample_sel_row(sel_row, x + i, offset_x);
+            any |= m;
+            *w *= (m as f32) * INV_255;
+        }
+        any != 0
+    }
+}
+
+#[inline(always)]
+fn for_each_dab_spans<const SEL_ACTIVE: bool, const IS_CHISEL: bool, S: DabSink>(
+    params: &DabParams,
+    width: usize,
+    offset_x: i32,
+    offset_y: i32,
+    selection: &SelectionMask,
+    sink: &mut S,
+) {
     if SEL_ACTIVE && (selection.width == 0 || selection.height == 0) {
         return;
     }
 
+    let has_inner = !params.hard_only && params.inner_radius_sq > 0.0;
+    let mut w_buf = [0.0f32; CHUNK];
+
     for py in params.min_y..=params.max_y {
         let dy = py as f32 + 0.5 - params.ly;
         let dy2 = dy * dy;
-        if !params.is_chisel && !(dy2 <= params.radius_sq) {
+        let dy_sin = if IS_CHISEL { dy * params.sin_a } else { 0.0 };
+        let dy_cos = if IS_CHISEL { dy * params.cos_a } else { 0.0 };
+
+        let Some((row_min_x, mut row_max_x)) = (if IS_CHISEL {
+            chisel_row_span(params, dy, dy_sin, dy_cos, params.radius_sq, params.min_x, params.max_x)
+        } else {
+            circle_row_span(params.lx, dy2, params.radius_sq, params.min_x, params.max_x)
+        }) else {
             continue;
-        }
+        };
 
         let sel_row: &[u8] = if SEL_ACTIVE {
             let doc_y = (py as i32 + offset_y).max(0) as usize;
@@ -661,53 +1402,158 @@ fn for_each_dab_pixel<const SEL_ACTIVE: bool, F>(
                 continue;
             }
             let start = doc_y * selection.width;
-            &selection.mask[start..start + selection.width]
+            let sr = &selection.mask[start..start + selection.width];
+            if offset_x >= 0 {
+                let ox = offset_x as usize;
+                if row_min_x + ox >= sr.len() {
+                    continue;
+                }
+                row_max_x = row_max_x.min(sr.len() - 1 - ox);
+            }
+            sr
         } else {
             &[]
         };
 
-        let dy_sin = dy * params.sin_a;
-        let dy_cos = dy * params.cos_a;
         let row_offset = py * width;
 
-        for px in params.min_x..=params.max_x {
-            let dx = px as f32 + 0.5 - params.lx;
-            let d2 = if params.is_chisel {
-                let rx = dx * params.cos_a + dy_sin;
-                let ry_scaled = (-dx * params.sin_a + dy_cos) * params.inv_chisel_ratio;
-                rx * rx + ry_scaled * ry_scaled
+        let inner_span = if params.hard_only {
+            Some((row_min_x, row_max_x))
+        } else if has_inner {
+            if IS_CHISEL {
+                chisel_row_span(params, dy, dy_sin, dy_cos, params.inner_radius_sq, row_min_x, row_max_x)
             } else {
-                dx * dx + dy2
-            };
-            if !(d2 <= params.radius_sq) {
-                continue;
+                circle_row_span(params.lx, dy2, params.inner_radius_sq, row_min_x, row_max_x)
             }
+        } else {
+            None
+        };
 
-            let mask_factor = if SEL_ACTIVE {
-                let doc_x = (px as i32 + offset_x).max(0) as usize;
-                let m = if doc_x < sel_row.len() { sel_row[doc_x] } else { 0 };
-                if m == 0 {
-                    continue;
+        let apply_feather_range = |x_start: usize, x_end: usize, w_buf: &mut [f32; CHUNK], sink: &mut S| {
+            let mut x = x_start;
+            while x <= x_end {
+                let n = (x_end - x + 1).min(CHUNK);
+                let chunk = &mut w_buf[..n];
+                let base_dx = x as f32 + 0.5 - params.lx;
+                if SEL_ACTIVE {
+                    // Check if selection is all-zero before doing sqrt+cosine work
+                    if offset_x >= 0 {
+                        let start = x + (offset_x as usize);
+                        let sel_slice = &sel_row[start..start + n];
+                        let mut any = 0u8;
+                        let mut all_ff = 0xFFu8;
+                        for &m in sel_slice {
+                            any |= m;
+                            all_ff &= m;
+                        }
+                        if any == 0 {
+                            x += n;
+                            continue;
+                        }
+                        if IS_CHISEL {
+                            fill_feather_weights_chisel(chunk, base_dx, dy_sin, dy_cos, params);
+                        } else {
+                            fill_feather_weights_circle(
+                                chunk,
+                                base_dx,
+                                dy2,
+                                params.inner_radius,
+                                params.inv_feather,
+                                params.op_flow,
+                            );
+                        }
+                        if all_ff != 255 {
+                            for (w, &m) in chunk.iter_mut().zip(sel_slice.iter()) {
+                                *w *= (m as f32) * INV_255;
+                            }
+                        }
+                        sink.apply_weight_span(row_offset, x, chunk);
+                    } else {
+                        if IS_CHISEL {
+                            fill_feather_weights_chisel(chunk, base_dx, dy_sin, dy_cos, params);
+                        } else {
+                            fill_feather_weights_circle(
+                                chunk,
+                                base_dx,
+                                dy2,
+                                params.inner_radius,
+                                params.inv_feather,
+                                params.op_flow,
+                            );
+                        }
+                        if apply_sel_weights(chunk, sel_row, x, offset_x) {
+                            sink.apply_weight_span(row_offset, x, chunk);
+                        }
+                    }
+                } else {
+                    if IS_CHISEL {
+                        fill_feather_weights_chisel(chunk, base_dx, dy_sin, dy_cos, params);
+                    } else {
+                        fill_feather_weights_circle(
+                            chunk,
+                            base_dx,
+                            dy2,
+                            params.inner_radius,
+                            params.inv_feather,
+                            params.op_flow,
+                        );
+                    }
+                    sink.apply_weight_span(row_offset, x, chunk);
                 }
-                m as f32 * INV_255
-            } else {
-                1.0
-            };
-
-            let falloff = if params.hard_only || d2 <= params.inner_radius_sq {
-                1.0
-            } else {
-                let d = libm::sqrtf(d2);
-                let t = ((d - params.inner_radius) * params.inv_feather).clamp(0.0, 1.0);
-                cosine_falloff_fast(t)
-            };
-
-            let dab_weight = falloff * params.op_flow * mask_factor;
-            if !(dab_weight > 0.0) {
-                continue;
+                x += n;
             }
+        };
 
-            apply(row_offset + px, dab_weight);
+        match inner_span {
+            Some((ix0, ix1)) => {
+                if row_min_x < ix0 {
+                    apply_feather_range(row_min_x, ix0 - 1, &mut w_buf, sink);
+                }
+                if SEL_ACTIVE {
+                    let mut x = ix0;
+                    while x <= ix1 {
+                        let n = (ix1 - x + 1).min(CHUNK);
+                        if offset_x >= 0 {
+                            let start = x + (offset_x as usize);
+                            let sel_slice = &sel_row[start..start + n];
+                            let mut any = 0u8;
+                            let mut all_ff = 0xFFu8;
+                            for &m in sel_slice {
+                                any |= m;
+                                all_ff &= m;
+                            }
+                            if any == 0 {
+                                x += n;
+                                continue;
+                            }
+                            if all_ff == 255 {
+                                sink.apply_hard_span(row_offset, x, x + n - 1);
+                            } else {
+                                let chunk = &mut w_buf[..n];
+                                for (w, &m) in chunk.iter_mut().zip(sel_slice.iter()) {
+                                    *w = params.op_flow * ((m as f32) * INV_255);
+                                }
+                                sink.apply_weight_span(row_offset, x, chunk);
+                            }
+                        } else {
+                            let chunk = &mut w_buf[..n];
+                            chunk.fill(params.op_flow);
+                            if apply_sel_weights(chunk, sel_row, x, offset_x) {
+                                sink.apply_weight_span(row_offset, x, chunk);
+                            }
+                        }
+                        x += n;
+                    }
+                } else {
+                    sink.apply_hard_span(row_offset, ix0, ix1);
+                }
+                if ix1 < row_max_x {
+                    apply_feather_range(ix1 + 1, row_max_x, &mut w_buf, sink);
+                }
+            }
+            None => {
+                apply_feather_range(row_min_x, row_max_x, &mut w_buf, sink);
+            }
         }
     }
 }
