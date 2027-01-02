@@ -58,13 +58,25 @@ impl Desktop {
     }
     /// The output holding most of a window, for "which screen is it on".
     pub fn output_of(&self, r: &Rect) -> Option<usize> {
-        let area = |o: &Rect| -> u128 {
-            let w = (r.right().min(o.right()) - (r.x as i64).max(o.x as i64)).max(0) as u128;
-            let h = (r.bottom().min(o.bottom()) - (r.y as i64).max(o.y as i64)).max(0) as u128;
-            w * h
-        };
-        let best = self.outputs.iter().enumerate().map(|(i, o)| (area(&o.logical()), i)).max()?;
-        if best.0 > 0 { Some(best.1) } else { None }
+        let mut best_area = 0u64;
+        let mut best_idx = 0usize;
+        let mut found = false;
+        let r_x = r.x as i64;
+        let r_y = r.y as i64;
+        let r_r = r.right();
+        let r_b = r.bottom();
+        for (i, o) in self.outputs.iter().enumerate() {
+            let l = o.logical();
+            let w = (r_r.min(l.right()) - r_x.max(l.x as i64)).max(0) as u64;
+            let h = (r_b.min(l.bottom()) - r_y.max(l.y as i64)).max(0) as u64;
+            let a = w * h;
+            if a > 0 && (!found || a >= best_area) {
+                best_area = a;
+                best_idx = i;
+                found = true;
+            }
+        }
+        found.then_some(best_idx)
     }
     /// Move a window to output `to`, keeping its relative position and
     /// clamping it inside the new screen.
@@ -72,7 +84,13 @@ impl Desktop {
         let dst = self.outputs.get(to)?.logical();
         let src = self.output_of(r).map(|i| self.outputs[i].logical()).unwrap_or(dst);
         let rel = |v: i32, o: i32, s: u32, d: u32| -> i128 {
-            if s == 0 { 0 } else { (v as i128 - o as i128) * d as i128 / s as i128 }
+            if s == 0 {
+                0
+            } else if let Some(prod) = (v as i64 - o as i64).checked_mul(d as i64) {
+                (prod / s as i64) as i128
+            } else {
+                (v as i128 - o as i128) * d as i128 / s as i128
+            }
         };
         let w = r.w.min(dst.w);
         let h = r.h.min(dst.h);

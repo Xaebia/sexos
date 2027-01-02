@@ -50,17 +50,150 @@ impl Format {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rect { pub x: i32, pub y: i32, pub w: u32, pub h: u32 }
 impl Rect {
+    #[inline]
     pub const fn new(x: i32, y: i32, w: u32, h: u32) -> Self { Self { x, y, w, h } }
+    #[inline]
+    pub const fn is_empty(&self) -> bool { self.w == 0 || self.h == 0 }
+    #[inline]
+    pub const fn area(&self) -> u64 { self.w as u64 * self.h as u64 }
+    #[inline]
     pub fn right(&self) -> i64 { self.x as i64 + self.w as i64 }
+    #[inline]
     pub fn bottom(&self) -> i64 { self.y as i64 + self.h as i64 }
+    #[inline]
     pub fn intersects(&self, o: &Rect) -> bool {
         (self.x as i64) < o.right() && (o.x as i64) < self.right() && (self.y as i64) < o.bottom() && (o.y as i64) < self.bottom()
     }
+    #[inline]
     pub fn contains(&self, o: &Rect) -> bool {
         self.x <= o.x && self.y <= o.y && o.right() <= self.right() && o.bottom() <= self.bottom()
     }
+    #[inline]
     pub fn contains_point(&self, x: i32, y: i32) -> bool {
         x >= self.x && y >= self.y && (x as i64) < self.right() && (y as i64) < self.bottom()
+    }
+    /// Exact non-empty overlap of two rectangles, or `None` if disjoint or empty.
+    #[inline]
+    pub fn intersection(&self, o: &Rect) -> Option<Rect> {
+        if self.is_empty() || o.is_empty() { return None; }
+        let l = (self.x as i64).max(o.x as i64);
+        let t = (self.y as i64).max(o.y as i64);
+        let r = self.right().min(o.right());
+        let b = self.bottom().min(o.bottom());
+        if r <= l || b <= t { return None; }
+        Some(Rect::new(l as i32, t as i32, (r - l) as u32, (b - t) as u32))
+    }
+    /// Bounding box containing both rectangles (ignoring empty operands).
+    #[inline]
+    pub fn union(&self, o: &Rect) -> Rect {
+        if self.is_empty() { return *o; }
+        if o.is_empty() { return *self; }
+        let l = (self.x as i64).min(o.x as i64);
+        let t = (self.y as i64).min(o.y as i64);
+        let r = self.right().max(o.right());
+        let b = self.bottom().max(o.bottom());
+        Rect::new(
+            l as i32,
+            t as i32,
+            (r - l).clamp(0, u32::MAX as i64) as u32,
+            (b - t).clamp(0, u32::MAX as i64) as u32,
+        )
+    }
+    /// True if two non-empty rectangles overlap or touch along an edge or corner.
+    #[inline]
+    fn touches(&self, o: &Rect) -> bool {
+        (self.x as i64) <= o.right()
+            && (o.x as i64) <= self.right()
+            && (self.y as i64) <= o.bottom()
+            && (o.y as i64) <= self.bottom()
+    }
+}
+
+/// Coalesces dirty-damage rectangles in place with zero heap allocation.
+///
+/// 1. Drops empty rectangles (`w == 0 || h == 0`).
+/// 2. Iteratively merges overlapping or edge-adjacent rectangles whose union
+///    either removes overlap/containment or adds zero wasted pixels (same span).
+/// 3. If more than `max_rects` remain, merges pairs to satisfy `rects.len() <= max_rects`
+///    (collapsing to a single bounding box when `max_rects == 1`, or picking the
+///    lowest-waste pair when `max_rects > 1`).
+pub fn coalesce_damage(rects: &mut Vec<Rect>, max_rects: usize) {
+    if max_rects == 0 {
+        rects.clear();
+        return;
+    }
+    rects.retain(|r| !r.is_empty());
+    if rects.len() <= 1 {
+        return;
+    }
+    if max_rects == 1 {
+        let mut acc = rects[0];
+        for r in &rects[1..] {
+            acc = acc.union(r);
+        }
+        rects.clear();
+        rects.push(acc);
+        return;
+    }
+
+    // Fast in-place merge pass: absorb contained, overlapping, or edge-aligned adjacent rects.
+    let mut changed = true;
+    while changed && rects.len() > 1 {
+        changed = false;
+        let mut i = 0usize;
+        while i < rects.len() {
+            let mut j = i + 1;
+            while j < rects.len() {
+                let a = rects[i];
+                let b = rects[j];
+                let can_merge = if a.intersects(&b) {
+                    true
+                } else if a.touches(&b) {
+                    // Exact zero-waste adjacency (same horizontal or vertical span).
+                    (a.x == b.x && a.w == b.w) || (a.y == b.y && a.h == b.h)
+                } else {
+                    false
+                };
+                if can_merge {
+                    rects[i] = a.union(&b);
+                    rects.swap_remove(j);
+                    changed = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    // If hardware damage list cap is still exceeded, greedily merge lowest-waste pairs.
+    while rects.len() > max_rects {
+        let mut best_i = 0usize;
+        let mut best_j = 1usize;
+        let mut best_waste = u128::MAX;
+        let n = rects.len();
+        for i in 0..n {
+            let ai = rects[i];
+            let area_i = ai.area() as u128;
+            for j in (i + 1)..n {
+                let aj = rects[j];
+                let u = ai.union(&aj);
+                let waste = (u.area() as u128).saturating_sub(area_i + aj.area() as u128);
+                if waste < best_waste {
+                    best_waste = waste;
+                    best_i = i;
+                    best_j = j;
+                    if waste == 0 {
+                        break;
+                    }
+                }
+            }
+            if best_waste == 0 {
+                break;
+            }
+        }
+        rects[best_i] = rects[best_i].union(&rects[best_j]);
+        rects.swap_remove(best_j);
     }
 }
 

@@ -115,16 +115,18 @@ impl DetailedTiming {
     }
 
     /// Refresh rate in millihertz (e.g., 60.000 Hz = `60_000`).
+    #[inline]
     pub fn refresh_mhz(&self) -> u32 {
         let frame_pixels = self.h_total() as u64 * self.v_total() as u64;
         if frame_pixels == 0 || self.pixel_clock_khz == 0 {
             return 0;
         }
-        let mut mhz = (self.pixel_clock_khz as u128 * 1_000_000) / frame_pixels as u128;
+        // u32::MAX * 1_000_000 = 4.29e15 << u64::MAX, so pure u64 never overflows.
+        let mut mhz = (self.pixel_clock_khz as u64 * 1_000_000) / frame_pixels;
         if self.interlaced {
             mhz = mhz.saturating_mul(2);
         }
-        mhz.min(u32::MAX as u128) as u32
+        mhz.min(u32::MAX as u64) as u32
     }
 
     /// Refresh rate rounded to the nearest whole hertz.
@@ -355,9 +357,12 @@ impl EdidInfo {
 }
 
 /// Validates the modulo-256 checksum of a single 128-byte EDID block.
+#[inline]
 pub fn verify_block_checksum(block: &[u8]) -> bool {
-    block.len() == EDID_BLOCK_SIZE
-        && block.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)) == 0
+    let Ok(arr) = <&[u8; EDID_BLOCK_SIZE]>::try_from(block) else {
+        return false;
+    };
+    crate::edid::sum_mod256_block(arr) == 0
 }
 
 /// Parses a VESA EDID 1.4 base block and any CTA-861-G extension blocks.
@@ -368,7 +373,7 @@ pub fn parse_edid(bytes: &[u8]) -> Result<EdidInfo, EdidParseError> {
     if bytes.len() < EDID_BLOCK_SIZE {
         return Err(EdidParseError::TooShort);
     }
-    if bytes.len() % EDID_BLOCK_SIZE != 0 {
+    if bytes.len() & (EDID_BLOCK_SIZE - 1) != 0 {
         return Err(EdidParseError::InvalidLength);
     }
     if bytes[..8] != EDID_MAGIC {
@@ -376,10 +381,11 @@ pub fn parse_edid(bytes: &[u8]) -> Result<EdidInfo, EdidParseError> {
     }
 
     let total_blocks = bytes.len() / EDID_BLOCK_SIZE;
-    for block_index in 0..total_blocks {
-        let start = block_index * EDID_BLOCK_SIZE;
-        let block = &bytes[start..start + EDID_BLOCK_SIZE];
-        if !verify_block_checksum(block) {
+    for (block_index, chunk) in bytes.chunks_exact(EDID_BLOCK_SIZE).enumerate() {
+        let Ok(arr) = <&[u8; EDID_BLOCK_SIZE]>::try_from(chunk) else {
+            return Err(EdidParseError::InvalidChecksum { block_index });
+        };
+        if crate::edid::sum_mod256_block(arr) != 0 {
             return Err(EdidParseError::InvalidChecksum { block_index });
         }
     }
@@ -438,6 +444,12 @@ pub fn parse_edid(bytes: &[u8]) -> Result<EdidInfo, EdidParseError> {
         color_bit_depth,
         width_mm,
         height_mm,
+        detailed_timings: Vec::with_capacity(4),
+        cta_vics: if declared_extensions > 0 {
+            Vec::with_capacity(16)
+        } else {
+            Vec::new()
+        },
         extension_count: declared_extensions,
         ..EdidInfo::default()
     };
@@ -470,11 +482,12 @@ pub fn parse_edid(bytes: &[u8]) -> Result<EdidInfo, EdidParseError> {
     info.width_mm = width_mm;
     info.height_mm = height_mm;
 
+    let mut seen_vics = [0u64; 4];
     for ext_idx in 1..expected_blocks {
         let start = ext_idx * EDID_BLOCK_SIZE;
         let ext = &bytes[start..start + EDID_BLOCK_SIZE];
         match ext[0] {
-            CTA_EXT_TAG => parse_cta861_block(ext, &mut info),
+            CTA_EXT_TAG => parse_cta861_block(ext, &mut info, &mut seen_vics),
             DISPLAYID_EXT_TAG => parse_displayid_block(ext, &mut info),
             _ => {}
         }
@@ -582,20 +595,12 @@ fn parse_range_limits(d: &[u8], version: (u8, u8)) -> MonitorRangeLimits {
     }
 }
 
+#[inline]
 fn parse_descriptor_text(raw: &[u8]) -> String {
-    let mut s = String::new();
-    for &b in raw {
-        if b == 0x0A || b == 0x00 {
-            break;
-        }
-        if (0x20..0x7F).contains(&b) {
-            s.push(b as char);
-        }
-    }
-    String::from(s.trim_end())
+    crate::edid::parse_ascii_desc(raw)
 }
 
-fn parse_cta861_block(ext: &[u8], info: &mut EdidInfo) {
+fn parse_cta861_block(ext: &[u8], info: &mut EdidInfo, seen_vics: &mut [u64; 4]) {
     let revision = ext[1];
     if ext[2] > 127 {
         return;
@@ -614,9 +619,7 @@ fn parse_cta861_block(ext: &[u8], info: &mut EdidInfo) {
             let tag = (header >> 5) & 0x07;
             let len = (header & 0x1F) as usize;
             let payload_start = idx + 1;
-            let Some(payload_end) = payload_start.checked_add(len) else {
-                break;
-            };
+            let payload_end = payload_start + len;
             if payload_end > dtd_offset {
                 break;
             }
@@ -637,7 +640,13 @@ fn parse_cta861_block(ext: &[u8], info: &mut EdidInfo) {
                         } else {
                             svd
                         };
-                        if vic != 0 && !info.cta_vics.contains(&vic) {
+                        if vic == 0 {
+                            continue;
+                        }
+                        let word = (vic >> 6) as usize;
+                        let mask = 1u64 << (vic & 63);
+                        if (seen_vics[word] & mask) == 0 {
+                            seen_vics[word] |= mask;
                             info.cta_vics.push(vic);
                         }
                     }
@@ -722,22 +731,18 @@ fn parse_cta861_block(ext: &[u8], info: &mut EdidInfo) {
 }
 
 fn parse_displayid_block(ext: &[u8], info: &mut EdidInfo) {
-    let Some(end) = 5usize.checked_add(ext[2] as usize) else {
-        return;
-    };
+    let end = 5usize + ext[2] as usize;
     if end >= 127 {
         return;
     }
-    if ext[1..=end].iter().fold(0u8, |a, &b| a.wrapping_add(b)) != 0 {
+    if crate::edid::sum_mod256_slice(&ext[1..=end]) != 0 {
         return;
     }
     let mut idx = 5usize;
     while idx + 3 <= end {
         let tag = ext[idx];
         let len = ext[idx + 2] as usize;
-        let Some(body_end) = idx.checked_add(3).and_then(|s| s.checked_add(len)) else {
-            break;
-        };
+        let body_end = idx + 3 + len;
         if body_end > end {
             break;
         }
