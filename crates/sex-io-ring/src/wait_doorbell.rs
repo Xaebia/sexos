@@ -349,15 +349,14 @@ impl DoorbellLine {
     /// 3. **Tier 3 (Yield / Timeout):** Invokes `yield_fn` up to `policy.tier3_yields` times,
     ///    re-checking after each call; if still equal to `expected`, returns
     ///    [`WaitOutcome::TimedOut`] so the caller can sleep cleanly on a kernel notification.
+    #[inline]
     pub fn wait_until_ne<F: FnMut()>(
         &self,
         expected: u32,
         policy: WaitPolicy,
-        mut yield_fn: F,
+        yield_fn: F,
     ) -> WaitOutcome {
         let backend = policy.effective_backend();
-
-        // Fast-path check before spinning.
         let initial = self.load();
         if initial != expected {
             return WaitOutcome::Woken {
@@ -366,17 +365,31 @@ impl DoorbellLine {
                 backend,
             };
         }
+        self.wait_until_ne_slow(expected, policy, backend, yield_fn)
+    }
 
-        // Tier 1: Hot spin burst (~10-30 ns wakeup).
+    #[cold]
+    #[inline(never)]
+    fn wait_until_ne_slow<F: FnMut()>(
+        &self,
+        expected: u32,
+        policy: WaitPolicy,
+        backend: WaitBackend,
+        mut yield_fn: F,
+    ) -> WaitOutcome {
+        // Tier 1: Hot spin burst (~10-30 ns wakeup) using Relaxed polling, promoting to
+        // a single Acquire load only once a state transition is observed.
         for _ in 0..policy.hot_spins {
             core::hint::spin_loop();
-            let v = self.load();
-            if v != expected {
-                return WaitOutcome::Woken {
-                    value: v,
-                    tier: WaitTier::HotSpin,
-                    backend,
-                };
+            if self.load_relaxed() != expected {
+                let v = self.load();
+                if v != expected {
+                    return WaitOutcome::Woken {
+                        value: v,
+                        tier: WaitTier::HotSpin,
+                        backend,
+                    };
+                }
             }
         }
 
@@ -495,13 +508,15 @@ impl DoorbellLine {
                 let start = x86_hw::rdtsc();
                 for _ in 0..policy.max_monitor_rounds {
                     core::hint::spin_loop();
-                    let v = self.load();
-                    if v != expected {
-                        return Some(WaitOutcome::Woken {
-                            value: v,
-                            tier: WaitTier::PauseFallback,
-                            backend,
-                        });
+                    if self.load_relaxed() != expected {
+                        let v = self.load();
+                        if v != expected {
+                            return Some(WaitOutcome::Woken {
+                                value: v,
+                                tier: WaitTier::PauseFallback,
+                                backend,
+                            });
+                        }
                     }
                     if x86_hw::rdtsc().wrapping_sub(start) >= policy.max_tsc_delta {
                         break;
@@ -515,13 +530,15 @@ impl DoorbellLine {
         {
             for _ in 0..policy.max_monitor_rounds {
                 core::hint::spin_loop();
-                let v = self.load();
-                if v != expected {
-                    return Some(WaitOutcome::Woken {
-                        value: v,
-                        tier: WaitTier::PauseFallback,
-                        backend,
-                    });
+                if self.load_relaxed() != expected {
+                    let v = self.load();
+                    if v != expected {
+                        return Some(WaitOutcome::Woken {
+                            value: v,
+                            tier: WaitTier::PauseFallback,
+                            backend,
+                        });
+                    }
                 }
             }
             None
@@ -576,7 +593,8 @@ impl WaitDoorbell {
         self.policy
     }
 
-    /// Waits on `line` until its value differs from `expected` using this HAL's policy.
+    /// Waits on `line` until its value differs from `expected` using this HAL's policy and
+    /// pre-resolved hardware backend (zero global atomic probe on the hot path).
     #[inline]
     pub fn wait_until_ne<F: FnMut()>(
         &self,
@@ -584,7 +602,15 @@ impl WaitDoorbell {
         expected: u32,
         yield_fn: F,
     ) -> WaitOutcome {
-        line.wait_until_ne(expected, self.policy, yield_fn)
+        let initial = line.load();
+        if initial != expected {
+            return WaitOutcome::Woken {
+                value: initial,
+                tier: WaitTier::Immediate,
+                backend: self.backend,
+            };
+        }
+        line.wait_until_ne_slow(expected, self.policy, self.backend, yield_fn)
     }
 
     /// Performs a bounded Ring-3 timed pause without monitoring a shared peer doorbell:
@@ -768,8 +794,8 @@ mod x86_hw {
             ".byte 0x0f, 0x01, 0xfb",
             "xchg {tmp}, rbx",
             tmp = inout(reg) timer_ebx as u64 => _,
-            in("eax") hints,
-            in("ecx") extensions,
+            in("eax") hints & 0xFF,
+            in("ecx") extensions & 0x3,
             options(nostack),
         );
     }
