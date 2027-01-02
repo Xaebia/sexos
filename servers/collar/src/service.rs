@@ -10,9 +10,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use sex_collar::{
-    is_valid_target, parse_rules, DiaryRecord, Effect, Grant, Right, Rule, RuleError,
-};
+use sex_collar::{parse_rules, DiaryRecord, Effect, Grant, Right, Rule, RuleError};
 
 use crate::protocol::{
     ConsentCard, ConsentDecision, ConsentRequestId, ConsentStatus, DenyReason,
@@ -142,13 +140,128 @@ pub struct ReloadReceipt {
     pub reloaded_at: u64,
 }
 
+/// Power-of-2 inline open-addressed hash table capacity (`>= 2 * MAX_ACTIVE_GRANTS`).
+const GRANT_INDEX_CAP: usize = 128;
+const GRANT_INDEX_MASK: usize = GRANT_INDEX_CAP - 1;
+const GRANT_SLOT_EMPTY: u8 = u8::MAX;
+const RULE_IDX_EMPTY: u32 = u32::MAX;
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Inline single-pass equivalent of `sex_collar::is_valid_target`:
+/// non-empty ASCII with no control bytes (`< 0x20`, `0x7F`), no non-ASCII (`>= 0x80`),
+/// no whitespace (`0x20`), and no `*` wildcard.
+#[inline]
+fn is_valid_target_fast(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    for &b in bytes {
+        if !(0x21..=0x7E).contains(&b) || b == b'*' {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn hash_rule_key(right: Right, run: u64, target: &str) -> u64 {
+    let mut h: u64 = (run.wrapping_mul(0x517c_c1b7_2722_0a95))
+        ^ ((right.to_u8() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let bytes = target.as_bytes();
+    h ^= bytes.len() as u64;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let word = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= (b as u64) << (i * 8);
+        }
+        h = (h.rotate_left(5) ^ tail).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h ^ (h >> 32)
+}
+
+#[inline]
+const fn mix_grant_key_hash(caller_pd: u32, rule_hash: u64) -> usize {
+    let h = rule_hash ^ (caller_pd as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h ^ (h >> 33)) as usize
+}
+
+#[inline]
+fn hash_grant_key(caller_pd: u32, right: Right, run: u64, target: &str) -> usize {
+    mix_grant_key_hash(caller_pd, hash_rule_key(right, run, target))
+}
+
+#[inline]
+const fn hash_grant_id(grant_id: u64) -> usize {
+    let x = grant_id ^ (grant_id >> 30);
+    let x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    (x ^ (x >> 27)) as usize
+}
+
+#[inline]
+fn write_u64_bytes(buf: &mut [u8], pos: &mut usize, mut n: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let slice = &tmp[i..];
+    buf[*pos..*pos + slice.len()].copy_from_slice(slice);
+    *pos += slice.len();
+}
+
+#[inline]
+fn write_hex_upper_bytes(buf: &mut [u8], pos: &mut usize, src: &[u8]) {
+    let mut p = *pos;
+    for &b in src {
+        buf[p] = HEX_UPPER[(b >> 4) as usize];
+        buf[p + 1] = HEX_UPPER[(b & 0x0F) as usize];
+        p += 2;
+    }
+    *pos = p;
+}
+
+/// Aggregated rule entry for a distinct `(right, run, target)` tuple in `self.rules`.
+#[derive(Clone, Copy, Debug)]
+struct RuleAgg {
+    hash: u64,
+    /// Index of a representative rule in `CollarService::rules` holding the key.
+    rule_idx: u32,
+    /// Maximum `expires_at` among matching `Deny` rules (`0` if none).
+    max_deny_expiry: u64,
+    /// Maximum `expires_at` among matching `Permit` rules (`0` if none).
+    max_permit_expiry: u64,
+}
+
 /// Pure Collar rights engine.
 pub struct CollarService<D: DiarySink> {
     rules: Vec<Rule>,
+    rule_aggs: Vec<RuleAgg>,
+    rule_index: Vec<u32>,
+    has_deny_rules: bool,
     rules_generation: u64,
     last_reload_at: u64,
     active_grants: Vec<ActiveGrant>,
+    /// Inline 128-byte open-addressed index: `(caller_pd, right, run, target) -> active_grants idx`.
+    grant_key_index: [u8; GRANT_INDEX_CAP],
+    /// Inline 128-byte open-addressed index: `grant_id -> active_grants idx`.
+    grant_id_index: [u8; GRANT_INDEX_CAP],
+    /// Earliest expiry across `active_grants` (`u64::MAX` when empty) for O(1) sweep skip.
+    earliest_grant_expiry: u64,
     pending_consents: Vec<ConsentCard>,
+    /// Earliest expiry across `pending_consents` (`u64::MAX` when empty) for O(1) sweep skip.
+    earliest_consent_expiry: u64,
     diary: D,
     silk_shell_pd: u32,
     next_consent_id: u64,
@@ -165,10 +278,17 @@ impl<D: DiarySink> CollarService<D> {
     pub fn with_shell_pd(diary: D, silk_shell_pd: u32) -> Self {
         Self {
             rules: Vec::new(),
+            rule_aggs: Vec::new(),
+            rule_index: Vec::new(),
+            has_deny_rules: false,
             rules_generation: 0,
             last_reload_at: 0,
             active_grants: Vec::new(),
+            grant_key_index: [GRANT_SLOT_EMPTY; GRANT_INDEX_CAP],
+            grant_id_index: [GRANT_SLOT_EMPTY; GRANT_INDEX_CAP],
+            earliest_grant_expiry: u64::MAX,
             pending_consents: Vec::new(),
+            earliest_consent_expiry: u64::MAX,
             diary,
             silk_shell_pd,
             next_consent_id: 1,
@@ -176,6 +296,208 @@ impl<D: DiarySink> CollarService<D> {
             diary_count: 0,
             grant_guard: GrantGuard::default(),
         }
+    }
+
+    fn rebuild_rule_index(&mut self) {
+        self.rule_aggs.clear();
+        self.has_deny_rules = false;
+        if self.rules.is_empty() {
+            self.rule_index.clear();
+            return;
+        }
+        let cap = (self.rules.len().saturating_mul(2))
+            .next_power_of_two()
+            .max(8);
+        if self.rule_index.len() == cap {
+            self.rule_index.fill(RULE_IDX_EMPTY);
+        } else {
+            self.rule_index.clear();
+            self.rule_index.resize(cap, RULE_IDX_EMPTY);
+        }
+        if self.rule_aggs.capacity() < self.rules.len() {
+            self.rule_aggs
+                .reserve(self.rules.len() - self.rule_aggs.len());
+        }
+        let mask = cap - 1;
+
+        for (i, rule) in self.rules.iter().enumerate() {
+            if rule.effect == Effect::Deny {
+                self.has_deny_rules = true;
+            }
+            let h = hash_rule_key(rule.grant.right, rule.grant.run, &rule.grant.target);
+            let mut slot = (h as usize) & mask;
+            loop {
+                let cur = self.rule_index[slot];
+                if cur == RULE_IDX_EMPTY {
+                    let agg_idx = self.rule_aggs.len() as u32;
+                    let (d, p) = match rule.effect {
+                        Effect::Deny => (rule.grant.expires_at, 0),
+                        Effect::Permit => (0, rule.grant.expires_at),
+                    };
+                    self.rule_aggs.push(RuleAgg {
+                        hash: h,
+                        rule_idx: i as u32,
+                        max_deny_expiry: d,
+                        max_permit_expiry: p,
+                    });
+                    self.rule_index[slot] = agg_idx;
+                    break;
+                }
+                let agg = &mut self.rule_aggs[cur as usize];
+                if agg.hash == h {
+                    let rep = &self.rules[agg.rule_idx as usize].grant;
+                    if rep.right == rule.grant.right
+                        && rep.run == rule.grant.run
+                        && rep.target == rule.grant.target
+                    {
+                        match rule.effect {
+                            Effect::Deny => {
+                                if rule.grant.expires_at > agg.max_deny_expiry {
+                                    agg.max_deny_expiry = rule.grant.expires_at;
+                                }
+                            }
+                            Effect::Permit => {
+                                if rule.grant.expires_at > agg.max_permit_expiry {
+                                    agg.max_permit_expiry = rule.grant.expires_at;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+    }
+
+    #[inline]
+    fn lookup_rule_agg_hashed(&self, h: u64, right: Right, target: &str, run: u64) -> Option<RuleAgg> {
+        if self.rule_index.is_empty() {
+            return None;
+        }
+        let mask = self.rule_index.len() - 1;
+        let mut slot = (h as usize) & mask;
+        loop {
+            let cur = self.rule_index[slot];
+            if cur == RULE_IDX_EMPTY {
+                return None;
+            }
+            let agg = self.rule_aggs[cur as usize];
+            if agg.hash == h {
+                let rep = &self.rules[agg.rule_idx as usize].grant;
+                if rep.right == right && rep.run == run && rep.target == target {
+                    return Some(agg);
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn find_grant_by_key_hashed(
+        &self,
+        caller_pd: u32,
+        rule_hash: u64,
+        right: Right,
+        target: &str,
+        run: u64,
+    ) -> Option<usize> {
+        if self.active_grants.is_empty() {
+            return None;
+        }
+        let mut slot = mix_grant_key_hash(caller_pd, rule_hash) & GRANT_INDEX_MASK;
+        loop {
+            let entry = self.grant_key_index[slot];
+            if entry == GRANT_SLOT_EMPTY {
+                return None;
+            }
+            let idx = entry as usize;
+            let g = &self.active_grants[idx];
+            if g.caller_pd == caller_pd
+                && g.grant.right == right
+                && g.grant.run == run
+                && g.grant.target == target
+            {
+                return Some(idx);
+            }
+            slot = (slot + 1) & GRANT_INDEX_MASK;
+        }
+    }
+
+    #[inline]
+    fn find_grant_by_id(&self, grant_id: u64) -> Option<usize> {
+        if self.active_grants.is_empty() {
+            return None;
+        }
+        let mut slot = hash_grant_id(grant_id) & GRANT_INDEX_MASK;
+        loop {
+            let entry = self.grant_id_index[slot];
+            if entry == GRANT_SLOT_EMPTY {
+                return None;
+            }
+            let idx = entry as usize;
+            if self.active_grants[idx].grant_id == grant_id {
+                return Some(idx);
+            }
+            slot = (slot + 1) & GRANT_INDEX_MASK;
+        }
+    }
+
+    #[inline]
+    fn insert_grant_indices(&mut self, idx: usize) {
+        let g = &self.active_grants[idx];
+        let mut kslot =
+            hash_grant_key(g.caller_pd, g.grant.right, g.grant.run, &g.grant.target)
+                & GRANT_INDEX_MASK;
+        while self.grant_key_index[kslot] != GRANT_SLOT_EMPTY {
+            kslot = (kslot + 1) & GRANT_INDEX_MASK;
+        }
+        self.grant_key_index[kslot] = idx as u8;
+
+        let mut islot = hash_grant_id(g.grant_id) & GRANT_INDEX_MASK;
+        while self.grant_id_index[islot] != GRANT_SLOT_EMPTY {
+            islot = (islot + 1) & GRANT_INDEX_MASK;
+        }
+        self.grant_id_index[islot] = idx as u8;
+
+        if g.grant.expires_at < self.earliest_grant_expiry {
+            self.earliest_grant_expiry = g.grant.expires_at;
+        }
+    }
+
+    fn rebuild_grant_indices(&mut self) {
+        self.grant_key_index = [GRANT_SLOT_EMPTY; GRANT_INDEX_CAP];
+        self.grant_id_index = [GRANT_SLOT_EMPTY; GRANT_INDEX_CAP];
+        let mut earliest = u64::MAX;
+        for (idx, g) in self.active_grants.iter().enumerate() {
+            if g.grant.expires_at < earliest {
+                earliest = g.grant.expires_at;
+            }
+            let mut kslot =
+                hash_grant_key(g.caller_pd, g.grant.right, g.grant.run, &g.grant.target)
+                    & GRANT_INDEX_MASK;
+            while self.grant_key_index[kslot] != GRANT_SLOT_EMPTY {
+                kslot = (kslot + 1) & GRANT_INDEX_MASK;
+            }
+            self.grant_key_index[kslot] = idx as u8;
+
+            let mut islot = hash_grant_id(g.grant_id) & GRANT_INDEX_MASK;
+            while self.grant_id_index[islot] != GRANT_SLOT_EMPTY {
+                islot = (islot + 1) & GRANT_INDEX_MASK;
+            }
+            self.grant_id_index[islot] = idx as u8;
+        }
+        self.earliest_grant_expiry = earliest;
+    }
+
+    fn recompute_earliest_consent_expiry(&mut self) {
+        let mut earliest = u64::MAX;
+        for c in &self.pending_consents {
+            if c.expires_at < earliest {
+                earliest = c.expires_at;
+            }
+        }
+        self.earliest_consent_expiry = earliest;
     }
 
     pub fn grant_guard(&self) -> &GrantGuard {
@@ -224,6 +546,7 @@ impl<D: DiarySink> CollarService<D> {
         let parsed = parse_rules(rules_text)?;
         let count = parsed.len();
         self.rules = parsed;
+        self.rebuild_rule_index();
         self.rules_generation = self.rules_generation.saturating_add(1);
         Ok(count)
     }
@@ -242,36 +565,42 @@ impl<D: DiarySink> CollarService<D> {
         let parsed = parse_rules(rules_text)?;
         let rules_loaded = parsed.len();
         self.rules = parsed;
+        self.rebuild_rule_index();
         self.rules_generation = self.rules_generation.saturating_add(1);
         self.last_reload_at = now;
 
-        // Immediately prune active grants that violate a newly loaded `deny` rule.
-        let mut revoked_grants = Vec::new();
-        let rules_ref = &self.rules;
-        self.active_grants.retain(|g| {
-            let denied = rules_ref.iter().any(|r| {
-                r.effect == Effect::Deny
-                    && r.grant
-                        .matches(g.grant.right, &g.grant.target, g.grant.run, now)
-            });
-            if denied {
-                revoked_grants.push(g.grant.clone());
-                false
-            } else {
-                true
+        // Immediately prune active grants that violate a newly loaded `deny` rule in O(G).
+        let mut revoked_count = 0usize;
+        if self.has_deny_rules && !self.active_grants.is_empty() {
+            let mut revoked_grants = Vec::new();
+            let mut i = 0usize;
+            while i < self.active_grants.len() {
+                let denied = {
+                    let g = &self.active_grants[i].grant;
+                    self.rule_denies(g.right, &g.target, g.run, now)
+                };
+                if denied {
+                    let removed = self.active_grants.remove(i);
+                    revoked_grants.push(removed.grant);
+                } else {
+                    i += 1;
+                }
             }
-        });
-        let revoked_count = revoked_grants.len();
-        for g in revoked_grants {
-            let _ = self.log_diary(
-                now,
-                Effect::Deny,
-                g.right,
-                &g.target,
-                g.run,
-                now,
-                "collar:hot_reload_deny",
-            );
+            revoked_count = revoked_grants.len();
+            if revoked_count > 0 {
+                self.rebuild_grant_indices();
+                for g in revoked_grants {
+                    let _ = self.log_diary(
+                        now,
+                        Effect::Deny,
+                        g.right,
+                        &g.target,
+                        g.run,
+                        now,
+                        "collar:hot_reload_deny",
+                    );
+                }
+            }
         }
 
         Ok(ReloadReceipt {
@@ -283,28 +612,54 @@ impl<D: DiarySink> CollarService<D> {
     }
 
     /// Remove expired grants and expired pending consent cards at `now`.
+    #[inline]
     pub fn sweep_expired(&mut self, now: u64) {
-        self.active_grants.retain(|g| now < g.grant.expires_at);
-        let mut expired_cards = Vec::new();
-        let mut kept_cards = Vec::new();
-        for card in self.pending_consents.drain(..) {
-            if now < card.expires_at {
-                kept_cards.push(card);
+        if now < self.earliest_grant_expiry && now < self.earliest_consent_expiry {
+            return;
+        }
+        self.sweep_expired_slow(now);
+    }
+
+    #[cold]
+    fn sweep_expired_slow(&mut self, now: u64) {
+        if now >= self.earliest_grant_expiry {
+            let before = self.active_grants.len();
+            self.active_grants.retain(|g| now < g.grant.expires_at);
+            if self.active_grants.len() != before {
+                self.rebuild_grant_indices();
             } else {
-                expired_cards.push(card);
+                let mut earliest = u64::MAX;
+                for g in &self.active_grants {
+                    if g.grant.expires_at < earliest {
+                        earliest = g.grant.expires_at;
+                    }
+                }
+                self.earliest_grant_expiry = earliest;
             }
         }
-        self.pending_consents = kept_cards;
-        for card in expired_cards {
-            let _ = self.log_diary(
-                now,
-                Effect::Deny,
-                card.right,
-                &card.target,
-                card.run,
-                card.expires_at,
-                "collar:expired",
-            );
+
+        if now >= self.earliest_consent_expiry {
+            let mut expired_cards = Vec::new();
+            let mut i = 0usize;
+            while i < self.pending_consents.len() {
+                if now < self.pending_consents[i].expires_at {
+                    i += 1;
+                } else {
+                    expired_cards.push(self.pending_consents.remove(i));
+                }
+            }
+            self.recompute_earliest_consent_expiry();
+            for card in expired_cards {
+                let _ = self.log_diary(
+                    now,
+                    Effect::Deny,
+                    card.right,
+                    &card.target,
+                    card.run,
+                    card.expires_at,
+                    "collar:expired",
+                );
+            }
         }
     }
 
@@ -333,7 +688,7 @@ impl<D: DiarySink> CollarService<D> {
             let _ = self.log_diary(now, Effect::Deny, right, target, run, now, actor);
             return ConsentStatus::Denied(DenyReason::InvalidRun);
         }
-        if !is_valid_target(target) {
+        if !is_valid_target_fast(target) {
             let _ = self.log_diary(now, Effect::Deny, right, target, run, now, actor);
             return ConsentStatus::Denied(DenyReason::InvalidTarget);
         }
@@ -345,10 +700,14 @@ impl<D: DiarySink> CollarService<D> {
         let bounded_ttl = ttl_secs.min(MAX_GRANT_TTL_SECS);
         let requested_expiry = now.saturating_add(bounded_ttl);
 
-        // 1. Evaluate static /system/collar/rules: explicit deny always wins.
-        if self.rule_denies(right, target, run, now) {
-            let _ = self.log_diary(now, Effect::Deny, right, target, run, now, actor);
-            return ConsentStatus::Denied(DenyReason::RuleDenied);
+        // 1. Evaluate static /system/collar/rules in a single O(1) probe: explicit deny always wins.
+        let rule_hash = hash_rule_key(right, run, target);
+        let rule_agg = self.lookup_rule_agg_hashed(rule_hash, right, target, run);
+        if let Some(agg) = rule_agg {
+            if now < agg.max_deny_expiry {
+                let _ = self.log_diary(now, Effect::Deny, right, target, run, now, actor);
+                return ConsentStatus::Denied(DenyReason::RuleDenied);
+            }
         }
 
         // 1b. Enforce session lock, time-of-day policy window, and per-PD rate limit.
@@ -357,22 +716,25 @@ impl<D: DiarySink> CollarService<D> {
             return ConsentStatus::Denied(denial.into_deny_reason());
         }
 
-        if let Some(rule_expiry) = self.rule_permit_expiry(right, target, run, now) {
-            let expires_at = requested_expiry.min(rule_expiry);
-            if expires_at <= now {
-                let _ = self.log_diary(now, Effect::Deny, right, target, run, now, actor);
-                return ConsentStatus::Denied(DenyReason::Expired);
+        if let Some(agg) = rule_agg {
+            if now < agg.max_permit_expiry {
+                let expires_at = requested_expiry.min(agg.max_permit_expiry);
+                if expires_at <= now {
+                    let _ = self.log_diary(now, Effect::Deny, right, target, run, now, actor);
+                    return ConsentStatus::Denied(DenyReason::Expired);
+                }
+                return self.mint_grant_hashed(
+                    caller_pd, actor, rule_hash, right, target, run, expires_at, now,
+                );
             }
-            return self.mint_grant(caller_pd, actor, right, target, run, expires_at, now);
         }
 
-        // 2. Reuse an existing unexpired active grant for the exact same task & target.
-        if let Some(existing) = self
-            .active_grants
-            .iter()
-            .find(|g| g.caller_pd == caller_pd && g.grant.matches(right, target, run, now))
-        {
-            return ConsentStatus::Granted(existing.grant.clone());
+        // 2. Reuse an existing unexpired active grant for the exact same task & target (O(1)).
+        if let Some(idx) = self.find_grant_by_key_hashed(caller_pd, rule_hash, right, target, run) {
+            let existing = &self.active_grants[idx];
+            if now < existing.grant.expires_at {
+                return ConsentStatus::Granted(existing.grant.clone());
+            }
         }
 
         // 3. Deduplicate an already-pending Silk Shell consent card.
@@ -388,6 +750,7 @@ impl<D: DiarySink> CollarService<D> {
         }
 
         let id = ConsentRequestId(self.alloc_consent_id());
+        let card_expiry = now.saturating_add(CONSENT_PROMPT_TTL_SECS);
         let card = ConsentCard {
             id,
             caller_pd,
@@ -396,10 +759,13 @@ impl<D: DiarySink> CollarService<D> {
             right,
             target: target.to_string(),
             requested_at: now,
-            expires_at: now.saturating_add(CONSENT_PROMPT_TTL_SECS),
+            expires_at: card_expiry,
             requested_ttl: bounded_ttl,
         };
         self.pending_consents.push(card);
+        if card_expiry < self.earliest_consent_expiry {
+            self.earliest_consent_expiry = card_expiry;
+        }
         ConsentStatus::Pending(id)
     }
 
@@ -444,6 +810,7 @@ impl<D: DiarySink> CollarService<D> {
             return Err(DenyReason::NotFound);
         };
         let card = self.pending_consents.remove(pos);
+        self.recompute_earliest_consent_expiry();
 
         if now >= card.expires_at {
             let _ = self.log_diary(
@@ -528,6 +895,7 @@ impl<D: DiarySink> CollarService<D> {
 
     /// Check whether `(caller_pd, right, target, run)` currently holds an active,
     /// non-expired, non-denied grant at `now`.
+    #[inline]
     pub fn check_grant(
         &mut self,
         caller_pd: u32,
@@ -537,22 +905,29 @@ impl<D: DiarySink> CollarService<D> {
         now: u64,
     ) -> bool {
         self.sweep_expired(now);
-        if caller_pd == 0 || run == 0 || !is_valid_target(target) {
+        if caller_pd == 0 || run == 0 || !is_valid_target_fast(target) {
             return false;
         }
+        let rule_hash = hash_rule_key(right, run, target);
         // Static deny always overrides even previously issued active grants.
-        if self.rule_denies(right, target, run, now) {
+        if self.has_deny_rules
+            && self
+                .lookup_rule_agg_hashed(rule_hash, right, target, run)
+                .is_some_and(|agg| now < agg.max_deny_expiry)
+        {
             return false;
         }
-        self.active_grants
-            .iter()
-            .any(|g| g.caller_pd == caller_pd && g.grant.matches(right, target, run, now))
+        match self.find_grant_by_key_hashed(caller_pd, rule_hash, right, target, run) {
+            Some(idx) => now < self.active_grants[idx].grant.expires_at,
+            None => false,
+        }
     }
 
     /// Revoke all active grants and pending consents for a specific `(caller_pd, run)`.
     pub fn revoke_run(&mut self, caller_pd: u32, run: u64, now: u64) -> usize {
         let mut removed = 0;
         let mut revoked_grants = Vec::new();
+        let before_grants = self.active_grants.len();
         self.active_grants.retain(|g| {
             if g.caller_pd == caller_pd && g.grant.run == run {
                 revoked_grants.push(g.grant.clone());
@@ -562,6 +937,10 @@ impl<D: DiarySink> CollarService<D> {
                 true
             }
         });
+        if self.active_grants.len() != before_grants {
+            self.rebuild_grant_indices();
+        }
+        let before_consents = self.pending_consents.len();
         self.pending_consents.retain(|c| {
             if c.caller_pd == caller_pd && c.run == run {
                 removed += 1;
@@ -570,6 +949,9 @@ impl<D: DiarySink> CollarService<D> {
                 true
             }
         });
+        if self.pending_consents.len() != before_consents {
+            self.recompute_earliest_consent_expiry();
+        }
         for g in revoked_grants {
             let _ = self.log_diary(
                 now,
@@ -588,6 +970,7 @@ impl<D: DiarySink> CollarService<D> {
     pub fn revoke_pd(&mut self, caller_pd: u32, now: u64) -> usize {
         let mut removed = 0;
         let mut revoked_grants = Vec::new();
+        let before_grants = self.active_grants.len();
         self.active_grants.retain(|g| {
             if g.caller_pd == caller_pd {
                 revoked_grants.push(g.grant.clone());
@@ -597,6 +980,10 @@ impl<D: DiarySink> CollarService<D> {
                 true
             }
         });
+        if self.active_grants.len() != before_grants {
+            self.rebuild_grant_indices();
+        }
+        let before_consents = self.pending_consents.len();
         self.pending_consents.retain(|c| {
             if c.caller_pd == caller_pd {
                 removed += 1;
@@ -605,6 +992,9 @@ impl<D: DiarySink> CollarService<D> {
                 true
             }
         });
+        if self.pending_consents.len() != before_consents {
+            self.recompute_earliest_consent_expiry();
+        }
         for g in revoked_grants {
             let _ = self.log_diary(
                 now,
@@ -620,11 +1010,10 @@ impl<D: DiarySink> CollarService<D> {
     }
 
     /// The PD that holds active grant `grant_id`, if any.
+    #[inline]
     pub fn grant_owner(&self, grant_id: u64) -> Option<u32> {
-        self.active_grants
-            .iter()
-            .find(|g| g.grant_id == grant_id)
-            .map(|g| g.caller_pd)
+        self.find_grant_by_id(grant_id)
+            .map(|idx| self.active_grants[idx].caller_pd)
     }
 
     /// Revoke a single active grant by its unique `grant_id`.
@@ -633,10 +1022,11 @@ impl<D: DiarySink> CollarService<D> {
         if grant_id == 0 {
             return false;
         }
-        let Some(pos) = self.active_grants.iter().position(|g| g.grant_id == grant_id) else {
+        let Some(pos) = self.find_grant_by_id(grant_id) else {
             return false;
         };
         let removed = self.active_grants.remove(pos);
+        self.rebuild_grant_indices();
         let _ = self.log_diary(
             now,
             Effect::Deny,
@@ -663,7 +1053,12 @@ impl<D: DiarySink> CollarService<D> {
         self.grant_guard.on_session_lock(now);
 
         let revoked_grants: Vec<ActiveGrant> = self.active_grants.drain(..).collect();
+        self.grant_key_index = [GRANT_SLOT_EMPTY; GRANT_INDEX_CAP];
+        self.grant_id_index = [GRANT_SLOT_EMPTY; GRANT_INDEX_CAP];
+        self.earliest_grant_expiry = u64::MAX;
+
         let cancelled_consents: Vec<ConsentCard> = self.pending_consents.drain(..).collect();
+        self.earliest_consent_expiry = u64::MAX;
         let revoked_count = revoked_grants.len();
 
         for g in revoked_grants {
@@ -698,18 +1093,14 @@ impl<D: DiarySink> CollarService<D> {
         self.grant_guard.on_session_unlock(now);
     }
 
+    #[inline]
     fn rule_denies(&self, right: Right, target: &str, run: u64, now: u64) -> bool {
-        self.rules
-            .iter()
-            .any(|r| r.effect == Effect::Deny && r.grant.matches(right, target, run, now))
-    }
-
-    fn rule_permit_expiry(&self, right: Right, target: &str, run: u64, now: u64) -> Option<u64> {
-        self.rules
-            .iter()
-            .filter(|r| r.effect == Effect::Permit && r.grant.matches(right, target, run, now))
-            .map(|r| r.grant.expires_at)
-            .max()
+        if !self.has_deny_rules {
+            return false;
+        }
+        let h = hash_rule_key(right, run, target);
+        self.lookup_rule_agg_hashed(h, right, target, run)
+            .is_some_and(|agg| now < agg.max_deny_expiry)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -723,13 +1114,24 @@ impl<D: DiarySink> CollarService<D> {
         expires_at: u64,
         now: u64,
     ) -> ConsentStatus {
-        // Update in place if an active grant already exists for this exact key.
-        if let Some(idx) = self.active_grants.iter().position(|g| {
-            g.caller_pd == caller_pd
-                && g.grant.right == right
-                && g.grant.target == target
-                && g.grant.run == run
-        }) {
+        let rule_hash = hash_rule_key(right, run, target);
+        self.mint_grant_hashed(caller_pd, actor, rule_hash, right, target, run, expires_at, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mint_grant_hashed(
+        &mut self,
+        caller_pd: u32,
+        actor: &str,
+        rule_hash: u64,
+        right: Right,
+        target: &str,
+        run: u64,
+        expires_at: u64,
+        now: u64,
+    ) -> ConsentStatus {
+        // Update in place if an active grant already exists for this exact key (O(1)).
+        if let Some(idx) = self.find_grant_by_key_hashed(caller_pd, rule_hash, right, target, run) {
             if self
                 .log_diary(now, Effect::Permit, right, target, run, expires_at, actor)
                 .is_err()
@@ -737,6 +1139,9 @@ impl<D: DiarySink> CollarService<D> {
                 return ConsentStatus::Denied(DenyReason::DiaryFailure);
             }
             self.active_grants[idx].grant.expires_at = expires_at;
+            if expires_at < self.earliest_grant_expiry {
+                self.earliest_grant_expiry = expires_at;
+            }
             self.grant_guard.record_grant(caller_pd, now);
             return ConsentStatus::Granted(self.active_grants[idx].grant.clone());
         }
@@ -761,11 +1166,13 @@ impl<D: DiarySink> CollarService<D> {
             expires_at,
         };
         let grant_id = self.alloc_grant_id();
+        let idx = self.active_grants.len();
         self.active_grants.push(ActiveGrant {
             grant_id,
             caller_pd,
             grant: grant.clone(),
         });
+        self.insert_grant_indices(idx);
         self.grant_guard.record_grant(caller_pd, now);
         ConsentStatus::Granted(grant)
     }
@@ -781,6 +1188,47 @@ impl<D: DiarySink> CollarService<D> {
         expires_at: u64,
         actor: &str,
     ) -> Result<(), DiaryWriteError> {
+        // Exact wire format of `DiaryRecord::encode`:
+        // `v1\t{at}\t{effect}\t{right}\t{target_hex}\t{run}\t{expires_at}\t{actor_hex}\n`
+        // Stack fast path eliminates 4 heap allocations per diary entry.
+        let effect_bytes = effect.as_str().as_bytes();
+        let right_bytes = right.as_str().as_bytes();
+        let max_len = 80usize
+            .saturating_add(target.len().saturating_mul(2))
+            .saturating_add(actor.len().saturating_mul(2));
+        if max_len <= 512 {
+            let mut buf = [0u8; 512];
+            buf[0..3].copy_from_slice(b"v1\t");
+            let mut pos = 3usize;
+            write_u64_bytes(&mut buf, &mut pos, at);
+            buf[pos] = b'\t';
+            pos += 1;
+            buf[pos..pos + effect_bytes.len()].copy_from_slice(effect_bytes);
+            pos += effect_bytes.len();
+            buf[pos] = b'\t';
+            pos += 1;
+            buf[pos..pos + right_bytes.len()].copy_from_slice(right_bytes);
+            pos += right_bytes.len();
+            buf[pos] = b'\t';
+            pos += 1;
+            write_hex_upper_bytes(&mut buf, &mut pos, target.as_bytes());
+            buf[pos] = b'\t';
+            pos += 1;
+            write_u64_bytes(&mut buf, &mut pos, run);
+            buf[pos] = b'\t';
+            pos += 1;
+            write_u64_bytes(&mut buf, &mut pos, expires_at);
+            buf[pos] = b'\t';
+            pos += 1;
+            write_hex_upper_bytes(&mut buf, &mut pos, actor.as_bytes());
+            buf[pos] = b'\n';
+            pos += 1;
+            let encoded = core::str::from_utf8(&buf[..pos]).map_err(|_| DiaryWriteError::Io)?;
+            self.diary.append(encoded)?;
+            self.diary_count = self.diary_count.saturating_add(1);
+            return Ok(());
+        }
+
         let record = DiaryRecord {
             at,
             effect,

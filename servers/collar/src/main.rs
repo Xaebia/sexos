@@ -29,12 +29,40 @@ static mut AGENT_GUARD: AiAgentGuard = AiAgentGuard::new();
 #[global_allocator]
 static ALLOCATOR: linked_list_allocator::LockedHeap = linked_list_allocator::LockedHeap::empty();
 
-/// Convert a compact 8-byte ASCII target token packed into a u64 into a `&str`.
+/// Convert a compact 8-byte printable ASCII target token packed into a u64 into a `&str`.
+///
+/// Fails closed (returns `""`) if any byte is a C0 control (`< 0x20`), DEL/C1/non-ASCII
+/// (`>= 0x7F`), or if non-zero trailing garbage appears after the first NUL terminator.
 fn unpack_target<'a>(word: u64, buf: &'a mut [u8; 8]) -> &'a str {
     let bytes = word.to_le_bytes();
     let len = bytes.iter().position(|&b| b == 0).unwrap_or(8);
+    if bytes[len..].iter().any(|&b| b != 0) {
+        return "";
+    }
+    if bytes[..len].iter().any(|&b| !(0x20..0x7F).contains(&b)) {
+        return "";
+    }
     buf[..len].copy_from_slice(&bytes[..len]);
     core::str::from_utf8(&buf[..len]).unwrap_or("")
+}
+
+/// Zero-allocation stack formatter for `"pd:<caller_pd>"`.
+fn format_pd_actor<'a>(caller_pd: u32, buf: &'a mut [u8; 16]) -> &'a str {
+    buf[0..3].copy_from_slice(b"pd:");
+    let mut tmp = [0u8; 10];
+    let mut i = tmp.len();
+    let mut n = caller_pd;
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let digits = &tmp[i..];
+    buf[3..3 + digits.len()].copy_from_slice(digits);
+    core::str::from_utf8(&buf[..3 + digits.len()]).unwrap_or("pd:0")
 }
 
 #[no_mangle]
@@ -104,10 +132,11 @@ pub extern "C" fn _start() -> ! {
                         reason: DenyReason::InvalidRight,
                     }),
                     Some(right) => {
-                        let actor = alloc::format!("pd:{}", msg.caller_pd);
+                        let mut actor_buf = [0u8; 16];
+                        let actor = format_pd_actor(msg.caller_pd, &mut actor_buf);
                         match service.request_grant(
                             msg.caller_pd,
-                            &actor,
+                            actor,
                             right,
                             target,
                             run,
@@ -184,7 +213,10 @@ pub extern "C" fn _start() -> ! {
                         0
                     }
                 } else if msg.caller_pd == SILK_SHELL_PD && msg.arg2 != 0 {
-                    service.revoke_requester_pd(msg.arg2 as u32, now)
+                    match u32::try_from(msg.arg2) {
+                        Ok(target_pd) => service.revoke_requester_pd(target_pd, now),
+                        Err(_) => 0,
+                    }
                 } else {
                     service.revoke_requester_pd(msg.caller_pd, now)
                 };
@@ -251,7 +283,9 @@ pub extern "C" fn _start() -> ! {
                         ai_overrides_revoked
                     );
                     encode_reply(ReplyStatus::Ok {
-                        count: (revoked + leases_revoked + ai_overrides_revoked) as u64,
+                        count: (revoked as u64)
+                            .saturating_add(leases_revoked as u64)
+                            .saturating_add(ai_overrides_revoked as u64),
                     })
                 }
             }

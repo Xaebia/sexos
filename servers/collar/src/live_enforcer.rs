@@ -12,8 +12,6 @@
 
 extern crate alloc;
 
-use alloc::format;
-
 #[path = "hotswap_state.rs"]
 pub mod hotswap_state;
 
@@ -31,9 +29,99 @@ pub mod app_profiles;
 pub mod audit_ring;
 
 use app_profiles::{
-    AccessDecision, AppProfile, DeviceKind, DeviceLease, FsOp, LeaseError, ProfileRegistry,
+    AccessDecision, AccessDenyReason, AppProfile, DeviceKind, DeviceLease, FsOp, LeaseError,
+    PathError, ProfileRegistry,
 };
-use audit_ring::{AuditAction, AuditDecision, AuditEntry, AuditRing, AuditVerifyError};
+use audit_ring::{
+    sha256_short_block, AuditAction, AuditDecision, AuditEntry, AuditRing, AuditVerifyError,
+    Sha256,
+};
+
+#[inline]
+fn fmt_u64_into(buf: &mut [u8], pos: &mut usize, mut n: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let slice = &tmp[i..];
+    buf[*pos..*pos + slice.len()].copy_from_slice(slice);
+    *pos += slice.len();
+}
+
+#[inline]
+fn hash_u64(hasher: &mut Sha256, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    hasher.update(&buf[i..]);
+}
+
+#[inline]
+const fn bool_bytes(b: bool) -> &'static [u8] {
+    if b {
+        b"true"
+    } else {
+        b"false"
+    }
+}
+
+/// Exact zero-allocation `Debug` string for [`AccessDecision`] (matches `format!("{:?}", d)`).
+#[inline]
+const fn access_decision_debug_bytes(d: AccessDecision) -> &'static [u8] {
+    match d {
+        AccessDecision::Allow => b"Allow",
+        AccessDecision::Deny(AccessDenyReason::UnknownApp) => b"Deny(UnknownApp)",
+        AccessDecision::Deny(AccessDenyReason::InvalidPath(PathError::Empty)) => {
+            b"Deny(InvalidPath(Empty))"
+        }
+        AccessDecision::Deny(AccessDenyReason::InvalidPath(PathError::NotAbsolute)) => {
+            b"Deny(InvalidPath(NotAbsolute))"
+        }
+        AccessDecision::Deny(AccessDenyReason::InvalidPath(PathError::NullByte)) => {
+            b"Deny(InvalidPath(NullByte))"
+        }
+        AccessDecision::Deny(AccessDenyReason::InvalidPath(PathError::TraversalEscape)) => {
+            b"Deny(InvalidPath(TraversalEscape))"
+        }
+        AccessDecision::Deny(AccessDenyReason::NoMatchingRule) => b"Deny(NoMatchingRule)",
+        AccessDecision::Deny(AccessDenyReason::ExplicitDeny) => b"Deny(ExplicitDeny)",
+        AccessDecision::Deny(AccessDenyReason::ReadOnlyPath) => b"Deny(ReadOnlyPath)",
+        AccessDecision::Deny(AccessDenyReason::InvalidDomain) => b"Deny(InvalidDomain)",
+        AccessDecision::Deny(AccessDenyReason::DomainNotAllowed) => b"Deny(DomainNotAllowed)",
+        AccessDecision::Deny(AccessDenyReason::PortNotAllowed) => b"Deny(PortNotAllowed)",
+    }
+}
+
+/// Exact zero-allocation `Debug` string for [`LeaseError`] (matches `format!("{:?}", err)`).
+#[inline]
+const fn lease_error_debug_bytes(err: LeaseError) -> &'static [u8] {
+    match err {
+        LeaseError::UnknownApp => b"UnknownApp",
+        LeaseError::DeviceNotPermitted => b"DeviceNotPermitted",
+        LeaseError::OneShotRequired => b"OneShotRequired",
+        LeaseError::InvalidTtl => b"InvalidTtl",
+        LeaseError::LeaseNotFound => b"LeaseNotFound",
+        LeaseError::WrongApp => b"WrongApp",
+        LeaseError::WrongDevice => b"WrongDevice",
+        LeaseError::AlreadyConsumed => b"AlreadyConsumed",
+        LeaseError::Revoked => b"Revoked",
+        LeaseError::Expired => b"Expired",
+        LeaseError::SessionLocked => b"SessionLocked",
+    }
+}
 
 /// Fixed capacity of the in-memory hash-chained audit ring.
 pub const AUDIT_RING_CAPACITY: usize = 256;
@@ -111,14 +199,19 @@ impl CollarEnforcer {
     /// record a hash-chained `ProfileRegister` audit entry.
     pub fn register_profile(&mut self, profile: AppProfile, now_secs: u64) -> AuditEntry {
         let app_id = profile.app_id;
-        let detail = format!("profile_register:{}:{}", app_id, profile.name);
+        let mut h = Sha256::new();
+        h.update(b"profile_register:");
+        hash_u64(&mut h, app_id as u64);
+        h.update(b":");
+        h.update(profile.name.as_bytes());
+        let detail_hash = h.finalize();
         self.profiles.register_profile(profile);
-        self.audit.record(
+        self.audit.record_with_detail_hash(
             now_secs,
             app_id,
             AuditAction::ProfileRegister,
             AuditDecision::Allow,
-            detail.as_bytes(),
+            detail_hash,
         )
     }
 
@@ -128,16 +221,20 @@ impl CollarEnforcer {
         let revoked = self.profiles.revoke_app_leases(app_id);
         let removed = self.profiles.prune_profile(app_id);
         self.total_revocations = self.total_revocations.saturating_add(revoked as u64);
-        let detail = format!(
-            "profile_prune:{}:removed={}:revoked={}",
-            app_id, removed, revoked
-        );
-        self.audit.record(
+        let mut h = Sha256::new();
+        h.update(b"profile_prune:");
+        hash_u64(&mut h, app_id as u64);
+        h.update(b":removed=");
+        h.update(bool_bytes(removed));
+        h.update(b":revoked=");
+        hash_u64(&mut h, revoked as u64);
+        let detail_hash = h.finalize();
+        self.audit.record_with_detail_hash(
             now_secs,
             app_id,
             AuditAction::ProfilePrune,
             AuditDecision::Revoke,
-            detail.as_bytes(),
+            detail_hash,
         );
         removed
     }
@@ -162,17 +259,37 @@ impl CollarEnforcer {
                 AuditDecision::Deny
             }
         };
-        let op_label = match op {
-            FsOp::Read => "read",
-            FsOp::Write => "write",
+        let prefix: &[u8] = match op {
+            FsOp::Read => b"fs:read:",
+            FsOp::Write => b"fs:write:",
         };
-        let detail = format!("fs:{}:{}:{:?}", op_label, path, decision);
-        self.audit.record(
+        let dec_bytes = access_decision_debug_bytes(decision);
+        let path_bytes = path.as_bytes();
+        let total = prefix.len() + path_bytes.len() + 1 + dec_bytes.len();
+        let detail_hash = if total <= 55 {
+            let mut buf = [0u8; 55];
+            let mut p = prefix.len();
+            buf[..p].copy_from_slice(prefix);
+            buf[p..p + path_bytes.len()].copy_from_slice(path_bytes);
+            p += path_bytes.len();
+            buf[p] = b':';
+            p += 1;
+            buf[p..p + dec_bytes.len()].copy_from_slice(dec_bytes);
+            sha256_short_block(&buf[..total])
+        } else {
+            let mut h = Sha256::new();
+            h.update(prefix);
+            h.update(path_bytes);
+            h.update(b":");
+            h.update(dec_bytes);
+            h.finalize()
+        };
+        self.audit.record_with_detail_hash(
             now_secs,
             app_id,
             AuditAction::FsAccess,
             audit_decision,
-            detail.as_bytes(),
+            detail_hash,
         );
         decision
     }
@@ -197,13 +314,40 @@ impl CollarEnforcer {
                 AuditDecision::Deny
             }
         };
-        let detail = format!("net:{}:{}:{:?}", domain, port, decision);
-        self.audit.record(
+        let dom_bytes = domain.as_bytes();
+        let dec_bytes = access_decision_debug_bytes(decision);
+        // "net:" (4) + dom + ":" (1) + port (<=5) + ":" (1) + dec
+        let max_total = 11 + dom_bytes.len() + dec_bytes.len();
+        let detail_hash = if max_total <= 55 {
+            let mut buf = [0u8; 55];
+            buf[0..4].copy_from_slice(b"net:");
+            let mut p = 4;
+            buf[p..p + dom_bytes.len()].copy_from_slice(dom_bytes);
+            p += dom_bytes.len();
+            buf[p] = b':';
+            p += 1;
+            fmt_u64_into(&mut buf, &mut p, port as u64);
+            buf[p] = b':';
+            p += 1;
+            buf[p..p + dec_bytes.len()].copy_from_slice(dec_bytes);
+            p += dec_bytes.len();
+            sha256_short_block(&buf[..p])
+        } else {
+            let mut h = Sha256::new();
+            h.update(b"net:");
+            h.update(dom_bytes);
+            h.update(b":");
+            hash_u64(&mut h, port as u64);
+            h.update(b":");
+            h.update(dec_bytes);
+            h.finalize()
+        };
+        self.audit.record_with_detail_hash(
             now_secs,
             app_id,
             AuditAction::NetConnect,
             audit_decision,
-            detail.as_bytes(),
+            detail_hash,
         );
         decision
     }
@@ -224,13 +368,17 @@ impl CollarEnforcer {
     ) -> Result<DeviceLease, LeaseError> {
         if self.session_locked && Self::is_lock_revoked_device(device) {
             self.total_denials = self.total_denials.saturating_add(1);
-            let detail = format!("lease_deny:{}:session_locked", device.as_str());
-            self.audit.record(
+            let mut h = Sha256::new();
+            h.update(b"lease_deny:");
+            h.update(device.as_str().as_bytes());
+            h.update(b":session_locked");
+            let detail_hash = h.finalize();
+            self.audit.record_with_detail_hash(
                 now_secs,
                 app_id,
                 AuditAction::LeaseGrant,
                 AuditDecision::Deny,
-                detail.as_bytes(),
+                detail_hash,
             );
             return Err(LeaseError::SessionLocked);
         }
@@ -241,31 +389,39 @@ impl CollarEnforcer {
         {
             Ok(lease) => {
                 self.total_allows = self.total_allows.saturating_add(1);
-                let detail = format!(
-                    "lease_grant:{}:id={}:one_shot={}:ttl={}",
-                    device.as_str(),
-                    lease.lease_id,
-                    one_shot,
-                    ttl_secs
-                );
-                self.audit.record(
+                let mut h = Sha256::new();
+                h.update(b"lease_grant:");
+                h.update(device.as_str().as_bytes());
+                h.update(b":id=");
+                hash_u64(&mut h, lease.lease_id);
+                h.update(b":one_shot=");
+                h.update(bool_bytes(one_shot));
+                h.update(b":ttl=");
+                hash_u64(&mut h, ttl_secs);
+                let detail_hash = h.finalize();
+                self.audit.record_with_detail_hash(
                     now_secs,
                     app_id,
                     AuditAction::LeaseGrant,
                     AuditDecision::Allow,
-                    detail.as_bytes(),
+                    detail_hash,
                 );
                 Ok(lease)
             }
             Err(err) => {
                 self.total_denials = self.total_denials.saturating_add(1);
-                let detail = format!("lease_deny:{}:{:?}", device.as_str(), err);
-                self.audit.record(
+                let mut h = Sha256::new();
+                h.update(b"lease_deny:");
+                h.update(device.as_str().as_bytes());
+                h.update(b":");
+                h.update(lease_error_debug_bytes(err));
+                let detail_hash = h.finalize();
+                self.audit.record_with_detail_hash(
                     now_secs,
                     app_id,
                     AuditAction::LeaseGrant,
                     AuditDecision::Deny,
-                    detail.as_bytes(),
+                    detail_hash,
                 );
                 Err(err)
             }
@@ -288,13 +444,23 @@ impl CollarEnforcer {
         {
             Ok(()) => {
                 self.total_allows = self.total_allows.saturating_add(1);
-                let detail = format!("lease_use:{}:id={}", device.as_str(), lease_id);
-                self.audit.record(
+                let dev = device.as_str().as_bytes();
+                // "lease_use:" (10) + dev (<=14) + ":id=" (4) + u64 (<=20) <= 48 <= 55.
+                let mut buf = [0u8; 55];
+                buf[0..10].copy_from_slice(b"lease_use:");
+                let mut p = 10;
+                buf[p..p + dev.len()].copy_from_slice(dev);
+                p += dev.len();
+                buf[p..p + 4].copy_from_slice(b":id=");
+                p += 4;
+                fmt_u64_into(&mut buf, &mut p, lease_id);
+                let detail_hash = sha256_short_block(&buf[..p]);
+                self.audit.record_with_detail_hash(
                     now_secs,
                     app_id,
                     AuditAction::LeaseUse,
                     AuditDecision::Allow,
-                    detail.as_bytes(),
+                    detail_hash,
                 );
                 Ok(())
             }
@@ -305,18 +471,20 @@ impl CollarEnforcer {
                 } else {
                     AuditAction::LeaseUse
                 };
-                let detail = format!(
-                    "lease_use_deny:{}:id={}:{:?}",
-                    device.as_str(),
-                    lease_id,
-                    err
-                );
-                self.audit.record(
+                let mut h = Sha256::new();
+                h.update(b"lease_use_deny:");
+                h.update(device.as_str().as_bytes());
+                h.update(b":id=");
+                hash_u64(&mut h, lease_id);
+                h.update(b":");
+                h.update(lease_error_debug_bytes(err));
+                let detail_hash = h.finalize();
+                self.audit.record_with_detail_hash(
                     now_secs,
                     app_id,
                     action,
                     AuditDecision::Deny,
-                    detail.as_bytes(),
+                    detail_hash,
                 );
                 Err(err)
             }
@@ -328,13 +496,16 @@ impl CollarEnforcer {
     pub fn revoke_lease(&mut self, app_id: u32, lease_id: u64, now_secs: u64) -> bool {
         if self.profiles.revoke_lease(lease_id) {
             self.total_revocations = self.total_revocations.saturating_add(1);
-            let detail = format!("lease_revoke:id={}", lease_id);
-            self.audit.record(
+            let mut h = Sha256::new();
+            h.update(b"lease_revoke:id=");
+            hash_u64(&mut h, lease_id);
+            let detail_hash = h.finalize();
+            self.audit.record_with_detail_hash(
                 now_secs,
                 app_id,
                 AuditAction::LeaseRevoke,
                 AuditDecision::Revoke,
-                detail.as_bytes(),
+                detail_hash,
             );
             true
         } else {
@@ -356,17 +527,18 @@ impl CollarEnforcer {
         let count = revoked.len();
         self.total_revocations = self.total_revocations.saturating_add(count as u64);
         for lease in revoked {
-            let detail = format!(
-                "lock_revoke:{}:id={}",
-                lease.device.as_str(),
-                lease.lease_id
-            );
-            self.audit.record(
+            let mut h = Sha256::new();
+            h.update(b"lock_revoke:");
+            h.update(lease.device.as_str().as_bytes());
+            h.update(b":id=");
+            hash_u64(&mut h, lease.lease_id);
+            let detail_hash = h.finalize();
+            self.audit.record_with_detail_hash(
                 now_secs,
                 lease.app_id,
                 AuditAction::LeaseRevoke,
                 AuditDecision::Revoke,
-                detail.as_bytes(),
+                detail_hash,
             );
         }
         count

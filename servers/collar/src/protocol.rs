@@ -36,14 +36,37 @@ pub struct ConsentCard {
 impl ConsentCard {
     /// Human-readable one-line prompt text for Silk Shell's consent card.
     pub fn prompt_text(&self) -> String {
-        alloc::format!(
-            "{} (run {}) requests {} on {} for {}s",
-            self.actor,
-            self.run,
-            self.right.label(),
-            self.target,
-            self.requested_ttl
-        )
+        let label = self.right.label();
+        let mut out = String::with_capacity(
+            self.actor.len() + label.len() + self.target.len() + 64,
+        );
+        out.push_str(&self.actor);
+        out.push_str(" (run ");
+        push_u64(&mut out, self.run);
+        out.push_str(") requests ");
+        out.push_str(label);
+        out.push_str(" on ");
+        out.push_str(&self.target);
+        out.push_str(" for ");
+        push_u64(&mut out, self.requested_ttl);
+        out.push('s');
+        out
+    }
+}
+
+fn push_u64(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
     }
 }
 
@@ -163,10 +186,15 @@ pub const fn decode_reply(word: u64) -> Option<ReplyStatus> {
         TAG_PENDING => Some(ReplyStatus::Pending {
             request_id: payload,
         }),
-        TAG_DENIED => match DenyReason::from_u8((payload & 0xFF) as u8) {
-            Some(reason) => Some(ReplyStatus::Denied { reason }),
-            None => None,
-        },
+        TAG_DENIED => {
+            if payload > 0xFF {
+                return None;
+            }
+            match DenyReason::from_u8(payload as u8) {
+                Some(reason) => Some(ReplyStatus::Denied { reason }),
+                None => None,
+            }
+        }
         TAG_OK => Some(ReplyStatus::Ok { count: payload }),
         _ => None,
     }
