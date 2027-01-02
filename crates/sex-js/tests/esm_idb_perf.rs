@@ -400,10 +400,46 @@ fn idb_nan_nested_array_keys_and_empty_key_ranges_never_panic() {
         Err(IdbError::InvalidKey)
     );
 
-    // Raw NaN keys still satisfy total-order Eq/Ord without panicking.
-    let nan_a = IdbKey::Number(f64::NAN);
-    let nan_b = IdbKey::Number(f64::NAN);
-    assert_eq!(nan_a.cmp(&nan_b), core::cmp::Ordering::Equal);
+    // Raw NaN keys (including mixed-sign & payload variants) satisfy strict total order.
+    let vals = [
+        -f64::NAN,
+        f64::NEG_INFINITY,
+        -0.0,
+        0.0,
+        f64::INFINITY,
+        f64::NAN,
+        f64::from_bits(0x7ff8_0000_0000_0001),
+        f64::from_bits(0xfff8_0000_0000_0002),
+    ];
+    let keys: Vec<IdbKey> = vals.iter().map(|&v| IdbKey::Number(v)).collect();
+    for a in &keys {
+        assert_eq!(a.cmp(a), core::cmp::Ordering::Equal);
+        for b in &keys {
+            assert_eq!(a.cmp(b), b.cmp(a).reverse());
+            assert_eq!(a == b, a.cmp(b) == core::cmp::Ordering::Equal);
+            for c in &keys {
+                if a.cmp(b) != core::cmp::Ordering::Greater
+                    && b.cmp(c) != core::cmp::Ordering::Greater
+                {
+                    assert_ne!(a.cmp(c), core::cmp::Ordering::Greater);
+                }
+                if a.cmp(b) == core::cmp::Ordering::Less
+                    && b.cmp(c) == core::cmp::Ordering::Less
+                {
+                    assert_eq!(a.cmp(c), core::cmp::Ordering::Less);
+                }
+            }
+        }
+    }
+    let mut sorted = keys.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted[0], IdbKey::Number(f64::NEG_INFINITY));
+    assert_eq!(sorted[1], IdbKey::Number(0.0));
+    assert_eq!(sorted[2], IdbKey::Number(0.0));
+    assert_eq!(sorted[3], IdbKey::Number(f64::INFINITY));
+    for tail in &sorted[4..] {
+        assert_eq!(tail.cmp(&IdbKey::Number(f64::NAN)), core::cmp::Ordering::Equal);
+    }
     assert_eq!(
         KeyRange::bound(IdbKey::Number(f64::NAN), IdbKey::int(1), false, false),
         Err(IdbError::InvalidKey)

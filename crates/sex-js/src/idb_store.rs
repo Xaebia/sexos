@@ -130,14 +130,16 @@ impl Ord for IdbKey {
             return rank_ord;
         }
         match (self, other) {
-            (Self::Number(a), Self::Number(b)) => {
-                if a.is_nan() && b.is_nan() {
-                    return Ordering::Equal;
+            (Self::Number(a), Self::Number(b)) => match (a.is_nan(), b.is_nan()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => {
+                    let na = if *a == 0.0 { 0.0 } else { *a };
+                    let nb = if *b == 0.0 { 0.0 } else { *b };
+                    na.total_cmp(&nb)
                 }
-                let na = if *a == 0.0 { 0.0 } else { *a };
-                let nb = if *b == 0.0 { 0.0 } else { *b };
-                na.total_cmp(&nb)
-            }
+            },
             (Self::String(a), Self::String(b)) => a.cmp(b),
             (Self::Binary(a), Self::Binary(b)) => a.cmp(b),
             (Self::Array(a), Self::Array(b)) => a.cmp(b),
