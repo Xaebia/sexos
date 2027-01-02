@@ -207,7 +207,7 @@ pub enum DirectScanoutTransition {
     Demoted(DirectScanoutStatus),
 }
 
-/// Bounding union of two non-empty rectangles.
+/// Bounding union of two non-empty rectangles (overflow-safe across full `i32`/`u32` range).
 #[inline]
 fn union_rect(a: RectI32, b: RectI32) -> RectI32 {
     if a.is_empty() {
@@ -216,35 +216,52 @@ fn union_rect(a: RectI32, b: RectI32) -> RectI32 {
     if b.is_empty() {
         return a;
     }
-    let x0 = if a.x < b.x { a.x } else { b.x };
-    let y0 = if a.y < b.y { a.y } else { b.y };
-    let r0 = a.right();
-    let r1 = b.right();
-    let x1 = if r0 > r1 { r0 } else { r1 };
-    let b0 = a.bottom();
-    let b1 = b.bottom();
-    let y1 = if b0 > b1 { b0 } else { b1 };
+    let ax0 = a.x as i64;
+    let ay0 = a.y as i64;
+    let ax1 = ax0 + (a.w as i64);
+    let ay1 = ay0 + (a.h as i64);
+    let bx0 = b.x as i64;
+    let by0 = b.y as i64;
+    let bx1 = bx0 + (b.w as i64);
+    let by1 = by0 + (b.h as i64);
+
+    let x0 = if ax0 < bx0 { ax0 } else { bx0 };
+    let y0 = if ay0 < by0 { ay0 } else { by0 };
+    let x1 = if ax1 > bx1 { ax1 } else { bx1 };
+    let y1 = if ay1 > by1 { ay1 } else { by1 };
+    let dw = (x1 - x0).min(u32::MAX as i64) as u32;
+    let dh = (y1 - y0).min(u32::MAX as i64) as u32;
     RectI32 {
-        x: x0,
-        y: y0,
-        w: (x1 - x0) as u32,
-        h: (y1 - y0) as u32,
+        x: x0 as i32,
+        y: y0 as i32,
+        w: dw,
+        h: dh,
     }
 }
 
 /// Returns `true` if `a` and `b` overlap or share a collinear flush edge
 /// (so coalescing them introduces zero wasted bounding area).
 #[inline]
-fn should_coalesce(a: RectI32, b: RectI32) -> bool {
-    if a.intersects(b) {
+fn should_coalesce_edges(
+    ax0: i64,
+    ay0: i64,
+    ax1: i64,
+    ay1: i64,
+    bx0: i64,
+    by0: i64,
+    bx1: i64,
+    by1: i64,
+) -> bool {
+    // Overlap test.
+    if ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1 {
         return true;
     }
     // Vertically adjacent with identical horizontal span.
-    if a.x == b.x && a.w == b.w && (a.bottom() == b.y || b.bottom() == a.y) {
+    if ax0 == bx0 && ax1 == bx1 && (ay1 == by0 || by1 == ay0) {
         return true;
     }
     // Horizontally adjacent with identical vertical span.
-    if a.y == b.y && a.h == b.h && (a.right() == b.x || b.right() == a.x) {
+    if ay0 == by0 && ay1 == by1 && (ax1 == bx0 || bx1 == ax0) {
         return true;
     }
     false
@@ -396,22 +413,44 @@ impl DirtyRectTracker {
     /// edge-adjacent rectangles transitively, and promotes to full damage if
     /// more than [`MAX_DIRTY_RECTS`] disjoint rectangles accumulate.
     pub fn add_rect(&mut self, rect: RectI32) {
-        if self.full_damage {
+        if self.full_damage || rect.is_empty() || self.bounds.is_empty() {
             return;
         }
-        let mut candidate = rect.intersect(self.bounds);
-        if candidate.is_empty() {
+        let bw = self.bounds.w as i64;
+        let bh = self.bounds.h as i64;
+        let mut cx0 = (rect.x as i64).max(0);
+        let mut cy0 = (rect.y as i64).max(0);
+        let mut cx1 = ((rect.x as i64) + (rect.w as i64)).min(bw);
+        let mut cy1 = ((rect.y as i64) + (rect.h as i64)).min(bh);
+        if cx1 <= cx0 || cy1 <= cy0 {
             return;
         }
-        if candidate.contains_rect(self.bounds) {
+        if cx0 == 0 && cy0 == 0 && cx1 == bw && cy1 == bh {
             self.mark_full_damage();
+            return;
+        }
+
+        let mut n = self.count as usize;
+        if n == 0 {
+            self.rects[0] = RectI32 {
+                x: cx0 as i32,
+                y: cy0 as i32,
+                w: (cx1 - cx0) as u32,
+                h: (cy1 - cy0) as u32,
+            };
+            self.count = 1;
             return;
         }
 
         // Fast check: already fully covered by an existing dirty rect.
         let mut i = 0usize;
-        while i < self.count as usize {
-            if self.rects[i].contains_rect(candidate) {
+        while i < n {
+            let e = self.rects[i];
+            let ex0 = e.x as i64;
+            let ey0 = e.y as i64;
+            let ex1 = ex0 + (e.w as i64);
+            let ey1 = ey0 + (e.h as i64);
+            if ex0 <= cx0 && ey0 <= cy0 && ex1 >= cx1 && ey1 >= cy1 {
                 return;
             }
             i += 1;
@@ -421,17 +460,31 @@ impl DirtyRectTracker {
         loop {
             let mut merged_any = false;
             let mut idx = 0usize;
-            while idx < self.count as usize {
+            while idx < n {
                 let existing = self.rects[idx];
-                if should_coalesce(candidate, existing) {
-                    candidate = union_rect(candidate, existing);
-                    // Swap-remove `idx` so no shifting allocation occurs.
-                    self.count -= 1;
-                    let last = self.count as usize;
-                    if idx < last {
-                        self.rects[idx] = self.rects[last];
+                let ex0 = existing.x as i64;
+                let ey0 = existing.y as i64;
+                let ex1 = ex0 + (existing.w as i64);
+                let ey1 = ey0 + (existing.h as i64);
+                if should_coalesce_edges(cx0, cy0, cx1, cy1, ex0, ey0, ex1, ey1) {
+                    if ex0 < cx0 {
+                        cx0 = ex0;
                     }
-                    self.rects[last] = RectI32::EMPTY;
+                    if ey0 < cy0 {
+                        cy0 = ey0;
+                    }
+                    if ex1 > cx1 {
+                        cx1 = ex1;
+                    }
+                    if ey1 > cy1 {
+                        cy1 = ey1;
+                    }
+                    // Swap-remove `idx` so no shifting allocation occurs.
+                    n -= 1;
+                    if idx < n {
+                        self.rects[idx] = self.rects[n];
+                    }
+                    self.rects[n] = RectI32::EMPTY;
                     self.coalesced_merges = self.coalesced_merges.saturating_add(1);
                     merged_any = true;
                 } else {
@@ -442,15 +495,21 @@ impl DirtyRectTracker {
                 break;
             }
         }
+        self.count = n as u8;
 
-        if candidate.contains_rect(self.bounds) {
+        if cx0 == 0 && cy0 == 0 && cx1 == bw && cy1 == bh {
             self.mark_full_damage();
             return;
         }
 
-        if (self.count as usize) < MAX_DIRTY_RECTS {
-            self.rects[self.count as usize] = candidate;
-            self.count += 1;
+        if n < MAX_DIRTY_RECTS {
+            self.rects[n] = RectI32 {
+                x: cx0 as i32,
+                y: cy0 as i32,
+                w: (cx1 - cx0) as u32,
+                h: (cy1 - cy0) as u32,
+            };
+            self.count = (n + 1) as u8;
         } else {
             // Overflow past MAX_DIRTY_RECTS: cleanly coalesce to full-surface damage.
             self.overflow_count = self.overflow_count.saturating_add(1);
