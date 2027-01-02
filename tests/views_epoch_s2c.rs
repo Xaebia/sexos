@@ -809,6 +809,53 @@ fn two_busy_threads_of_one_program_part_for_good() {
     assert_eq!(two_busy_threads(true), [1000, 1000]);
 }
 
+/// Which idle core takes the thread that waits on core 3, when each core looks in turn from
+/// `first` on. Eight physical cores of two threads (`c` and `c + 8`), desktop on 0, and a
+/// busy thread of the same program on 5, as in Doom on the x17.
+fn who_takes_the_waiting_thread(whole_core_first: bool, first: usize) -> usize {
+    let busy = |c: usize| [0, 3, 5].contains(&c);
+    let twin = |c: usize| (c + 8) % 16;
+    (0..14).map(|i| 2 + (first + i) % 14).filter(|&c| !busy(c))
+        .find(|&c| !(whole_core_first && busy(twin(c)) && (2..16).any(|o| !busy(o) && !busy(twin(o)))))
+        .unwrap()
+}
+
+#[test]
+fn a_waiting_thread_goes_to_a_physical_core_that_is_idle_as_a_whole() {
+    let shares = |rule| (0..14).filter(|&first| [8, 11, 13].contains(&who_takes_the_waiting_thread(rule, first))).count();
+    assert_eq!(shares(false), 3, "three of fourteen starts end beside a busy thread");
+    assert_eq!(shares(true), 0);
+    let sched = std::fs::read_to_string("kernel/src/scheduler.rs").unwrap();
+    assert!(sched.contains("else if self.twin_runs() && pair::whole_idle("), "the kernel follows this rule");
+}
+
+/// `scheduler_pair::beside` over the wakes of a helper thread on core 5: a game's thread keeps
+/// the twin busy `busy` wakes of ten. Returns the wake at which the helper gets another core.
+fn helper_parts_at(busy: u32, wakes: u32) -> Option<u32> {
+    let mut count = 0u32;
+    for n in 0..wakes {
+        if n * 7 % 10 >= busy { count = count.saturating_sub(1); continue; }
+        if count + 1 >= 32 { return Some(n + 1); }
+        count += 1;
+    }
+    None
+}
+
+#[test]
+fn a_thread_that_keeps_waking_beside_a_busy_one_gets_a_core_of_its_own() {
+    // Doom's helper wakes about 580 times a second: parted within a tenth of a second.
+    assert_eq!(helper_parts_at(10, 5800), Some(32));
+    assert!(helper_parts_at(9, 5800).unwrap() < 58);
+    // Beside a thread that runs less than half of the time nothing moves.
+    assert_eq!(helper_parts_at(4, 58_000), None);
+    let pair = std::fs::read_to_string("kernel/src/scheduler_pair.rs").unwrap();
+    assert!(pair.contains("pub const PART_AT: u32 = 32;"));
+    assert!(pair.contains("return (count.saturating_sub(1), false);"));
+    assert!(pair.contains("if count + 1 >= PART_AT { (0, true) } else { (count + 1, false) }"));
+    let sched = std::fs::read_to_string("kernel/src/scheduler.rs").unwrap();
+    assert!(sched.contains("if woken { pair::home_for_wake("), "every wake asks");
+}
+
 /// `Scheduler::take_queued` for the two normal queues: a service that computes goes back to
 /// `runqueue` at every tick. Returns the longest wait of the program beside it, in ticks.
 fn longest_wait(take_turns: bool) -> usize {

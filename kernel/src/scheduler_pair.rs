@@ -26,6 +26,24 @@ const LOGGED_MOVES: u64 = 32;
 /// many answers in a row came from it (low 24 bits).
 static STREAKS: [AtomicU32; crate::ipc::MAX_DOMAINS] = [const { AtomicU32::new(0) }; crate::ipc::MAX_DOMAINS];
 
+/// Per core: 0 = not looked up, 1 = alone, else 2 + the other thread of its physical core.
+static TWINS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+
+/// The core that is the other thread of `core`'s physical core. Asked once per core, when
+/// all are online: the APIC ids of two threads differ only below CPUID 0xB's first shift.
+pub fn twin(core: u32) -> Option<u32> {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    let slot = TWINS.get(core as usize)?;
+    if slot.load(Ordering::Relaxed) == 0 {
+        let level = __cpuid_count(0xB, 0);
+        let shift = if __cpuid(0).eax >= 0xB && level.ebx & 0xFFFF > 1 { level.eax & 31 } else { 0 };
+        let physical = |c: u32| crate::smp::local_apic_of(c).map(|id| id >> shift);
+        let other = (0..crate::smp::ONLINE.load(Ordering::Acquire)).find(|&c| c != core && shift != 0 && physical(c) == physical(core));
+        slot.store(other.map_or(1, |c| c + 2), Ordering::Relaxed);
+    }
+    slot.load(Ordering::Relaxed).checked_sub(2)
+}
+
 fn home_of(task: &Task) -> u32 {
     match task.home.load(Ordering::Acquire) { u32::MAX => crate::smp::home_core(task.context.pd_id), core => core }
 }
@@ -56,6 +74,42 @@ fn crowded(home: u32, to: u32) -> bool {
     let total: usize = (2..2 + spare).map(load).sum();
     let mine = load(home);
     mine * spare as usize > total && load(to) < mine
+}
+
+/// Per core: how much oftener a thread woke there beside a running twin than beside an
+/// idle one. At `PART_AT` the thread that wakes gets a physical core of its own.
+static BESIDE: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+pub const PART_AT: u32 = 32;
+
+/// Next `BESIDE` count after a wake, and whether the thread should part from the twin.
+pub fn beside(count: u32, twin_runs: bool) -> (u32, bool) {
+    if !twin_runs { return (count.saturating_sub(1), false); }
+    if count + 1 >= PART_AT { (0, true) } else { (count + 1, false) }
+}
+
+/// A program core whose physical core is idle as a whole, looked for from `from` on.
+pub fn whole_idle(from: u32) -> Option<u32> {
+    let spare = crate::smp::program_cores().min((SCHEDULERS.len() - 2) as u32);
+    (0..spare).map(|i| 2 + (from + i) % spare).find(|&c| {
+        let s = &SCHEDULERS[c as usize];
+        !s.runs_ready() && !s.twin_runs()
+    })
+}
+
+/// The home for `task`, which wakes and has `home`. A thread that sleeps and wakes beside a
+/// busy twin again and again slows both, and no idle core ever takes it: it never waits.
+pub fn home_for_wake(task: &Task, home: u32) -> u32 {
+    if home < 2 { return home; }
+    let Some(count) = BESIDE.get(home as usize) else { return home };
+    let (now, busy, pd) = (count.load(Ordering::Relaxed), SCHEDULERS[home as usize].twin_runs(), task.context.pd_id);
+    if (now == 0 && !busy) || !movable(pd, home) { return home; }
+    let (next, due) = beside(now, busy);
+    count.store(next, Ordering::Relaxed);
+    let Some(to) = due.then(|| whole_idle(home - 1)).flatten() else { return home };
+    task.home.store(to, Ordering::Release);
+    let n = MOVES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= LOGGED_MOVES { crate::serial_println!("[sched.pair.part] pd={} from={} to={} moves={}", pd, home, to, n); }
+    to
 }
 
 /// `task` is woken by an answer from the task running on this core.
