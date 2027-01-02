@@ -1793,7 +1793,15 @@ fn scan_json_string(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
         match bytes[i] {
             b'\\' => {
                 has_esc = true;
-                i += 2;
+                i += 1;
+                if i >= bytes.len() {
+                    return None;
+                }
+                // Advance over a complete UTF-8 codepoint after `\`.
+                i += 1;
+                while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                    i += 1;
+                }
             }
             b'"' => return Some((i + 1, has_esc)),
             _ => i += 1,
@@ -1868,7 +1876,11 @@ fn unescape_json_str(raw_inner: &str) -> String {
                     }
                 }
                 _ => {
-                    i += 2;
+                    let step = raw_inner[i + 1..]
+                        .chars()
+                        .next()
+                        .map_or(0, char::len_utf8);
+                    i += 1 + step;
                 }
             }
             start = i;

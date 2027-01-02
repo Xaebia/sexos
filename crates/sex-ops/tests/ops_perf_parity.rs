@@ -497,6 +497,14 @@ fn adversarial_c0_del_c1_ansi_json_and_sse_hardening() {
     let hostile_ansi = "\x1b[31mRed\x1b[0m \x1b]52;c;cHdu\x07\x1b]8;;http://evil\x1b\\link\x1b(B\x1b=\u{009b}32mC1\x7f\u{0085}\x00ok\n\t↔";
     assert_eq!(strip_ansi(hostile_ansi), "Red linkC1ok\n\t↔");
 
+    // Multi-byte UTF-8 right after ESC charset / CSI / OSC / C1 must never panic on char boundary.
+    assert_eq!(strip_ansi("\x1b(é"), "é");
+    assert_eq!(strip_ansi("\x1b)🚀ok"), "🚀ok");
+    assert_eq!(strip_ansi("\x1b("), "");
+    assert_eq!(strip_ansi("\x1bé"), "é");
+    assert_eq!(strip_ansi("\x1b[é"), "");
+    assert_eq!(strip_ansi("\u{009b}é"), "");
+
     // SSE frame injection via CR/LF in event kind must be neutralized.
     let ev = OpsEvent {
         id: 7,
@@ -578,6 +586,23 @@ fn adversarial_http_smuggling_auth_and_json_extract_param() {
     );
     assert_eq!(snap_resp.status, 200);
     assert_eq!(ws.snapshots.last().unwrap().reason, "upgrade \"v2\" \\ ok");
+
+    // Unknown backslash escape followed by multi-byte UTF-8 (in key or value) must never panic.
+    let utf8_esc_body = "{\"reason\":\"\\é\",\"\\🚀\":\"x\"}";
+    let utf8_snap = handle_http(
+        &mut ws,
+        &HttpRequest::new(HttpMethod::Post, "/api/v1/snapshots", utf8_esc_body),
+        1301,
+    );
+    assert_eq!(utf8_snap.status, 200);
+    let utf8_key_body = "{\"\\é\":\"ignored\",\"reason\":\"\\🚀ok\"}";
+    let utf8_snap2 = handle_http(
+        &mut ws,
+        &HttpRequest::new(HttpMethod::Post, "/api/v1/snapshots", utf8_key_body),
+        1302,
+    );
+    assert_eq!(utf8_snap2.status, 200);
+    assert_eq!(ws.snapshots.last().unwrap().reason, "ok");
 }
 
 #[test]
@@ -604,6 +629,19 @@ fn adversarial_toml_parser_and_tui_safety() {
             doc
         );
     }
+
+    // Explicit `binary = ""` must be preserved (NOT rewritten to `/programs/<a>`) and fail validate().
+    let empty_bin = ServerManifest::parse("[server]\nhostname = \"h\"\n[engine.a]\nbinary = \"\"\n")
+        .expect("parse should preserve explicit empty binary for validate()");
+    assert_eq!(empty_bin.engine("a").unwrap().binary, "");
+    let errs = empty_bin.validate().expect_err("empty binary must fail validate()");
+    assert!(errs.iter().any(|e| e.message.contains("empty binary path")));
+
+    // Omitted `binary` still gets default `/programs/<a>`.
+    let omitted_bin = ServerManifest::parse("[server]\nhostname = \"h\"\n[engine.a]\nenabled = true\n")
+        .expect("parse with omitted binary should succeed");
+    assert_eq!(omitted_bin.engine("a").unwrap().binary, "/programs/a");
+    assert_eq!(omitted_bin.validate(), Ok(()));
 
     // TUI status must not panic even if manifest has an extra engine not in runtimes/telemetry.
     let mut ws = OpsWorkspace::preset_zima(1000);

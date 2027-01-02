@@ -658,8 +658,12 @@ pub fn strip_ansi(input: &str) -> String {
                         }
                     }
                     b'(' | b')' | b'*' | b'+' => {
-                        // Charset designate: ESC ( X
-                        i = (i + 2).min(len);
+                        // Charset designate: ESC ( X (only consume ASCII designator 0x20..=0x7E
+                        // so `start` never lands inside a multi-byte UTF-8 character).
+                        i += 1;
+                        if i < len && (0x20..=0x7E).contains(&bytes[i]) {
+                            i += 1;
+                        }
                     }
                     0x30..=0x7E => {
                         // 2-byte ESC sequence (e.g., ESC =, ESC >, ESC 7, ESC 8, ESC M)

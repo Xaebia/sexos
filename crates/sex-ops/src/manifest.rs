@@ -826,6 +826,7 @@ impl ServerManifest {
         let mut denim = DenimConfig::default();
         let mut engines: Vec<EngineSpec> = Vec::with_capacity(8);
         let mut engine_names: Vec<&str> = Vec::with_capacity(8);
+        let mut has_explicit_binary: Vec<bool> = Vec::with_capacity(8);
         let mut engine_indices: Option<BTreeMap<&str, usize>> = None;
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -882,6 +883,7 @@ impl ServerManifest {
                         let default_pku = ((idx % 14) + 1) as u8;
                         engines.push(EngineSpec::new(name, String::new(), default_pku));
                         engine_names.push(name);
+                        has_explicit_binary.push(false);
                         if let Some(ref mut map) = engine_indices {
                             map.insert(name, idx);
                         } else if engines.len() >= 32 {
@@ -983,7 +985,10 @@ impl ServerManifest {
                     match key.as_ref() {
                         "description" => eng.description = parse_string(val, line_no)?,
                         "enabled" => eng.enabled = parse_bool(val, line_no)?,
-                        "binary" => eng.binary = parse_string(val, line_no)?,
+                        "binary" => {
+                            eng.binary = parse_string(val, line_no)?;
+                            has_explicit_binary[idx] = true;
+                        }
                         "pku_key" => {
                             let n = parse_u32(val, line_no)?;
                             if n > MAX_PKU_KEY as u32 {
@@ -1178,9 +1183,10 @@ impl ServerManifest {
             }
         }
 
-        // Fill default `/programs/<name>` binary path only for engines that omitted `binary`.
-        for eng in &mut engines {
-            if eng.binary.is_empty() {
+        // Fill default `/programs/<name>` binary path only for engines that omitted `binary`
+        // (preserve explicit `binary = ""` so `validate()` rejects it).
+        for (eng, explicit) in engines.iter_mut().zip(has_explicit_binary.iter().copied()) {
+            if !explicit {
                 eng.binary.reserve("/programs/".len() + eng.name.len());
                 eng.binary.push_str("/programs/");
                 eng.binary.push_str(&eng.name);
