@@ -40,10 +40,12 @@ impl LeasedRegs {
         // says where its registers start and how many there are.
         let (offset, length) = sex_pdx::device_window(slot).map_err(|_| Error::Denied)?;
         if offset.checked_add(length).is_none_or(|e| e > view.length) { return Err(Error::Denied); }
+        let base = view.virtual_address.checked_add(offset).ok_or(Error::Denied)?;
+        let len = usize::try_from(length).map_err(|_| Error::Denied)?;
         // SAFETY: the kernel mapped this view for this service and keeps it
         // mapped while the lease lasts; the window lies inside it (checked);
         // nothing else in the service opens it.
-        let mmio = unsafe { Mmio::new((view.virtual_address + offset) as *mut u8, length as usize) };
+        let mmio = unsafe { Mmio::new(base as *mut u8, len) };
         Ok(LeasedRegs { mmio, slot })
     }
     pub fn stray_accesses(&self) -> u32 { self.mmio.stray_accesses() }
@@ -64,9 +66,11 @@ impl Regs for LeasedRegs {
 pub fn dma_pool() -> Result<DmaPool<'static>, Error> {
     let info = sex_pdx::memory_region_info(sex_pdx::SLOT_DMA_REGION).map_err(|_| Error::Denied)?;
     let view = sex_pdx::memory_region_full_view(sex_pdx::SLOT_DMA_REGION, info.rights).map_err(|_| Error::Denied)?;
+    if view.virtual_address == 0 || view.length == 0 { return Err(Error::Denied); }
+    let len = usize::try_from(view.length).map_err(|_| Error::Denied)?;
     let bus = view.dma_address.ok_or(Error::Denied)?;
     // SAFETY: the pool is this service's for its whole life; call this once.
-    let s = unsafe { core::slice::from_raw_parts_mut(view.virtual_address as *mut u8, view.length as usize) };
+    let s = unsafe { core::slice::from_raw_parts_mut(view.virtual_address as *mut u8, len) };
     Ok(DmaPool::new(s, bus))
 }
 
@@ -89,18 +93,18 @@ impl LeaseIrq {
 }
 impl Irq for LeaseIrq {
     fn unmask(&mut self, vector: u8) -> Result<(), Error> {
-        if vector >= self.lease.vectors { return Err(Error::Denied); }
+        if vector >= self.lease.vectors || vector >= 64 { return Err(Error::Denied); }
         sex_pdx::device::irq_unmask(self.lease.slot, vector as u64).map_err(|_| Error::Denied)
     }
     fn mask(&mut self, vector: u8) -> Result<(), Error> {
-        if vector >= self.lease.vectors { return Err(Error::Denied); }
+        if vector >= self.lease.vectors || vector >= 64 { return Err(Error::Denied); }
         sex_pdx::device::irq_mask(self.lease.slot, vector as u64).map_err(|_| Error::Denied)
     }
     fn take(&mut self) -> u64 {
         let all = sex_pdx::device::irq_take();
         let mine = self.lease.bits();
         self.others |= all & !mine;
-        (all & mine) >> self.lease.first_bit
+        if self.lease.first_bit >= 64 { 0 } else { (all & mine) >> self.lease.first_bit }
     }
 }
 

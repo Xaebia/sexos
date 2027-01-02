@@ -2,6 +2,7 @@
 //! Bounded waiting. Every loop in a driver that waits on a device goes through
 //! here, so every wait ends: on the deadline, or after [`MAX_POLLS`] looks even
 //! if the clock never moves.
+#![forbid(unsafe_code)]
 
 use crate::error::Error;
 use crate::regs::{is_gone, Regs};

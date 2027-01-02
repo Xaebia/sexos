@@ -67,9 +67,10 @@ impl Mmio {
     pub fn is_empty(&self) -> bool { self.len == 0 }
     /// Accesses refused because they fell outside the window or were unaligned.
     pub fn stray_accesses(&self) -> u32 { self.stray }
+    #[inline]
     fn ok(&mut self, offset: u32, width: usize) -> bool {
         let o = offset as usize;
-        if o % width != 0 || o.checked_add(width).map_or(true, |e| e > self.len) {
+        if self.base.is_null() || (o & (width - 1)) != 0 || o.checked_add(width).is_none_or(|e| e > self.len) {
             self.stray = self.stray.saturating_add(1);
             return false;
         }

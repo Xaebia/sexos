@@ -97,7 +97,7 @@ impl Clock for MockClock {
         t
     }
     fn sleep_ms(&mut self, ms: u64) {
-        self.sleeps += 1;
+        self.sleeps = self.sleeps.saturating_add(1);
         self.now = self.now.saturating_add(ms);
         for d in &self.devices { for _ in 0..ms.clamp(1, 1000) { d.borrow_mut().step(); } }
     }
@@ -120,12 +120,12 @@ impl MockIrq {
 }
 impl Irq for MockIrq {
     fn unmask(&mut self, vector: u8) -> Result<(), Error> {
-        if vector >= self.vectors { return Err(Error::Denied); }
+        if vector >= self.vectors || vector >= 64 { return Err(Error::Denied); }
         self.unmasked |= 1 << vector;
         Ok(())
     }
     fn mask(&mut self, vector: u8) -> Result<(), Error> {
-        if vector >= self.vectors { return Err(Error::Denied); }
+        if vector >= self.vectors || vector >= 64 { return Err(Error::Denied); }
         self.unmasked &= !(1 << vector);
         Ok(())
     }
@@ -181,24 +181,57 @@ impl MockDma {
 pub struct BusPort { mem: Rc<Memory>, bus: u64, faults: Rc<Cell<u32>> }
 impl BusPort {
     fn at(&self, bus: u64, len: usize) -> Option<usize> {
-        let off = bus.checked_sub(self.bus)? as usize;
+        let off = usize::try_from(bus.checked_sub(self.bus)?).ok()?;
         (off.checked_add(len)? <= self.mem.len).then_some(off)
     }
     /// Device reads host memory; false (and a fault) outside the region.
     pub fn read(&self, bus: u64, out: &mut [u8]) -> bool {
-        let Some(off) = self.at(bus, out.len()) else { self.faults.set(self.faults.get() + 1); return false };
+        let Some(off) = self.at(bus, out.len()) else { self.faults.set(self.faults.get().saturating_add(1)); return false };
         // SAFETY: in bounds (checked); the memory is alive while the Rc is.
         unsafe { std::ptr::copy(self.mem.ptr.add(off), out.as_mut_ptr(), out.len()) }
         true
     }
     /// Device writes host memory; false (and a fault) outside the region.
     pub fn write(&self, bus: u64, data: &[u8]) -> bool {
-        let Some(off) = self.at(bus, data.len()) else { self.faults.set(self.faults.get() + 1); return false };
+        let Some(off) = self.at(bus, data.len()) else { self.faults.set(self.faults.get().saturating_add(1)); return false };
         // SAFETY: as above.
         unsafe { std::ptr::copy(data.as_ptr(), self.mem.ptr.add(off), data.len()) }
         true
     }
     pub fn faults(&self) -> u32 { self.faults.get() }
+}
+
+#[inline]
+fn has_tag_prefix(line: &str, tag: &str) -> bool {
+    let b = line.as_bytes();
+    let t = tag.as_bytes();
+    let tlen = t.len();
+    b.len() >= tlen + 2
+        && b[0] == b'['
+        && b[tlen + 1] == b']'
+        && (tlen == 0 || b[tlen] == t[tlen - 1])
+        && &b[1..1 + tlen] == t
+}
+
+/// Zero-alloc search for `" {key}="` inside `rest`, returning the slice right after `=`.
+#[inline]
+fn find_kv<'a>(rest: &'a str, key: &str) -> Option<&'a str> {
+    let rb = rest.as_bytes();
+    let kb = key.as_bytes();
+    let klen = kb.len();
+    let need = klen + 2; // ' ' + key + '='
+    if rb.len() < need {
+        return None;
+    }
+    let last = rb.len() - need;
+    let mut i = 0;
+    while i <= last {
+        if rb[i] == b' ' && rb[i + 1 + klen] == b'=' && &rb[i + 1..i + 1 + klen] == kb {
+            return Some(&rest[i + need..]);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Keeps record lines; `field("edu.ready", "id")` finds a value in them.
@@ -208,18 +241,22 @@ impl Lines {
     pub fn new() -> Self { Lines::default() }
     pub fn all(&self) -> Vec<String> { self.0.borrow().clone() }
     /// The first line with exactly this tag.
+    #[inline]
     pub fn find(&self, tag: &str) -> Option<String> {
-        let open = format!("[{tag}]");
-        self.0.borrow().iter().find(|l| l.starts_with(&open)).cloned()
+        self.0.borrow().iter().find(|l| has_tag_prefix(l, tag)).cloned()
     }
     /// A field of the first line with this tag (quotes removed).
+    #[inline]
     pub fn field(&self, tag: &str, key: &str) -> Option<String> {
-        let line = self.find(tag)?;
+        let borrow = self.0.borrow();
+        let line = borrow.iter().find(|l| has_tag_prefix(l, tag))?;
         let rest = &line[tag.len() + 2..];
-        let pat = format!(" {key}=");
-        let at = rest.find(&pat)? + pat.len();
-        let v = &rest[at..];
-        Some(if let Some(q) = v.strip_prefix('"') { q.split('"').next().unwrap_or("").to_string() } else { v.split(' ').next().unwrap_or("").to_string() })
+        let v = find_kv(rest, key)?;
+        Some(if let Some(q) = v.strip_prefix('"') {
+            q.split('"').next().unwrap_or("").to_string()
+        } else {
+            v.split(' ').next().unwrap_or("").to_string()
+        })
     }
 }
 impl Sink for Lines {

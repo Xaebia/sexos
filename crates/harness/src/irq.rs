@@ -3,6 +3,7 @@
 //! leased device raises one of its vectors, the kernel sets that vector's bit
 //! and wakes the service; the driver takes the bits when it next looks. A driver
 //! that never unmasks a vector simply polls.
+#![forbid(unsafe_code)]
 
 use crate::error::Error;
 use crate::wait::{wait_for, Clock};
