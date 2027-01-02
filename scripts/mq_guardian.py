@@ -27,7 +27,7 @@ Safety invariants:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -36,8 +36,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
-from typing import Any
+from typing import Any, Callable
 
 
 RETRY_MARKER_RE = re.compile(r"<!--\s*mq-guardian:retries=(\d+)\s*-->")
@@ -78,6 +79,34 @@ FAILING_CHECK_CONCLUSIONS: frozenset[str] = frozenset({
 ACTIVE_RUN_STATUSES: frozenset[str] = frozenset({"in_progress", "queued", "waiting"})
 DEFAULT_FLAKE_QUARANTINE_THRESHOLD: int = 3
 DEFAULT_FLAKE_WINDOW_HOURS: int = 24
+DEFAULT_GH_TIMEOUT_SECONDS: float = 45.0
+DEFAULT_GH_MAX_ATTEMPTS: int = 3
+DEFAULT_GH_RETRY_BACKOFF_SECONDS: float = 1.5
+DEFAULT_MAX_UNKNOWN_REFRESHES: int = 10
+DEFAULT_MAX_PR_FILE_PAGES: int = 5
+DEFAULT_MAX_PR_CONTEXT_PAGES: int = 10
+DEFAULT_MAX_OPEN_PR_PAGES: int = 40
+DEFAULT_MAX_MQ_JOB_FETCHES: int = 25
+
+TRANSIENT_GH_ERROR_MARKERS: tuple[str, ...] = (
+    "http 502",
+    "http 503",
+    "http 504",
+    "http 429",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "secondary rate limit",
+    "rate limit exceeded",
+    "timed out",
+    "timeout",
+    "connection reset",
+    "unexpected eof",
+    "something went wrong while executing your query",
+)
 
 
 @dataclass(frozen=True)
@@ -141,6 +170,8 @@ class QueueEntry:
     state: str
     pull_request: PullRequest
     head_commit_oid: str = ""
+    enqueued_at: str = ""
+    head_commit_rollup_state: str | None = None
 
 
 @dataclass(frozen=True)
@@ -151,6 +182,7 @@ class GuardianConfig:
     excluded_labels: frozenset[str] = DEFAULT_EXCLUDED_LABELS
     flake_quarantine_threshold: int = DEFAULT_FLAKE_QUARANTINE_THRESHOLD
     flake_window_hours: int = DEFAULT_FLAKE_WINDOW_HOURS
+    max_unknown_refreshes: int = DEFAULT_MAX_UNKNOWN_REFRESHES
 
 
 @dataclass(frozen=True)
@@ -193,6 +225,7 @@ class GuardianAction:
     arm_auto_merge: bool = False
     target_base: str = "master"
     run_id: int = 0
+    skip_comment: bool = False
 
 
 @dataclass(frozen=True)
@@ -273,7 +306,7 @@ def latest_queue_eviction(events: tuple[TimelineEvent, ...] | list[TimelineEvent
     last = mq_events[-1]
     if last.typename != "RemovedFromMergeQueueEvent":
         return None
-    if last.reason.strip().lower() == "manual":
+    if last.reason.strip().lower() in ("manual", "merged"):
         return None
     return last
 
@@ -323,17 +356,75 @@ def _parse_iso_utc(raw: str) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def parse_check_contexts(
-    commit_node: dict[str, Any],
+def _parse_json_output(raw: str, context: str) -> Any:
+    """Parse JSON command output with clear diagnostic errors on truncation/HTML."""
+    if not raw or not raw.strip():
+        raise RuntimeError(f"Empty JSON output from {context}")
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        snippet = " ".join(raw.strip().splitlines())[:200]
+        raise RuntimeError(f"Invalid JSON from {context}: {exc} (body={snippet!r})") from exc
+
+
+def _coerce_int(value: Any, default: int = 0) -> int:
+    """Coerce an integer value safely, rejecting booleans and malformed strings."""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _is_transient_gh_error(message: str) -> bool:
+    """Return True for transient GitHub HTTP/network errors safe to retry."""
+    lower = message.lower()
+    if (
+        "resource not accessible by integration" in lower
+        or "http 401" in lower
+        or "http 404" in lower
+        or "could not resolve to" in lower
+    ):
+        return False
+    return any(marker in lower for marker in TRANSIENT_GH_ERROR_MARKERS)
+
+
+def _md_cell(text: str) -> str:
+    """Escape pipes and collapse newlines so Markdown table rows never break."""
+    return " ".join(text.replace("|", "\\|").splitlines())
+
+
+def _sanitize_html_comment(text: str) -> str:
+    """Collapse newlines and neutralize HTML comment markers."""
+    collapsed = " ".join(text.splitlines())
+    return collapsed.replace("-->", "-\\->").replace("--!>", "-\\-!>").replace("<!--", "<\\!--")
+
+
+def _is_auth_or_rate_limit_error(message: str) -> bool:
+    """Return True when a GitHub API failure is an auth/permission or rate-limit block."""
+    lower = message.lower()
+    return any(
+        marker in lower
+        for marker in (
+            "http 403",
+            "http 429",
+            "resource not accessible by integration",
+            "rate limit exceeded",
+            "secondary rate limit",
+        )
+    )
+
+
+def parse_check_context_nodes(
+    context_nodes: list[dict[str, Any]] | tuple[dict[str, Any], ...],
     pr_number: int,
     head_oid: str,
     pr_branch: str,
 ) -> tuple[CheckRunFailure, ...]:
-    """Extract failing CI gate contexts from a GraphQL commit statusCheckRollup node."""
-    rollup = (commit_node or {}).get("statusCheckRollup") or {}
-    contexts = (rollup.get("contexts") or {}).get("nodes") or []
+    """Extract failing CI gate contexts from GraphQL statusCheckRollup context nodes."""
     failures: list[CheckRunFailure] = []
-    for ctx in contexts:
+    for ctx in context_nodes:
         if not isinstance(ctx, dict):
             continue
         typename = ctx.get("__typename", "")
@@ -366,6 +457,18 @@ def parse_check_contexts(
                     source="pr_head",
                 ))
     return tuple(failures)
+
+
+def parse_check_contexts(
+    commit_node: dict[str, Any],
+    pr_number: int,
+    head_oid: str,
+    pr_branch: str,
+) -> tuple[CheckRunFailure, ...]:
+    """Extract failing CI gate contexts from a GraphQL commit statusCheckRollup node."""
+    rollup = (commit_node or {}).get("statusCheckRollup") or {}
+    contexts = (rollup.get("contexts") or {}).get("nodes") or []
+    return parse_check_context_nodes(contexts, pr_number, head_oid, pr_branch)
 
 
 def _count_unrelated_pr_lineages(prs: list[PullRequest]) -> int:
@@ -459,8 +562,7 @@ def collect_gate_failures(
         concl = run.conclusion.strip().upper()
         if concl not in FAILING_CHECK_CONCLUSIONS:
             continue
-        gate_names = list(run.failed_jobs) if run.failed_jobs else ([run.name] if run.name else [])
-        for gate_name in gate_names:
+        for gate_name in run.failed_jobs:
             add(CheckRunFailure(
                 gate_name=gate_name,
                 conclusion=concl,
@@ -487,20 +589,29 @@ def load_flake_history(
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
+    if not isinstance(payload, dict):
+        return []
+    items = payload.get("failures")
+    if not isinstance(items, list):
+        return []
     cutoff = (now or _utc_now()) - timedelta(hours=max(1, window_hours))
-    items = payload.get("failures", []) if isinstance(payload, dict) else []
     loaded: list[CheckRunFailure] = []
     for raw in items:
         if not isinstance(raw, dict):
             continue
-        completed_at = str(raw.get("completed_at") or "")
+        gate_name = str(raw.get("gate_name") or "").strip()
+        if not gate_name:
+            continue
+        completed_at = raw.get("completed_at")
+        if not isinstance(completed_at, str) or not completed_at.strip():
+            continue
         ts = _parse_iso_utc(completed_at)
-        if ts is not None and ts < cutoff:
+        if ts is None or ts < cutoff:
             continue
         loaded.append(CheckRunFailure(
-            gate_name=str(raw.get("gate_name") or ""),
+            gate_name=gate_name,
             conclusion=str(raw.get("conclusion") or ""),
-            pr_number=int(raw.get("pr_number") or 0),
+            pr_number=_coerce_int(raw.get("pr_number"), 0),
             head_oid=str(raw.get("head_oid") or ""),
             pr_branch=str(raw.get("pr_branch") or ""),
             details_url=str(raw.get("details_url") or ""),
@@ -521,8 +632,10 @@ def save_flake_history(
     cutoff = ref_now - timedelta(hours=max(1, window_hours))
     kept: list[dict[str, Any]] = []
     for item in failures:
+        if not item.completed_at or not item.completed_at.strip():
+            continue
         ts = _parse_iso_utc(item.completed_at)
-        if ts is not None and ts < cutoff:
+        if ts is None or ts < cutoff:
             continue
         kept.append({
             "gate_name": item.gate_name,
@@ -531,7 +644,7 @@ def save_flake_history(
             "head_oid": item.head_oid,
             "pr_branch": item.pr_branch,
             "details_url": item.details_url,
-            "completed_at": item.completed_at or _format_iso_utc(ref_now),
+            "completed_at": item.completed_at,
             "source": item.source,
         })
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -541,7 +654,24 @@ def save_flake_history(
         "window_hours": window_hours,
         "failures": kept,
     }
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    tmp_name = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_name = fh.name
+            fh.write(encoded)
+        os.replace(tmp_name, path)
+    except Exception:
+        if tmp_name and os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
 
 
 def analyze_flake_telemetry(
@@ -706,7 +836,7 @@ def render_flake_report_markdown(report: FlakeTelemetryReport) -> str:
     ]
 
     if report.quarantined_gates:
-        names = ",".join(r.gate_name for r in report.quarantined_gates)
+        names = ",".join(_sanitize_html_comment(r.gate_name) for r in report.quarantined_gates)
         lines.extend([
             f"<!-- mq-guardian:p0-flakes={names} -->",
             "#### P0 Quarantine Alerts",
@@ -715,12 +845,13 @@ def render_flake_report_markdown(report: FlakeTelemetryReport) -> str:
             "|------|----------|---------------|----------------|--------------|-------------|---------------------------|",
         ])
         for rec in report.quarantined_gates:
-            gate_safe = rec.gate_name.replace("|", "\\|")
-            prs_cell = ", ".join(f"`#{n}`" for n in rec.affected_prs) or "-"
-            concl_cell = ", ".join(rec.conclusions) or "-"
-            reason_safe = rec.quarantine_reason.replace("|", "\\|")
+            gate_safe = _md_cell(rec.gate_name)
+            sev_safe = _md_cell(rec.severity)
+            prs_cell = _md_cell(", ".join(f"`#{n}`" for n in rec.affected_prs) or "-")
+            concl_cell = _md_cell(", ".join(rec.conclusions) or "-")
+            reason_safe = _md_cell(rec.quarantine_reason)
             lines.append(
-                f"| `{gate_safe}` | **{rec.severity}** | {rec.unrelated_pr_count} | "
+                f"| `{gate_safe}` | **{sev_safe}** | {rec.unrelated_pr_count} | "
                 f"{rec.failure_count} | {prs_cell} | {concl_cell} | {reason_safe} |"
             )
         lines.append("")
@@ -733,11 +864,12 @@ def render_flake_report_markdown(report: FlakeTelemetryReport) -> str:
             "|------|----------|------------|---------------|---------------|--------------|",
         ])
         for rec in report.gates:
-            gate_safe = rec.gate_name.replace("|", "\\|")
-            prs_cell = ", ".join(f"`#{n}`" for n in rec.affected_prs) or "-"
+            gate_safe = _md_cell(rec.gate_name)
+            sev_safe = _md_cell(rec.severity)
+            prs_cell = _md_cell(", ".join(f"`#{n}`" for n in rec.affected_prs) or "-")
             q_cell = "YES (P0)" if rec.quarantine_recommended else "no"
             lines.append(
-                f"| `{gate_safe}` | `{rec.severity}` | {q_cell} | {rec.unrelated_pr_count} | "
+                f"| `{gate_safe}` | `{sev_safe}` | {q_cell} | {rec.unrelated_pr_count} | "
                 f"{rec.failure_count} ({rec.merge_group_failure_count}) | {prs_cell} |"
             )
         lines.append("")
@@ -748,6 +880,179 @@ def render_flake_report_markdown(report: FlakeTelemetryReport) -> str:
         ])
 
     return "\n".join(lines)
+
+
+def is_confirmed_poison_entry(
+    entry: QueueEntry,
+    *,
+    upstream_unhealthy: bool = False,
+) -> tuple[bool, str]:
+    """Verify an UNMERGEABLE queue entry is genuinely broken before dequeuing.
+
+    GitHub temporarily marks innocent PRs UNMERGEABLE while rebuilding batches
+    or when an entry ahead conflicts/fails. Never dequeue on entry.state alone.
+    """
+    pr = entry.pull_request
+    if not pr.id or not pr.head_oid:
+        return False, "missing PR node ID or head SHA"
+
+    dirty = is_dirty_or_conflicting(pr)
+    pr_head_failing = bool(pr.rollup_state and pr.rollup_state.upper() in FAILING_ROLLUP_STATES)
+    mq_commit_failing = (entry.head_commit_rollup_state or "").strip().upper() == "FAILURE"
+
+    if pr.merge_state_status == "UNKNOWN" and pr.mergeable == "UNKNOWN" and not (
+        pr_head_failing or mq_commit_failing
+    ):
+        return False, "mergeability UNKNOWN (refusing blind dequeue)"
+
+    if upstream_unhealthy and not (dirty or pr_head_failing):
+        return False, "upstream queue entry is UNMERGEABLE/failing; wait for queue rebuild"
+
+    if dirty or pr_head_failing or mq_commit_failing:
+        return True, ""
+
+    return (
+        False,
+        "transiently UNMERGEABLE in queue without PR conflict or failing checks "
+        f"(mergeable={pr.mergeable}, state={pr.merge_state_status}, "
+        f"rollup={pr.rollup_state}, mq_rollup={entry.head_commit_rollup_state})",
+    )
+
+
+def enrich_queue_from_open_prs(
+    queue_entries: list[QueueEntry],
+    open_prs: list[PullRequest],
+) -> list[QueueEntry]:
+    """Merge richer open-PR metadata (rollup, comments, timeline, files) into queue entries."""
+    by_number = {pr.number: pr for pr in open_prs}
+    enriched: list[QueueEntry] = []
+    for entry in queue_entries:
+        pr = entry.pull_request
+        full = by_number.get(pr.number)
+        if full is None:
+            enriched.append(entry)
+            continue
+        merged_pr = replace(
+            pr,
+            rollup_state=pr.rollup_state or full.rollup_state,
+            comments=pr.comments or full.comments,
+            timeline_events=pr.timeline_events or full.timeline_events,
+            failed_checks=pr.failed_checks or full.failed_checks,
+            changed_files=pr.changed_files or full.changed_files,
+            auto_merge_enabled=pr.auto_merge_enabled or full.auto_merge_enabled,
+            mergeable=pr.mergeable if pr.mergeable != "UNKNOWN" else full.mergeable,
+            merge_state_status=(
+                pr.merge_state_status if pr.merge_state_status != "UNKNOWN" else full.merge_state_status
+            ),
+        )
+        enriched.append(replace(entry, pull_request=merged_pr))
+    return enriched
+
+
+def resolve_unknown_prs(
+    client: Any,
+    queue_entries: list[QueueEntry],
+    open_prs: list[PullRequest],
+    config: GuardianConfig,
+) -> tuple[list[QueueEntry], list[PullRequest]]:
+    """Single-PR refresh for UNMERGEABLE queue entries and evicted PRs with UNKNOWN state.
+
+    Capped at ``config.max_unknown_refreshes`` to keep GraphQL API usage bounded.
+    """
+    budget = max(0, config.max_unknown_refreshes)
+    if budget == 0:
+        return queue_entries, open_prs
+
+    targets: list[int] = []
+    seen: set[int] = set()
+
+    for entry in sorted(queue_entries, key=lambda e: e.position):
+        if len(targets) >= budget:
+            break
+        if entry.state != "UNMERGEABLE":
+            continue
+        pr = entry.pull_request
+        if pr.is_draft or has_excluded_label(pr.labels, config.excluded_labels) is not None:
+            continue
+        if pr.merge_state_status != "UNKNOWN" and pr.mergeable != "UNKNOWN":
+            continue
+        if pr.number not in seen:
+            seen.add(pr.number)
+            targets.append(pr.number)
+
+    evicted_candidates: list[tuple[str, PullRequest]] = []
+    for pr in open_prs:
+        if pr.base_ref_name != config.base_branch or pr.in_merge_queue:
+            continue
+        if pr.is_draft or has_excluded_label(pr.labels, config.excluded_labels) is not None:
+            continue
+        if pr.merge_state_status != "UNKNOWN" and pr.mergeable != "UNKNOWN":
+            continue
+        if pr.rollup_state and pr.rollup_state.upper() in FAILING_ROLLUP_STATES:
+            continue
+        if has_dequeued_sha_marker(pr.comments, pr.head_oid):
+            continue
+        if parse_retry_count(pr.comments) >= config.max_retries:
+            continue
+        eviction = latest_queue_eviction(pr.timeline_events)
+        if eviction is None:
+            continue
+        evicted_candidates.append((eviction.created_at, pr))
+
+    evicted_candidates.sort(key=lambda pair: (pair[0], pair[1].number), reverse=True)
+    for _created_at, pr in evicted_candidates:
+        if len(targets) >= budget:
+            break
+        if pr.number not in seen:
+            seen.add(pr.number)
+            targets.append(pr.number)
+
+    if not targets:
+        return queue_entries, open_prs
+
+    refreshed_by_num: dict[int, dict[str, Any]] = {}
+    for pr_number in targets:
+        try:
+            refreshed = client.refresh_pr_merge_state(pr_number)
+        except RuntimeError:
+            refreshed = None
+        if isinstance(refreshed, dict):
+            refreshed_by_num[pr_number] = refreshed
+
+    if not refreshed_by_num:
+        return queue_entries, open_prs
+
+    def _apply_refresh(pr: PullRequest) -> PullRequest:
+        data = refreshed_by_num.get(pr.number)
+        if not data:
+            return pr
+        refreshed_oid = data.get("head_oid") or ""
+        new_head_oid = refreshed_oid or pr.head_oid
+        sha_changed = bool(refreshed_oid and pr.head_oid and refreshed_oid.lower() != pr.head_oid.lower())
+        if sha_changed:
+            new_rollup_state = data.get("rollup_state")
+            new_failed_checks: tuple[CheckRunFailure, ...] = ()
+        else:
+            new_rollup_state = (
+                data.get("rollup_state")
+                if data.get("rollup_state") is not None
+                else pr.rollup_state
+            )
+            new_failed_checks = pr.failed_checks
+        return replace(
+            pr,
+            is_draft=bool(data.get("is_draft", pr.is_draft)),
+            mergeable=data.get("mergeable") or pr.mergeable,
+            merge_state_status=data.get("merge_state_status") or pr.merge_state_status,
+            rollup_state=new_rollup_state,
+            head_oid=new_head_oid,
+            in_merge_queue=bool(data.get("in_merge_queue", pr.in_merge_queue)),
+            failed_checks=new_failed_checks,
+        )
+
+    new_open_prs = [_apply_refresh(pr) for pr in open_prs]
+    new_queue = [replace(entry, pull_request=_apply_refresh(entry.pull_request)) for entry in queue_entries]
+    return new_queue, new_open_prs
 
 
 def plan_actions(
@@ -774,20 +1079,39 @@ def plan_actions(
 
     sorted_queue = sorted(queue_entries, key=lambda e: e.position)
     dequeued_pr_numbers: set[int] = set()
+    upstream_unhealthy = False
 
     # ------------------------------------------------------------------
     # Rule 1: Dequeue [UNMERGEABLE] poison entries from the merge queue
     # ------------------------------------------------------------------
     for idx, entry in enumerate(sorted_queue):
+        pr = entry.pull_request
+        entry_unhealthy = (
+            entry.state == "UNMERGEABLE"
+            or is_dirty_or_conflicting(pr)
+            or bool(pr.rollup_state and pr.rollup_state.upper() in FAILING_ROLLUP_STATES)
+            or (entry.head_commit_rollup_state or "").strip().upper() in FAILING_ROLLUP_STATES
+        )
+        was_upstream_unhealthy = upstream_unhealthy
+        if entry_unhealthy:
+            upstream_unhealthy = True
+
         if entry.state != "UNMERGEABLE":
             continue
-        pr = entry.pull_request
         if pr.is_draft:
             plan.skipped.append(SkippedItem(pr.number, "poison", "draft PR"))
             continue
         excl = has_excluded_label(pr.labels, config.excluded_labels)
         if excl is not None:
             plan.skipped.append(SkippedItem(pr.number, "poison", f"excluded label `{excl}`"))
+            continue
+
+        confirmed, skip_reason = is_confirmed_poison_entry(
+            entry,
+            upstream_unhealthy=was_upstream_unhealthy,
+        )
+        if not confirmed:
+            plan.skipped.append(SkippedItem(pr.number, "poison", skip_reason))
             continue
 
         behind_healthy = sum(
@@ -810,6 +1134,7 @@ def plan_actions(
             reason=reason,
             head_oid=pr.head_oid,
             target_base=config.base_branch,
+            skip_comment=has_dequeued_sha_marker(pr.comments, pr.head_oid),
         ))
         dequeued_pr_numbers.add(pr.number)
 
@@ -982,7 +1307,11 @@ query($owner: String!, $name: String!, $branch: String!) {
           id
           position
           state
-          headCommit { oid }
+          enqueuedAt
+          headCommit {
+            oid
+            statusCheckRollup { state }
+          }
           pullRequest {
             id
             number
@@ -994,6 +1323,13 @@ query($owner: String!, $name: String!, $branch: String!) {
             mergeable
             mergeStateStatus
             labels(first: 20) { nodes { name } }
+            commits(last: 1) {
+              nodes {
+                commit {
+                  statusCheckRollup { state }
+                }
+              }
+            }
           }
         }
       }
@@ -1005,7 +1341,7 @@ query($owner: String!, $name: String!, $branch: String!) {
 OPEN_PRS_QUERY = """
 query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, first: 50, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    pullRequests(states: OPEN, first: 25, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
         id
@@ -1020,14 +1356,19 @@ query($owner: String!, $name: String!, $cursor: String) {
         autoMergeRequest { mergeMethod }
         mergeQueueEntry { id }
         labels(first: 20) { nodes { name } }
-        comments(last: 20) { nodes { body } }
+        comments(last: 50) { nodes { body } }
+        files(first: 100) {
+          pageInfo { hasNextPage endCursor }
+          nodes { path }
+        }
         commits(last: 1) {
           nodes {
             commit {
               oid
               statusCheckRollup {
                 state
-                contexts(first: 50) {
+                contexts(first: 100) {
+                  pageInfo { hasNextPage endCursor }
                   nodes {
                     __typename
                     ... on CheckRun {
@@ -1068,6 +1409,78 @@ query($owner: String!, $name: String!, $cursor: String) {
 }
 """
 
+PR_FILES_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      files(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { path }
+      }
+    }
+  }
+}
+"""
+
+PR_CHECK_CONTEXTS_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            statusCheckRollup {
+              contexts(first: 100, after: $cursor) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    name
+                    conclusion
+                    status
+                    detailsUrl
+                    completedAt
+                  }
+                  ... on StatusContext {
+                    context
+                    state
+                    targetUrl
+                    createdAt
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+SINGLE_PR_MERGE_STATE_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      id
+      isDraft
+      mergeable
+      mergeStateStatus
+      headRefOid
+      mergeQueueEntry { id }
+      commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup { state }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
 DEQUEUE_MUTATION = """
 mutation($prId: ID!) {
   dequeuePullRequest(input: {id: $prId}) {
@@ -1086,98 +1499,289 @@ mutation($prId: ID!, $expectedHeadOid: GitObjectID!) {
 
 
 class GitHubClient:
-    """Thin wrapper around the `gh` CLI."""
+    """Thin wrapper around the `gh` CLI with timeouts, pagination, and transient retries."""
 
-    def __init__(self, repo: str) -> None:
+    def __init__(
+        self,
+        repo: str,
+        *,
+        timeout: float = DEFAULT_GH_TIMEOUT_SECONDS,
+        max_attempts: int = DEFAULT_GH_MAX_ATTEMPTS,
+        retry_backoff: float = DEFAULT_GH_RETRY_BACKOFF_SECONDS,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         if "/" not in repo:
             raise ValueError(f"Expected OWNER/NAME for --repo, got: {repo!r}")
         self.repo = repo
         self.owner, self.name = repo.split("/", 1)
+        self.timeout = max(1.0, timeout)
+        self.max_attempts = max(1, max_attempts)
+        self.retry_backoff = max(0.0, retry_backoff)
+        self.sleep_fn = sleep_fn
 
-    def _run_gh(self, args: list[str]) -> str:
+    def _run_gh(self, args: list[str], *, retry: bool = False) -> str:
         cmd = ["gh", *args]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout).strip()
-            raise RuntimeError(f"Command {' '.join(cmd)} failed (exit {proc.returncode}): {err}")
-        return proc.stdout
+        attempts = self.max_attempts if retry else 1
+        last_err = ""
+        for attempt in range(attempts):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=self.timeout,
+                )
+            except subprocess.TimeoutExpired as exc:
+                last_err = f"Command {' '.join(cmd)} timed out after {self.timeout:.1f}s"
+                if attempt + 1 < attempts:
+                    self.sleep_fn(self.retry_backoff * (2 ** attempt))
+                    continue
+                raise RuntimeError(last_err) from exc
 
-    def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+            if proc.returncode == 0:
+                return proc.stdout
+
+            err = (proc.stderr or proc.stdout).strip()
+            last_err = f"Command {' '.join(cmd)} failed (exit {proc.returncode}): {err}"
+            if attempt + 1 < attempts and _is_transient_gh_error(err):
+                self.sleep_fn(self.retry_backoff * (2 ** attempt))
+                continue
+            raise RuntimeError(last_err)
+
+        raise RuntimeError(last_err)
+
+    def graphql(
+        self,
+        query: str,
+        variables: dict[str, Any],
+        *,
+        retry: bool = True,
+    ) -> dict[str, Any]:
         args = ["api", "graphql", "-f", f"query={query}"]
         for key, val in variables.items():
             if val is None:
                 continue
-            args.extend(["-f", f"{key}={val}"])
-        raw = self._run_gh(args)
-        payload = json.loads(raw)
-        if payload.get("errors"):
-            raise RuntimeError(f"GraphQL errors: {payload['errors']}")
-        return payload["data"]
+            if isinstance(val, bool):
+                args.extend(["-F", f"{key}={'true' if val else 'false'}"])
+            elif isinstance(val, int):
+                args.extend(["-F", f"{key}={val}"])
+            else:
+                args.extend(["-f", f"{key}={val}"])
+
+        attempts = self.max_attempts if retry else 1
+        for attempt in range(attempts):
+            try:
+                raw = self._run_gh(args, retry=False)
+            except RuntimeError as exc:
+                if attempt + 1 < attempts and _is_transient_gh_error(str(exc)):
+                    self.sleep_fn(self.retry_backoff * (2 ** attempt))
+                    continue
+                raise
+            payload = _parse_json_output(raw, "gh api graphql")
+            if not isinstance(payload, dict):
+                raise RuntimeError(f"Expected JSON object from gh api graphql, got {type(payload).__name__}")
+            errors = payload.get("errors")
+            if errors:
+                err_text = json.dumps(errors)
+                if attempt + 1 < attempts and _is_transient_gh_error(err_text):
+                    self.sleep_fn(self.retry_backoff * (2 ** attempt))
+                    continue
+                raise RuntimeError(f"GraphQL errors: {errors}")
+            data = payload.get("data")
+            if not isinstance(data, dict):
+                raise RuntimeError("Missing 'data' object in gh api graphql response")
+            return data
+        raise RuntimeError("Unreachable GraphQL retry loop termination")
+
+    def rest_get_json(self, path: str) -> Any:
+        raw = self._run_gh(["api", path], retry=True)
+        return _parse_json_output(raw, f"gh api {path}")
 
     def fetch_merge_queue(self, branch: str) -> list[QueueEntry]:
         data = self.graphql(
             MERGE_QUEUE_QUERY,
             {"owner": self.owner, "name": self.name, "branch": branch},
         )
-        mq = data["repository"].get("mergeQueue")
+        repo_data = data.get("repository") or {}
+        mq = repo_data.get("mergeQueue")
         if not mq:
             return []
         entries: list[QueueEntry] = []
-        for node in mq["entries"]["nodes"]:
-            pr_node = node.get("pullRequest")
-            if not pr_node:
+        nodes = (mq.get("entries") or {}).get("nodes") or []
+        for node in nodes:
+            if not isinstance(node, dict):
                 continue
+            pr_node = node.get("pullRequest")
+            if not isinstance(pr_node, dict):
+                continue
+            pr_rollup_state: str | None = None
+            pr_commits = (pr_node.get("commits") or {}).get("nodes") or []
+            if pr_commits and isinstance(pr_commits[0], dict):
+                pr_commit_obj = pr_commits[0].get("commit") or {}
+                pr_rollup = pr_commit_obj.get("statusCheckRollup") or {}
+                if pr_rollup:
+                    pr_rollup_state = pr_rollup.get("state")
+
+            labels = tuple(
+                lbl["name"]
+                for lbl in ((pr_node.get("labels") or {}).get("nodes") or [])
+                if isinstance(lbl, dict) and lbl.get("name")
+            )
             pr = PullRequest(
                 id=pr_node["id"],
-                number=pr_node["number"],
-                title=pr_node["title"],
-                is_draft=bool(pr_node["isDraft"]),
-                base_ref_name=pr_node["baseRefName"],
-                head_ref_name=pr_node["headRefName"],
+                number=int(pr_node["number"]),
+                title=pr_node.get("title") or "",
+                is_draft=bool(pr_node.get("isDraft")),
+                base_ref_name=pr_node.get("baseRefName") or "",
+                head_ref_name=pr_node.get("headRefName") or "",
                 head_oid=pr_node.get("headRefOid") or "",
                 mergeable=pr_node.get("mergeable") or "UNKNOWN",
                 merge_state_status=pr_node.get("mergeStateStatus") or "UNKNOWN",
+                rollup_state=pr_rollup_state,
                 in_merge_queue=True,
-                labels=tuple(l["name"] for l in pr_node.get("labels", {}).get("nodes", [])),
+                labels=labels,
             )
             head_commit = node.get("headCommit") or {}
+            hc_rollup = head_commit.get("statusCheckRollup") or {}
             entries.append(QueueEntry(
                 id=node["id"],
                 position=int(node["position"]),
                 state=node["state"],
                 pull_request=pr,
                 head_commit_oid=head_commit.get("oid") or "",
+                enqueued_at=node.get("enqueuedAt") or "",
+                head_commit_rollup_state=hc_rollup.get("state") if hc_rollup else None,
             ))
         return entries
 
-    def fetch_open_prs(self) -> list[PullRequest]:
+    def _fetch_pr_remaining_files(self, pr_number: int, start_cursor: str | None) -> list[str]:
+        extra: list[str] = []
+        cursor = start_cursor
+        seen_cursors: set[str] = set()
+        for _page in range(DEFAULT_MAX_PR_FILE_PAGES):
+            if not cursor or cursor in seen_cursors:
+                break
+            seen_cursors.add(cursor)
+            try:
+                data = self.graphql(
+                    PR_FILES_QUERY,
+                    {"owner": self.owner, "name": self.name, "number": pr_number, "cursor": cursor},
+                )
+            except RuntimeError:
+                break
+            pr_node = (data.get("repository") or {}).get("pullRequest") or {}
+            files_conn = pr_node.get("files") or {}
+            for item in files_conn.get("nodes") or []:
+                if isinstance(item, dict) and item.get("path"):
+                    extra.append(item["path"])
+            page_info = files_conn.get("pageInfo") or {}
+            next_cursor = page_info.get("endCursor")
+            if not page_info.get("hasNextPage") or not next_cursor or next_cursor in seen_cursors:
+                break
+            cursor = next_cursor
+        return extra
+
+    def _fetch_pr_remaining_context_nodes(self, pr_number: int, start_cursor: str | None) -> list[dict[str, Any]]:
+        extra: list[dict[str, Any]] = []
+        cursor = start_cursor
+        seen_cursors: set[str] = set()
+        for _page in range(DEFAULT_MAX_PR_CONTEXT_PAGES):
+            if not cursor or cursor in seen_cursors:
+                break
+            seen_cursors.add(cursor)
+            try:
+                data = self.graphql(
+                    PR_CHECK_CONTEXTS_QUERY,
+                    {"owner": self.owner, "name": self.name, "number": pr_number, "cursor": cursor},
+                )
+            except RuntimeError:
+                break
+            pr_node = (data.get("repository") or {}).get("pullRequest") or {}
+            commit_nodes = (pr_node.get("commits") or {}).get("nodes") or []
+            if not commit_nodes or not isinstance(commit_nodes[0], dict):
+                break
+            commit_obj = commit_nodes[0].get("commit") or {}
+            contexts_conn = ((commit_obj.get("statusCheckRollup") or {}).get("contexts") or {})
+            for ctx in contexts_conn.get("nodes") or []:
+                if isinstance(ctx, dict):
+                    extra.append(ctx)
+            page_info = contexts_conn.get("pageInfo") or {}
+            next_cursor = page_info.get("endCursor")
+            if not page_info.get("hasNextPage") or not next_cursor or next_cursor in seen_cursors:
+                break
+            cursor = next_cursor
+        return extra
+
+    def fetch_open_prs(self, *, max_pages: int = DEFAULT_MAX_OPEN_PR_PAGES) -> list[PullRequest]:
         prs: list[PullRequest] = []
+        seen_numbers: set[int] = set()
+        seen_cursors: set[str] = set()
         cursor: str | None = None
-        while True:
+        for _page in range(max(1, max_pages)):
+            if cursor is not None:
+                if not cursor or cursor in seen_cursors:
+                    break
+                seen_cursors.add(cursor)
             data = self.graphql(
                 OPEN_PRS_QUERY,
                 {"owner": self.owner, "name": self.name, "cursor": cursor},
             )
-            conn = data["repository"]["pullRequests"]
-            for node in conn["nodes"]:
+            conn = (data.get("repository") or {}).get("pullRequests") or {}
+            for node in conn.get("nodes") or []:
+                if not isinstance(node, dict):
+                    continue
+                pr_number = int(node["number"])
+                if pr_number in seen_numbers:
+                    continue
+                seen_numbers.add(pr_number)
+
+                is_draft = bool(node.get("isDraft"))
+                head_oid = node.get("headRefOid") or ""
+                head_ref = node.get("headRefName") or ""
+
+                files_conn = node.get("files") or {}
+                changed_files_list = [
+                    f["path"]
+                    for f in (files_conn.get("nodes") or [])
+                    if isinstance(f, dict) and f.get("path")
+                ]
+                files_page_info = files_conn.get("pageInfo") or {}
+                if not is_draft and files_page_info.get("hasNextPage"):
+                    changed_files_list.extend(
+                        self._fetch_pr_remaining_files(pr_number, files_page_info.get("endCursor"))
+                    )
+
                 rollup_state: str | None = None
                 failed_checks: tuple[CheckRunFailure, ...] = ()
-                commit_nodes = node.get("commits", {}).get("nodes", [])
-                if commit_nodes:
+                commit_nodes = (node.get("commits") or {}).get("nodes") or []
+                if commit_nodes and isinstance(commit_nodes[0], dict):
                     commit_obj = commit_nodes[0].get("commit") or {}
                     rollup = commit_obj.get("statusCheckRollup")
                     if rollup:
                         rollup_state = rollup.get("state")
-                    failed_checks = parse_check_contexts(
-                        commit_obj,
-                        pr_number=node["number"],
-                        head_oid=node.get("headRefOid") or commit_obj.get("oid") or "",
-                        pr_branch=node["headRefName"],
-                    )
+                        contexts_conn = rollup.get("contexts") or {}
+                        all_context_nodes = [
+                            ctx for ctx in (contexts_conn.get("nodes") or []) if isinstance(ctx, dict)
+                        ]
+                        ctx_page_info = contexts_conn.get("pageInfo") or {}
+                        if not is_draft and ctx_page_info.get("hasNextPage"):
+                            all_context_nodes.extend(
+                                self._fetch_pr_remaining_context_nodes(
+                                    pr_number,
+                                    ctx_page_info.get("endCursor"),
+                                )
+                            )
+                        failed_checks = parse_check_context_nodes(
+                            all_context_nodes,
+                            pr_number=pr_number,
+                            head_oid=head_oid or commit_obj.get("oid") or "",
+                            pr_branch=head_ref,
+                        )
 
                 tl_events: list[TimelineEvent] = []
-                for ev in node.get("timelineItems", {}).get("nodes", []):
-                    if not ev:
+                for ev in (node.get("timelineItems") or {}).get("nodes") or []:
+                    if not isinstance(ev, dict):
                         continue
                     actor = ev.get("actor") or {}
                     tl_events.append(TimelineEvent(
@@ -1187,30 +1791,84 @@ class GitHubClient:
                         actor_login=actor.get("login") or "",
                     ))
 
+                labels = tuple(
+                    lbl["name"]
+                    for lbl in ((node.get("labels") or {}).get("nodes") or [])
+                    if isinstance(lbl, dict) and lbl.get("name")
+                )
+                comments = tuple(
+                    c["body"]
+                    for c in ((node.get("comments") or {}).get("nodes") or [])
+                    if isinstance(c, dict) and c.get("body")
+                )
+
                 prs.append(PullRequest(
                     id=node["id"],
-                    number=node["number"],
-                    title=node["title"],
-                    is_draft=bool(node["isDraft"]),
-                    base_ref_name=node["baseRefName"],
-                    head_ref_name=node["headRefName"],
-                    head_oid=node.get("headRefOid") or "",
+                    number=pr_number,
+                    title=node.get("title") or "",
+                    is_draft=is_draft,
+                    base_ref_name=node.get("baseRefName") or "",
+                    head_ref_name=head_ref,
+                    head_oid=head_oid,
                     mergeable=node.get("mergeable") or "UNKNOWN",
                     merge_state_status=node.get("mergeStateStatus") or "UNKNOWN",
                     rollup_state=rollup_state,
                     in_merge_queue=node.get("mergeQueueEntry") is not None,
                     auto_merge_enabled=node.get("autoMergeRequest") is not None,
-                    labels=tuple(l["name"] for l in node.get("labels", {}).get("nodes", [])),
-                    comments=tuple(c["body"] for c in node.get("comments", {}).get("nodes", []) if c.get("body")),
+                    labels=labels,
+                    comments=comments,
                     timeline_events=tuple(tl_events),
                     failed_checks=failed_checks,
+                    changed_files=tuple(dict.fromkeys(changed_files_list)),
                 ))
 
-            page_info = conn["pageInfo"]
-            if not page_info.get("hasNextPage"):
+            page_info = conn.get("pageInfo") or {}
+            next_cursor = page_info.get("endCursor")
+            if not page_info.get("hasNextPage") or not next_cursor or next_cursor in seen_cursors:
                 break
-            cursor = page_info.get("endCursor")
+            cursor = next_cursor
         return prs
+
+    def refresh_pr_merge_state(
+        self,
+        pr_number: int,
+        *,
+        max_polls: int = 2,
+        poll_delay: float = 1.5,
+    ) -> dict[str, Any] | None:
+        """Query a single PR to resolve GitHub's lazy mergeable/mergeStateStatus=UNKNOWN."""
+        latest: dict[str, Any] | None = None
+        for attempt in range(max(1, max_polls)):
+            data = self.graphql(
+                SINGLE_PR_MERGE_STATE_QUERY,
+                {"owner": self.owner, "name": self.name, "number": pr_number},
+            )
+            pr_node = (data.get("repository") or {}).get("pullRequest")
+            if not isinstance(pr_node, dict):
+                return latest
+            rollup_state: str | None = None
+            commit_nodes = (pr_node.get("commits") or {}).get("nodes") or []
+            if commit_nodes and isinstance(commit_nodes[0], dict):
+                commit_obj = commit_nodes[0].get("commit") or {}
+                rollup = commit_obj.get("statusCheckRollup")
+                if rollup:
+                    rollup_state = rollup.get("state")
+
+            mergeable = pr_node.get("mergeable") or "UNKNOWN"
+            merge_state = pr_node.get("mergeStateStatus") or "UNKNOWN"
+            latest = {
+                "is_draft": bool(pr_node.get("isDraft")),
+                "mergeable": mergeable,
+                "merge_state_status": merge_state,
+                "rollup_state": rollup_state,
+                "head_oid": pr_node.get("headRefOid") or "",
+                "in_merge_queue": pr_node.get("mergeQueueEntry") is not None,
+            }
+            if mergeable != "UNKNOWN" and merge_state != "UNKNOWN":
+                return latest
+            if attempt + 1 < max_polls and poll_delay > 0:
+                self.sleep_fn(poll_delay)
+        return latest
 
     def find_merged_base_branches(self, candidate_branches: set[str], target_branch: str) -> set[str]:
         """Check in batched GraphQL queries which candidate branches already have a MERGED PR into target_branch."""
@@ -1243,20 +1901,21 @@ class GitHubClient:
                 + "\n  }\n}"
             )
             data = self.graphql(query, variables)
-            repo_data = data["repository"]
+            repo_data = data.get("repository") or {}
             for idx, br in enumerate(chunk):
-                nodes = repo_data.get(f"b{idx}", {}).get("nodes", [])
+                nodes = (repo_data.get(f"b{idx}") or {}).get("nodes") or []
                 if nodes:
                     merged.add(br)
         return merged
 
     def dequeue_pull_request(self, pr_id: str) -> None:
-        self.graphql(DEQUEUE_MUTATION, {"prId": pr_id})
+        self.graphql(DEQUEUE_MUTATION, {"prId": pr_id}, retry=False)
 
     def enqueue_pull_request(self, pr_id: str, expected_head_oid: str) -> None:
         self.graphql(
             ENQUEUE_MUTATION,
             {"prId": pr_id, "expectedHeadOid": expected_head_oid},
+            retry=False,
         )
 
     def retarget_pull_request(self, pr_number: int, target_base: str) -> None:
@@ -1280,26 +1939,85 @@ class GitHubClient:
             "--body", body,
         ])
 
-    def fetch_merge_group_runs(self, limit: int = 50) -> list[WorkflowRun]:
+    def fetch_failed_jobs_for_run(self, run_id: int, max_pages: int = 5) -> tuple[str, ...]:
+        """Fetch actual failing job names for a workflow run via REST."""
+        failed: list[str] = []
+        seen: set[str] = set()
+        for page in range(1, max_pages + 1):
+            payload = self.rest_get_json(
+                f"repos/{self.owner}/{self.name}/actions/runs/{run_id}/jobs?per_page=100&page={page}"
+            )
+            if not isinstance(payload, dict):
+                break
+            jobs = payload.get("jobs") or []
+            if not isinstance(jobs, list):
+                break
+            for job in jobs:
+                if not isinstance(job, dict):
+                    continue
+                concl = (job.get("conclusion") or "").strip().upper()
+                name = (job.get("name") or "").strip()
+                if name and concl in FAILING_CHECK_CONCLUSIONS and name not in seen:
+                    seen.add(name)
+                    failed.append(name)
+            total_count = _coerce_int(payload.get("total_count"), 0)
+            if len(jobs) < 100 or (total_count and page * 100 >= total_count):
+                break
+        # Exclude the aggregate fan-in 'build' job when specific failing gates exist.
+        non_aggregate = [name for name in failed if name != "build"]
+        if non_aggregate:
+            return tuple(non_aggregate)
+        return tuple(failed)
+
+    def fetch_merge_group_runs(
+        self,
+        limit: int = 50,
+        *,
+        max_job_fetches: int = DEFAULT_MAX_MQ_JOB_FETCHES,
+    ) -> list[WorkflowRun]:
         raw = self._run_gh([
             "run", "list",
             "--repo", self.repo,
             "--event", "merge_group",
             "--limit", str(limit),
             "--json", "databaseId,status,conclusion,name,url,headSha,headBranch,createdAt",
-        ])
-        items = json.loads(raw)
+        ], retry=True)
+        items = _parse_json_output(raw, "gh run list")
+        if not isinstance(items, list):
+            raise RuntimeError(f"Expected JSON list from gh run list, got {type(items).__name__}")
         runs: list[WorkflowRun] = []
+        job_fetches = 0
+        job_lookup_blocked = False
         for item in items:
+            if not isinstance(item, dict):
+                continue
+            run_id = _coerce_int(item.get("databaseId"), 0)
+            if run_id <= 0:
+                continue
+            conclusion = item.get("conclusion") or ""
+            failed_jobs: tuple[str, ...] = ()
+            if (
+                not job_lookup_blocked
+                and conclusion.strip().upper() in FAILING_CHECK_CONCLUSIONS
+                and job_fetches < max_job_fetches
+            ):
+                job_fetches += 1
+                try:
+                    failed_jobs = self.fetch_failed_jobs_for_run(run_id)
+                except RuntimeError as exc:
+                    failed_jobs = ()
+                    if _is_auth_or_rate_limit_error(str(exc)):
+                        job_lookup_blocked = True
             runs.append(WorkflowRun(
-                database_id=int(item["databaseId"]),
+                database_id=run_id,
                 status=item.get("status") or "",
                 head_sha=item.get("headSha") or "",
                 head_branch=item.get("headBranch") or "",
                 created_at=item.get("createdAt") or "",
-                conclusion=item.get("conclusion") or "",
+                conclusion=conclusion,
                 name=item.get("name") or "",
                 url=item.get("url") or "",
+                failed_jobs=failed_jobs,
             ))
         return runs
 
@@ -1326,15 +2044,22 @@ def execute_plan(
         try:
             if action.kind == "dequeue_poison":
                 client.dequeue_pull_request(action.pr_id)
-                comment = (
-                    f"<!-- mq-guardian:dequeued-sha={action.head_oid} -->\n"
-                    f"**Merge-Queue Guardian** dequeued this PR to unblock the `{action.target_base}` merge queue.\n\n"
-                    f"- **Reason:** {action.reason}\n"
-                    f"- **Head SHA:** `{action.head_oid[:12]}`\n\n"
-                    f"Push a fix commit and re-enqueue once checks pass."
-                )
-                client.comment_on_pr(action.pr_number, comment)
-                results.append(ActionResult(action=action, status="applied", detail="dequeued & commented"))
+                if action.skip_comment:
+                    results.append(ActionResult(action=action, status="applied", detail="dequeued (marker already present)"))
+                else:
+                    comment = (
+                        f"<!-- mq-guardian:dequeued-sha={action.head_oid} -->\n"
+                        f"**Merge-Queue Guardian** dequeued this PR to unblock the `{action.target_base}` merge queue.\n\n"
+                        f"- **Reason:** {action.reason}\n"
+                        f"- **Head SHA:** `{action.head_oid[:12]}`\n\n"
+                        f"Push a fix commit and re-enqueue once checks pass."
+                    )
+                    try:
+                        client.comment_on_pr(action.pr_number, comment)
+                        detail = "dequeued & commented"
+                    except Exception as exc:  # noqa: BLE001
+                        detail = f"dequeued (comment warning: {exc})"
+                    results.append(ActionResult(action=action, status="applied", detail=detail))
 
             elif action.kind == "reenqueue_evicted":
                 client.enqueue_pull_request(action.pr_id, action.head_oid)
@@ -1344,12 +2069,16 @@ def execute_plan(
                     f"- **Reason:** {action.reason}\n"
                     f"- **Auto-retry:** {action.next_retry_count}/{max_retries}"
                 )
-                client.comment_on_pr(action.pr_number, comment)
+                try:
+                    client.comment_on_pr(action.pr_number, comment)
+                    detail = f"re-enqueued (retry {action.next_retry_count}/{max_retries})"
+                except Exception as exc:  # noqa: BLE001
+                    detail = f"re-enqueued (retry {action.next_retry_count}/{max_retries}; comment warning: {exc})"
                 results.append(
                     ActionResult(
                         action=action,
                         status="applied",
-                        detail=f"re-enqueued (retry {action.next_retry_count}/{max_retries})",
+                        detail=detail,
                     )
                 )
 
@@ -1409,11 +2138,11 @@ def render_markdown_summary(
         ])
         for res in results:
             act = res.action
-            title_short = act.pr_title.replace("|", "\\|")
+            title_short = _md_cell(act.pr_title)
             if len(title_short) > 55:
                 title_short = title_short[:52] + "..."
-            reason_safe = act.reason.replace("|", "\\|")
-            status_cell = res.status if not res.detail else f"{res.status} ({res.detail.replace('|', '\\|')})"
+            reason_safe = _md_cell(act.reason)
+            status_cell = res.status if not res.detail else f"{res.status} ({_md_cell(res.detail)})"
             target_ref = f"`run #{act.run_id}`" if act.kind == "cancel_orphaned_mq_run" else f"`#{act.pr_number}`"
             lines.append(f"| `{act.kind}` | {target_ref} {title_short} | {status_cell} | {reason_safe} |")
         lines.append("")
@@ -1433,7 +2162,7 @@ def render_markdown_summary(
             "|------|----|--------|",
         ])
         for sk in plan.skipped:
-            lines.append(f"| `{sk.rule}` | `#{sk.pr_number}` | {sk.reason.replace('|', '\\|')} |")
+            lines.append(f"| `{sk.rule}` | `#{sk.pr_number}` | {_md_cell(sk.reason)} |")
         lines.append("")
 
     if plan.flake_report and plan.flake_report.gates:
@@ -1491,7 +2220,13 @@ class GuardianSelfTests(unittest.TestCase):
         self.cfg = GuardianConfig(repo="Xaebia/sexos", base_branch="master", max_retries=2)
 
     def test_poison_entry_at_front_dequeued(self) -> None:
-        poison = _make_pr(101, head_oid="deadbeef1234", in_merge_queue=True)
+        poison = _make_pr(
+            101,
+            head_oid="deadbeef1234",
+            in_merge_queue=True,
+            mergeable="CONFLICTING",
+            merge_state_status="DIRTY",
+        )
         healthy1 = _make_pr(102, in_merge_queue=True)
         healthy2 = _make_pr(103, in_merge_queue=True)
         queue = [
@@ -1504,6 +2239,24 @@ class GuardianSelfTests(unittest.TestCase):
         self.assertEqual(plan.actions[0].kind, "dequeue_poison")
         self.assertEqual(plan.actions[0].pr_number, 101)
         self.assertIn("blocking 2 healthy PR(s)", plan.actions[0].reason)
+
+    def test_transient_unmergeable_clean_pr_not_dequeued(self) -> None:
+        innocent = _make_pr(
+            104,
+            head_oid="cafebabe1234",
+            in_merge_queue=True,
+            mergeable="MERGEABLE",
+            merge_state_status="CLEAN",
+            rollup_state="SUCCESS",
+        )
+        queue = [
+            QueueEntry("MQE_104", 1, "UNMERGEABLE", innocent),
+        ]
+        plan = plan_actions(queue, [innocent], set(), self.cfg)
+        self.assertEqual(plan.actions, [])
+        self.assertEqual(len(plan.skipped), 1)
+        self.assertEqual(plan.skipped[0].rule, "poison")
+        self.assertIn("transiently UNMERGEABLE", plan.skipped[0].reason)
 
     def test_healthy_queue_no_action(self) -> None:
         pr1 = _make_pr(201, in_merge_queue=True)
@@ -1963,7 +2716,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--repo",
-        default=os.environ.get("GITHUB_REPOSITORY", "Xaebia/sexos"),
+        default=os.environ.get("GITHUB_REPOSITORY") or "Xaebia/sexos",
         help="Target GitHub repository in OWNER/NAME format (default: Xaebia/sexos).",
     )
     parser.add_argument(
@@ -1976,6 +2729,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=int,
         default=2,
         help="Maximum bounded auto-retries for evicted CLEAN PRs (default: 2).",
+    )
+    parser.add_argument(
+        "--max-unknown-refreshes",
+        type=int,
+        default=DEFAULT_MAX_UNKNOWN_REFRESHES,
+        help="Maximum single-PR refreshes for UNKNOWN mergeability states (default: 10).",
     )
     parser.add_argument(
         "--exclude-label",
@@ -2027,6 +2786,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.max_retries < 0:
         print("Error: --max-retries must be >= 0", file=sys.stderr)
         return 2
+    if args.max_unknown_refreshes < 0:
+        print("Error: --max-unknown-refreshes must be >= 0", file=sys.stderr)
+        return 2
     if args.flake_threshold < 2:
         print("Error: --flake-threshold must be >= 2", file=sys.stderr)
         return 2
@@ -2042,11 +2804,14 @@ def main(argv: list[str] | None = None) -> int:
         excluded_labels=excluded,
         flake_quarantine_threshold=args.flake_threshold,
         flake_window_hours=args.flake_window_hours,
+        max_unknown_refreshes=args.max_unknown_refreshes,
     )
 
     client = GitHubClient(config.repo)
     queue_entries = client.fetch_merge_queue(config.base_branch)
     open_prs = client.fetch_open_prs()
+    queue_entries = enrich_queue_from_open_prs(queue_entries, open_prs)
+    queue_entries, open_prs = resolve_unknown_prs(client, queue_entries, open_prs, config)
     mq_runs = client.fetch_merge_group_runs(limit=50)
 
     state_path = Path(args.flake_state_file) if args.flake_state_file else None
