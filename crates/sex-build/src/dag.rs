@@ -4,11 +4,12 @@
 //!
 //! Pure-Rust `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::BinaryHeap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 use core::fmt;
 
 /// Compilation stage for a crate inside the SexOS build pipeline.
@@ -332,16 +333,69 @@ impl SchedulePlan {
     }
 }
 
+const NAME_TABLE_EMPTY: u32 = u32::MAX;
+const NAME_TABLE_INIT_CAP: usize = 32;
+
+#[inline]
+fn hash_crate_name(name: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (h ^ (h >> 32)) as usize
+}
+
 /// Directed acyclic build graph of SexOS crates and stages.
 #[derive(Clone, Debug, Default)]
 pub struct BuildGraph {
     nodes: Vec<CrateNode>,
-    index_by_name: BTreeMap<String, usize>,
+    /// Open-addressed hash table mapping `nodes[idx].name` -> `idx as u32`
+    /// (zero duplicate `String` allocations and O(1) lookup).
+    index_table: Vec<u32>,
 }
 
 impl BuildGraph {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[inline]
+    fn find_index(&self, name: &str) -> Option<usize> {
+        if self.index_table.is_empty() {
+            return None;
+        }
+        let mask = self.index_table.len() - 1;
+        let mut pos = hash_crate_name(name) & mask;
+        loop {
+            let slot = self.index_table[pos];
+            if slot == NAME_TABLE_EMPTY {
+                return None;
+            }
+            let idx = slot as usize;
+            if self.nodes[idx].name == name {
+                return Some(idx);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn grow_index_table(&mut self) {
+        let new_cap = if self.index_table.is_empty() {
+            NAME_TABLE_INIT_CAP
+        } else {
+            self.index_table.len().saturating_mul(2)
+        };
+        let mask = new_cap - 1;
+        let mut new_table = vec![NAME_TABLE_EMPTY; new_cap];
+        for (idx, node) in self.nodes.iter().enumerate() {
+            let mut pos = hash_crate_name(&node.name) & mask;
+            while new_table[pos] != NAME_TABLE_EMPTY {
+                pos = (pos + 1) & mask;
+            }
+            new_table[pos] = idx as u32;
+        }
+        self.index_table = new_table;
     }
 
     /// Returns all crate nodes in insertion order.
@@ -361,30 +415,40 @@ impl BuildGraph {
 
     /// Look up a crate node by name.
     pub fn get(&self, name: &str) -> Option<&CrateNode> {
-        self.index_by_name.get(name).map(|&idx| &self.nodes[idx])
+        self.find_index(name).map(|idx| &self.nodes[idx])
     }
 
     /// Adds a crate node to the graph. Rejects duplicate crate names.
     pub fn add_crate(&mut self, node: CrateNode) -> Result<usize, DagError> {
-        if self.index_by_name.contains_key(&node.name) {
+        if self.find_index(&node.name).is_some() {
             return Err(DagError::DuplicateCrate(node.name));
         }
         let idx = self.nodes.len();
-        self.index_by_name.insert(node.name.clone(), idx);
+        let name_hash = hash_crate_name(&node.name);
         self.nodes.push(node);
+        if self.index_table.is_empty() || self.nodes.len().saturating_mul(2) > self.index_table.len()
+        {
+            self.grow_index_table();
+        } else {
+            let mask = self.index_table.len() - 1;
+            let mut pos = name_hash & mask;
+            while self.index_table[pos] != NAME_TABLE_EMPTY {
+                pos = (pos + 1) & mask;
+            }
+            self.index_table[pos] = idx as u32;
+        }
         Ok(idx)
     }
 
     /// Adds a dependency edge (`crate_name` depends on `dep_name`).
     pub fn add_dependency(&mut self, crate_name: &str, dep_name: &str) -> Result<(), DagError> {
-        let &idx = self
-            .index_by_name
-            .get(crate_name)
+        let idx = self
+            .find_index(crate_name)
             .ok_or_else(|| DagError::MissingDependency {
                 crate_name: crate_name.to_string(),
                 dependency: crate_name.to_string(),
             })?;
-        if !self.index_by_name.contains_key(dep_name) {
+        if self.find_index(dep_name).is_none() {
             return Err(DagError::MissingDependency {
                 crate_name: crate_name.to_string(),
                 dependency: dep_name.to_string(),
@@ -395,91 +459,200 @@ impl BuildGraph {
         }
         Ok(())
     }
+}
 
-    /// Validates that all referenced dependencies exist and that the graph is acyclic.
-    pub fn validate(&self) -> Result<(), DagError> {
-        // 1. Check all dependency references exist.
+/// Compact bitset tracking idle cores for O(1) lowest-index core selection.
+struct CoreBitset {
+    inline: u64,
+    extra: Vec<u64>,
+}
+
+impl CoreBitset {
+    fn new(count: usize) -> Self {
+        if count <= 64 {
+            let inline = if count == 64 {
+                u64::MAX
+            } else {
+                (1u64 << count) - 1
+            };
+            Self {
+                inline,
+                extra: Vec::new(),
+            }
+        } else {
+            let full_words = count / 64;
+            let rem = count % 64;
+            let mut extra = vec![u64::MAX; full_words - 1];
+            if rem > 0 {
+                extra.push((1u64 << rem) - 1);
+            }
+            Self {
+                inline: u64::MAX,
+                extra,
+            }
+        }
+    }
+
+    #[inline]
+    fn has_idle(&self) -> bool {
+        if self.inline != 0 {
+            return true;
+        }
+        self.extra.iter().any(|&w| w != 0)
+    }
+
+    #[inline]
+    fn take_lowest(&mut self) -> Option<usize> {
+        if self.inline != 0 {
+            let bit = self.inline.trailing_zeros() as usize;
+            self.inline &= self.inline - 1;
+            return Some(bit);
+        }
+        for (wi, word) in self.extra.iter_mut().enumerate() {
+            if *word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                *word &= *word - 1;
+                return Some((wi + 1) * 64 + bit);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn release(&mut self, idx: usize) {
+        if idx < 64 {
+            self.inline |= 1u64 << idx;
+        } else {
+            let wi = (idx / 64) - 1;
+            let bit = idx % 64;
+            if let Some(word) = self.extra.get_mut(wi) {
+                *word |= 1u64 << bit;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ReadyItem {
+    primary: u64,
+    secondary: u64,
+    rev_tid: Reverse<usize>,
+}
+
+impl BuildGraph {
+    /// Resolves all crate dependency indices into a flat CSR (`offsets`, `edges`)
+    /// once and verifies acyclicity via an iterative 3-color DFS (immune to stack
+    /// overflow on deep chains).
+    fn resolve_and_validate(&self) -> Result<(Vec<usize>, Vec<usize>), DagError> {
+        let n = self.nodes.len();
+        let total_deps: usize = self.nodes.iter().map(|node| node.deps.len()).sum();
+        let mut dep_offsets = Vec::with_capacity(n + 1);
+        let mut dep_edges = Vec::with_capacity(total_deps);
+        dep_offsets.push(0);
+
         for node in &self.nodes {
             for dep in &node.deps {
-                if !self.index_by_name.contains_key(dep) {
-                    return Err(DagError::MissingDependency {
+                let idx = self.find_index(dep).ok_or_else(|| {
+                    DagError::MissingDependency {
                         crate_name: node.name.clone(),
                         dependency: dep.clone(),
-                    });
+                    }
+                })?;
+                dep_edges.push(idx);
+            }
+            dep_offsets.push(dep_edges.len());
+        }
+
+        // Iterative 3-color DFS (0 = unvisited, 1 = visiting, 2 = visited).
+        let mut color = vec![0u8; n];
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        let mut path: Vec<usize> = Vec::new();
+
+        for start in 0..n {
+            if color[start] != 0 {
+                continue;
+            }
+            color[start] = 1;
+            path.push(start);
+            stack.push((start, dep_offsets[start]));
+
+            while let Some((u, edge_pos)) = stack.last_mut() {
+                let u_idx = *u;
+                if *edge_pos < dep_offsets[u_idx + 1] {
+                    let v = dep_edges[*edge_pos];
+                    *edge_pos += 1;
+                    if color[v] == 1 {
+                        let pos = path.iter().position(|&x| x == v).unwrap_or(0);
+                        let mut cycle: Vec<String> = path[pos..]
+                            .iter()
+                            .map(|&idx| self.nodes[idx].name.clone())
+                            .collect();
+                        cycle.push(self.nodes[v].name.clone());
+                        return Err(DagError::CycleDetected(cycle));
+                    } else if color[v] == 0 {
+                        color[v] = 1;
+                        path.push(v);
+                        stack.push((v, dep_offsets[v]));
+                    }
+                } else {
+                    color[u_idx] = 2;
+                    path.pop();
+                    stack.pop();
                 }
             }
         }
 
-        // 2. Three-color DFS cycle detection (0 = unvisited, 1 = visiting, 2 = visited).
-        let n = self.nodes.len();
-        let mut color = vec![0u8; n];
-        let mut stack: Vec<usize> = Vec::new();
-
-        for start in 0..n {
-            if color[start] == 0 {
-                self.dfs_cycle(start, &mut color, &mut stack)?;
-            }
-        }
-        Ok(())
+        Ok((dep_offsets, dep_edges))
     }
 
-    fn dfs_cycle(
-        &self,
-        u: usize,
-        color: &mut [u8],
-        stack: &mut Vec<usize>,
-    ) -> Result<(), DagError> {
-        color[u] = 1;
-        stack.push(u);
-
-        for dep_name in &self.nodes[u].deps {
-            let v = self.index_by_name[dep_name];
-            if color[v] == 1 {
-                let pos = stack.iter().position(|&x| x == v).unwrap_or(0);
-                let mut cycle: Vec<String> = stack[pos..]
-                    .iter()
-                    .map(|&idx| self.nodes[idx].name.clone())
-                    .collect();
-                cycle.push(self.nodes[v].name.clone());
-                return Err(DagError::CycleDetected(cycle));
-            } else if color[v] == 0 {
-                self.dfs_cycle(v, color, stack)?;
-            }
-        }
-
-        stack.pop();
-        color[u] = 2;
-        Ok(())
+    /// Validates that all referenced dependencies exist and that the graph is acyclic.
+    pub fn validate(&self) -> Result<(), DagError> {
+        self.resolve_and_validate().map(|_| ())
     }
 
     /// Computes a deterministic topological order (dependencies before dependents).
     pub fn topological_order(&self) -> Result<Vec<usize>, DagError> {
-        self.validate()?;
+        let (dep_offsets, dep_edges) = self.resolve_and_validate()?;
         let n = self.nodes.len();
         let mut in_deg = vec![0usize; n];
-        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut out_counts = vec![0usize; n];
 
-        for (i, node) in self.nodes.iter().enumerate() {
-            for dep in &node.deps {
-                let d = self.index_by_name[dep];
-                dependents[d].push(i);
-                in_deg[i] += 1;
+        for i in 0..n {
+            let deps = &dep_edges[dep_offsets[i]..dep_offsets[i + 1]];
+            in_deg[i] = deps.len();
+            for &d in deps {
+                out_counts[d] += 1;
             }
         }
 
-        let mut ready: Vec<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
+        // Build compressed sparse row (CSR) adjacency for dependents: 1 allocation.
+        let mut offsets = vec![0usize; n + 1];
+        for i in 0..n {
+            offsets[i + 1] = offsets[i] + out_counts[i];
+        }
+        let mut cursor = offsets[..n].to_vec();
+        let mut edges = vec![0usize; dep_edges.len()];
+        for i in 0..n {
+            for &d in &dep_edges[dep_offsets[i]..dep_offsets[i + 1]] {
+                edges[cursor[d]] = i;
+                cursor[d] += 1;
+            }
+        }
+
+        let mut ready: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+        for (i, &deg) in in_deg.iter().enumerate() {
+            if deg == 0 {
+                ready.push(Reverse(i));
+            }
+        }
         let mut order = Vec::with_capacity(n);
 
-        while !ready.is_empty() {
-            // Deterministic lowest-index selection.
-            let u = ready.remove(0);
+        while let Some(Reverse(u)) = ready.pop() {
             order.push(u);
-            for &v in &dependents[u] {
+            for &v in &edges[offsets[u]..offsets[u + 1]] {
                 in_deg[v] -= 1;
                 if in_deg[v] == 0 {
-                    // Maintain sorted order for determinism.
-                    let pos = ready.binary_search(&v).unwrap_or_else(|e| e);
-                    ready.insert(pos, v);
+                    ready.push(Reverse(v));
                 }
             }
         }
@@ -489,23 +662,24 @@ impl BuildGraph {
 
     /// Schedules the build graph under the provided [`SchedulerConfig`].
     pub fn schedule(&self, config: &SchedulerConfig) -> Result<SchedulePlan, DagError> {
-        self.validate()?;
+        let (dep_offsets, dep_edges) = self.resolve_and_validate()?;
         if config.p_cores == 0 && config.e_cores == 0 {
             return Err(DagError::NoCoresConfigured);
         }
 
+        let n = self.nodes.len();
+
         // 1. Expand each crate into concrete stage tasks.
-        #[derive(Clone)]
         struct Task {
             crate_idx: usize,
             stage: CompileStage,
             duration_ms: u64,
-            preds: Vec<usize>,
+            in_deg: usize,
             succs: Vec<usize>,
         }
 
-        let mut tasks: Vec<Task> = Vec::new();
-        let mut task_map: Vec<[Option<usize>; 4]> = vec![[None; 4]; self.nodes.len()];
+        let mut tasks: Vec<Task> = Vec::with_capacity(n * 3);
+        let mut task_map: Vec<[Option<usize>; 4]> = vec![[None; 4]; n];
 
         for (ci, node) in self.nodes.iter().enumerate() {
             let mut has_any = false;
@@ -523,14 +697,14 @@ impl BuildGraph {
                         crate_idx: ci,
                         stage,
                         duration_ms: dur,
-                        preds: Vec::new(),
+                        in_deg: 0,
                         succs: Vec::new(),
                     });
                     task_map[ci][si] = Some(tid);
                     has_any = true;
                 }
             }
-            // Ensure zero-duration placeholder stages still produce a 1ms Metadata task
+            // Ensure zero-duration placeholder stages still produce a 0ms Pack task
             // so dependency chains remain connected.
             if !has_any {
                 let tid = tasks.len();
@@ -538,105 +712,10 @@ impl BuildGraph {
                     crate_idx: ci,
                     stage: CompileStage::Pack,
                     duration_ms: 0,
-                    preds: Vec::new(),
+                    in_deg: 0,
                     succs: Vec::new(),
                 });
                 task_map[ci][3] = Some(tid);
-            }
-        }
-
-        let add_edge = |tasks: &mut [Task], from: usize, to: usize| {
-            if from != to && !tasks[from].succs.contains(&to) {
-                tasks[from].succs.push(to);
-                tasks[to].preds.push(from);
-            }
-        };
-
-        let first_task_of = |ci: usize, tm: &[[Option<usize>; 4]]| -> Option<usize> {
-            tm[ci].iter().copied().flatten().next()
-        };
-        let last_task_of = |ci: usize, tm: &[[Option<usize>; 4]]| -> Option<usize> {
-            tm[ci].iter().rev().copied().flatten().next()
-        };
-
-        // Intra-crate stage edges: Metadata -> Codegen -> Link -> Pack.
-        for ci in 0..self.nodes.len() {
-            let mut prev: Option<usize> = None;
-            for slot in task_map[ci] {
-                if let Some(tid) = slot {
-                    if let Some(p) = prev {
-                        add_edge(&mut tasks, p, tid);
-                    }
-                    prev = Some(tid);
-                }
-            }
-        }
-
-        // Inter-crate dependency edges (with or without .rmeta pipelining).
-        for (ci, node) in self.nodes.iter().enumerate() {
-            let c_meta = task_map[ci][0].or_else(|| first_task_of(ci, &task_map));
-            let c_link = task_map[ci][2];
-
-            for dep_name in &node.deps {
-                let di = self.index_by_name[dep_name];
-                if config.rmeta_pipelining {
-                    // Pipelined: library deps unblock downstream `Metadata` as soon as
-                    // `d::Metadata` completes! Binary deps produce final staged ELFs
-                    // (e.g. `consumed_inputs` or `boot_image`), so dependents wait for
-                    // the binary's terminal stage.
-                    let d_unblock = if self.nodes[di].is_binary {
-                        last_task_of(di, &task_map)
-                    } else {
-                        task_map[di][0].or_else(|| last_task_of(di, &task_map))
-                    };
-
-                    if let (Some(from), Some(to)) = (d_unblock, c_meta) {
-                        add_edge(&mut tasks, from, to);
-                    }
-
-                    // Linking a binary requires all direct dependencies' Codegen (or final artifact).
-                    if let Some(link_tid) = c_link {
-                        let d_cg = task_map[di][1].or_else(|| last_task_of(di, &task_map));
-                        if let Some(from) = d_cg {
-                            add_edge(&mut tasks, from, link_tid);
-                        }
-                    }
-                } else {
-                    // Non-pipelined: downstream waits for upstream's full completion.
-                    if let (Some(from), Some(to)) =
-                        (last_task_of(di, &task_map), first_task_of(ci, &task_map))
-                    {
-                        add_edge(&mut tasks, from, to);
-                    }
-                }
-            }
-        }
-
-        // Also enforce transitive Codegen completion before binary Link when pipelining:
-        // if binary B depends on lib A which depends on lib L, B::Link needs L::Codegen.
-        if config.rmeta_pipelining {
-            let n = self.nodes.len();
-            for ci in 0..n {
-                if let Some(link_tid) = task_map[ci][2] {
-                    let mut visited = vec![false; n];
-                    let mut q: Vec<usize> = self.nodes[ci]
-                        .deps
-                        .iter()
-                        .map(|d| self.index_by_name[d])
-                        .collect();
-                    while let Some(di) = q.pop() {
-                        if visited[di] {
-                            continue;
-                        }
-                        visited[di] = true;
-                        if let Some(cg_tid) = task_map[di][1] {
-                            add_edge(&mut tasks, cg_tid, link_tid);
-                        }
-                        for sub in &self.nodes[di].deps {
-                            q.push(self.index_by_name[sub]);
-                        }
-                    }
-                }
             }
         }
 
@@ -658,14 +737,189 @@ impl BuildGraph {
             });
         }
 
+        let first_task_of = |ci: usize, tm: &[[Option<usize>; 4]]| -> Option<usize> {
+            tm[ci].iter().copied().flatten().next()
+        };
+        let last_task_of = |ci: usize, tm: &[[Option<usize>; 4]]| -> Option<usize> {
+            tm[ci].iter().rev().copied().flatten().next()
+        };
+
+        // O(1) per-target edge deduplication using generation stamps.
+        let mut pred_stamp = vec![0u32; num_tasks];
+        let mut cur_stamp = 0u32;
+        let next_stamp = |stamp: &mut u32, buf: &mut [u32]| -> u32 {
+            *stamp = stamp.wrapping_add(1);
+            if *stamp == 0 {
+                buf.fill(0);
+                *stamp = 1;
+            }
+            *stamp
+        };
+
+        // Intra-crate stage edges: Metadata -> Codegen -> Link -> Pack.
+        for slot_arr in &task_map {
+            let mut prev: Option<usize> = None;
+            for &slot in slot_arr {
+                if let Some(tid) = slot {
+                    if let Some(p) = prev {
+                        tasks[p].succs.push(tid);
+                        tasks[tid].in_deg += 1;
+                    }
+                    prev = Some(tid);
+                }
+            }
+        }
+
+        // Compute transitive dependency bitsets once in topological crate order when pipelining.
+        let words_per_crate = n.div_ceil(64);
+        let mut trans_deps: Vec<u64> = Vec::new();
+        let mut has_any_link = false;
+        if config.rmeta_pipelining {
+            has_any_link = task_map.iter().any(|tm| tm[2].is_some());
+            if has_any_link && words_per_crate > 0 {
+                // Quick crate topological order for bottom-up bitset OR propagation.
+                let mut c_in = vec![0usize; n];
+                let mut c_out_cnt = vec![0usize; n];
+                for i in 0..n {
+                    let deps = &dep_edges[dep_offsets[i]..dep_offsets[i + 1]];
+                    c_in[i] = deps.len();
+                    for &d in deps {
+                        c_out_cnt[d] += 1;
+                    }
+                }
+                let mut c_off = vec![0usize; n + 1];
+                for i in 0..n {
+                    c_off[i + 1] = c_off[i] + c_out_cnt[i];
+                }
+                let mut c_cur = c_off[..n].to_vec();
+                let mut c_edges = vec![0usize; dep_edges.len()];
+                for i in 0..n {
+                    for &d in &dep_edges[dep_offsets[i]..dep_offsets[i + 1]] {
+                        c_edges[c_cur[d]] = i;
+                        c_cur[d] += 1;
+                    }
+                }
+                let mut q: Vec<usize> = Vec::with_capacity(n);
+                for (i, &deg) in c_in.iter().enumerate() {
+                    if deg == 0 {
+                        q.push(i);
+                    }
+                }
+                let mut head = 0usize;
+                while head < q.len() {
+                    let u = q[head];
+                    head += 1;
+                    for &v in &c_edges[c_off[u]..c_off[u + 1]] {
+                        c_in[v] -= 1;
+                        if c_in[v] == 0 {
+                            q.push(v);
+                        }
+                    }
+                }
+
+                trans_deps = vec![0u64; n * words_per_crate];
+                for &u in &q {
+                    let u_base = u * words_per_crate;
+                    for &d in &dep_edges[dep_offsets[u]..dep_offsets[u + 1]] {
+                        trans_deps[u_base + (d / 64)] |= 1u64 << (d % 64);
+                        let d_base = d * words_per_crate;
+                        for w in 0..words_per_crate {
+                            trans_deps[u_base + w] |= trans_deps[d_base + w];
+                        }
+                    }
+                }
+            }
+        }
+
+        // Inter-crate dependency edges (with or without .rmeta pipelining).
+        for ci in 0..n {
+            let ci_deps = &dep_edges[dep_offsets[ci]..dep_offsets[ci + 1]];
+            if config.rmeta_pipelining {
+                if let Some(c_meta) = task_map[ci][0].or_else(|| first_task_of(ci, &task_map)) {
+                    let st = next_stamp(&mut cur_stamp, &mut pred_stamp);
+                    pred_stamp[c_meta] = st;
+                    for &di in ci_deps {
+                        let d_unblock = if self.nodes[di].is_binary {
+                            last_task_of(di, &task_map)
+                        } else {
+                            task_map[di][0].or_else(|| last_task_of(di, &task_map))
+                        };
+                        if let Some(from) = d_unblock {
+                            if pred_stamp[from] != st {
+                                pred_stamp[from] = st;
+                                tasks[from].succs.push(c_meta);
+                                tasks[c_meta].in_deg += 1;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(link_tid) = task_map[ci][2] {
+                    let st = next_stamp(&mut cur_stamp, &mut pred_stamp);
+                    pred_stamp[link_tid] = st;
+                    // Mark intra-crate predecessor of link_tid to avoid duplicates.
+                    if let Some(prev_intra) = task_map[ci][1].or(task_map[ci][0]) {
+                        pred_stamp[prev_intra] = st;
+                    }
+                    // Direct deps without Codegen fall back to their terminal stage.
+                    for &di in ci_deps {
+                        if let Some(from) =
+                            task_map[di][1].or_else(|| last_task_of(di, &task_map))
+                        {
+                            if pred_stamp[from] != st {
+                                pred_stamp[from] = st;
+                                tasks[from].succs.push(link_tid);
+                                tasks[link_tid].in_deg += 1;
+                            }
+                        }
+                    }
+                    // Transitive Codegen completion before binary Link via bitset scan.
+                    if has_any_link && words_per_crate > 0 {
+                        let base = ci * words_per_crate;
+                        for w in 0..words_per_crate {
+                            let mut bits = trans_deps[base + w];
+                            while bits != 0 {
+                                let b = bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let di = w * 64 + b;
+                                if let Some(cg_tid) = task_map[di][1] {
+                                    if pred_stamp[cg_tid] != st {
+                                        pred_stamp[cg_tid] = st;
+                                        tasks[cg_tid].succs.push(link_tid);
+                                        tasks[link_tid].in_deg += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(to) = first_task_of(ci, &task_map) {
+                let st = next_stamp(&mut cur_stamp, &mut pred_stamp);
+                pred_stamp[to] = st;
+                for &di in ci_deps {
+                    if let Some(from) = last_task_of(di, &task_map) {
+                        if pred_stamp[from] != st {
+                            pred_stamp[from] = st;
+                            tasks[from].succs.push(to);
+                            tasks[to].in_deg += 1;
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. Topological order on the task DAG for b-level (critical path) & wave depth.
-        let mut in_deg: Vec<usize> = tasks.iter().map(|t| t.preds.len()).collect();
+        let mut in_deg: Vec<usize> = tasks.iter().map(|t| t.in_deg).collect();
         let mut topo: Vec<usize> = Vec::with_capacity(num_tasks);
         let mut wave_depth = vec![0usize; num_tasks];
-        let mut queue: Vec<usize> = (0..num_tasks).filter(|&i| in_deg[i] == 0).collect();
+        let mut queue: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+        for (i, &deg) in in_deg.iter().enumerate() {
+            if deg == 0 {
+                queue.push(Reverse(i));
+            }
+        }
 
-        while !queue.is_empty() {
-            let u = queue.remove(0);
+        while let Some(Reverse(u)) = queue.pop() {
             topo.push(u);
             let next_wave = wave_depth[u] + 1;
             for &v in &tasks[u].succs {
@@ -674,8 +928,7 @@ impl BuildGraph {
                 }
                 in_deg[v] -= 1;
                 if in_deg[v] == 0 {
-                    let pos = queue.binary_search(&v).unwrap_or_else(|e| e);
-                    queue.insert(pos, v);
+                    queue.push(Reverse(v));
                 }
             }
         }
@@ -717,23 +970,14 @@ impl BuildGraph {
             cur = cp_next[u];
         }
 
-        // 3. Event-driven heterogeneous core simulation.
-        let mut p_free_at = vec![0u64; config.p_cores];
-        let mut e_free_at = vec![0u64; config.e_cores];
+        // 3. Event-driven heterogeneous core simulation with O(1) core bitsets & binary heaps.
+        let mut p_idle = CoreBitset::new(config.p_cores);
+        let mut e_idle = CoreBitset::new(config.e_cores);
         let mut p_core_busy_ms = 0u64;
         let mut e_core_busy_ms = 0u64;
 
-        let mut remaining_preds: Vec<usize> = tasks.iter().map(|t| t.preds.len()).collect();
+        let mut remaining_preds: Vec<usize> = tasks.iter().map(|t| t.in_deg).collect();
         let mut earliest_ready = vec![0u64; num_tasks];
-        let mut scheduled = vec![false; num_tasks];
-        let mut ready_pool: Vec<usize> = (0..num_tasks)
-            .filter(|&i| remaining_preds[i] == 0)
-            .collect();
-
-        // Track running tasks as (finish_ms, task_id).
-        let mut running: Vec<(u64, usize)> = Vec::new();
-        let mut scheduled_tasks: Vec<ScheduledTask> = Vec::with_capacity(num_tasks);
-        let mut now_ms = 0u64;
 
         let preferred_class_of = |tid: usize| -> CoreClass {
             let t = &tasks[tid];
@@ -749,115 +993,138 @@ impl BuildGraph {
             }
         };
 
+        let make_ready_item = |tid: usize, earliest: u64| -> ReadyItem {
+            match config.policy {
+                SchedulePolicy::CriticalPath => ReadyItem {
+                    primary: b_level[tid],
+                    secondary: tasks[tid].duration_ms,
+                    rev_tid: Reverse(tid),
+                },
+                SchedulePolicy::Fifo => ReadyItem {
+                    primary: u64::MAX - earliest,
+                    secondary: 0,
+                    rev_tid: Reverse(tid),
+                },
+            }
+        };
+
+        let mut ready_all: BinaryHeap<ReadyItem> = BinaryHeap::new();
+        let mut ready_p: BinaryHeap<ReadyItem> = BinaryHeap::new();
+        let mut ready_e: BinaryHeap<ReadyItem> = BinaryHeap::new();
+
+        for (tid, &preds) in remaining_preds.iter().enumerate() {
+            if preds == 0 {
+                let item = make_ready_item(tid, 0);
+                if config.allow_core_spillover {
+                    ready_all.push(item);
+                } else {
+                    match preferred_class_of(tid) {
+                        CoreClass::PCore => ready_p.push(item),
+                        CoreClass::ECore => ready_e.push(item),
+                    }
+                }
+            }
+        }
+
+        // Min-heap of running tasks: (finish_ms, tid, Option<CoreSlot to release>).
+        let mut running: BinaryHeap<Reverse<(u64, usize, Option<CoreSlot>)>> = BinaryHeap::new();
+        let mut scheduled_tasks: Vec<ScheduledTask> = Vec::with_capacity(num_tasks);
+        let mut now_ms = 0u64;
+
         while scheduled_tasks.len() < num_tasks {
             // Complete all tasks finishing at or before `now_ms`.
-            let mut completed_any = true;
-            while completed_any {
-                completed_any = false;
-                let mut i = 0;
-                while i < running.len() {
-                    if running[i].0 <= now_ms {
-                        let (fin, tid) = running.swap_remove(i);
-                        completed_any = true;
-                        for &succ in &tasks[tid].succs {
-                            if fin > earliest_ready[succ] {
-                                earliest_ready[succ] = fin;
-                            }
-                            remaining_preds[succ] -= 1;
-                            if remaining_preds[succ] == 0 && !scheduled[succ] {
-                                ready_pool.push(succ);
-                            }
-                        }
-                    } else {
-                        i += 1;
-                    }
+            while let Some(&Reverse((fin, _, _))) = running.peek() {
+                if fin > now_ms {
+                    break;
                 }
-            }
-
-            // Sort ready pool according to scheduling policy.
-            match config.policy {
-                SchedulePolicy::CriticalPath => {
-                    ready_pool.sort_by(|&a, &b| {
-                        b_level[b]
-                            .cmp(&b_level[a])
-                            .then_with(|| tasks[b].duration_ms.cmp(&tasks[a].duration_ms))
-                            .then_with(|| a.cmp(&b))
-                    });
-                }
-                SchedulePolicy::Fifo => {
-                    ready_pool.sort_by(|&a, &b| {
-                        earliest_ready[a]
-                            .cmp(&earliest_ready[b])
-                            .then_with(|| a.cmp(&b))
-                    });
-                }
-            }
-
-            // Dispatch ready tasks onto idle cores.
-            let mut dispatched = false;
-            let mut idx = 0;
-            while idx < ready_pool.len() {
-                let tid = ready_pool[idx];
-                if earliest_ready[tid] > now_ms {
-                    idx += 1;
-                    continue;
-                }
-
-                let pref = preferred_class_of(tid);
-                let idle_p = p_free_at.iter().position(|&t| t <= now_ms);
-                let idle_e = e_free_at.iter().position(|&t| t <= now_ms);
-
-                let chosen_slot = match pref {
-                    CoreClass::PCore => {
-                        if let Some(p) = idle_p {
-                            Some(CoreSlot {
-                                class: CoreClass::PCore,
-                                index: p,
-                            })
-                        } else if config.allow_core_spillover {
-                            idle_e.map(|e| CoreSlot {
-                                class: CoreClass::ECore,
-                                index: e,
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                    CoreClass::ECore => {
-                        if let Some(e) = idle_e {
-                            Some(CoreSlot {
-                                class: CoreClass::ECore,
-                                index: e,
-                            })
-                        } else if config.allow_core_spillover {
-                            idle_p.map(|p| CoreSlot {
-                                class: CoreClass::PCore,
-                                index: p,
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                };
-
-                if let Some(slot) = chosen_slot {
-                    ready_pool.remove(idx);
-                    scheduled[tid] = true;
-                    let dur = tasks[tid].duration_ms;
-                    let end = now_ms.saturating_add(dur);
-
+                let Reverse((fin, tid, release_slot)) = running.pop().unwrap();
+                if let Some(slot) = release_slot {
                     match slot.class {
+                        CoreClass::PCore => p_idle.release(slot.index),
+                        CoreClass::ECore => e_idle.release(slot.index),
+                    }
+                }
+                for &succ in &tasks[tid].succs {
+                    if fin > earliest_ready[succ] {
+                        earliest_ready[succ] = fin;
+                    }
+                    remaining_preds[succ] -= 1;
+                    if remaining_preds[succ] == 0 {
+                        let item = make_ready_item(succ, earliest_ready[succ]);
+                        if config.allow_core_spillover {
+                            ready_all.push(item);
+                        } else {
+                            match preferred_class_of(succ) {
+                                CoreClass::PCore => ready_p.push(item),
+                                CoreClass::ECore => ready_e.push(item),
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Dispatch ready tasks onto idle cores in exact policy priority order.
+            let mut dispatched = false;
+            if config.allow_core_spillover {
+                while p_idle.has_idle() || e_idle.has_idle() {
+                    let Some(item) = ready_all.pop() else {
+                        break;
+                    };
+                    let tid = item.rev_tid.0;
+                    let pref = preferred_class_of(tid);
+                    let slot = match pref {
                         CoreClass::PCore => {
-                            p_free_at[slot.index] = end;
-                            p_core_busy_ms = p_core_busy_ms.saturating_add(dur);
+                            if let Some(p) = p_idle.take_lowest() {
+                                CoreSlot {
+                                    class: CoreClass::PCore,
+                                    index: p,
+                                }
+                            } else {
+                                let e = e_idle.take_lowest().unwrap();
+                                CoreSlot {
+                                    class: CoreClass::ECore,
+                                    index: e,
+                                }
+                            }
                         }
                         CoreClass::ECore => {
-                            e_free_at[slot.index] = end;
-                            e_core_busy_ms = e_core_busy_ms.saturating_add(dur);
+                            if let Some(e) = e_idle.take_lowest() {
+                                CoreSlot {
+                                    class: CoreClass::ECore,
+                                    index: e,
+                                }
+                            } else {
+                                let p = p_idle.take_lowest().unwrap();
+                                CoreSlot {
+                                    class: CoreClass::PCore,
+                                    index: p,
+                                }
+                            }
                         }
-                    }
+                    };
 
-                    running.push((end, tid));
+                    let dur = tasks[tid].duration_ms;
+                    let end = now_ms.saturating_add(dur);
+                    let release_slot = if dur == 0 {
+                        // Zero-duration task does not block the core for same-tick dispatches.
+                        match slot.class {
+                            CoreClass::PCore => p_idle.release(slot.index),
+                            CoreClass::ECore => e_idle.release(slot.index),
+                        }
+                        None
+                    } else {
+                        match slot.class {
+                            CoreClass::PCore => {
+                                p_core_busy_ms = p_core_busy_ms.saturating_add(dur);
+                            }
+                            CoreClass::ECore => {
+                                e_core_busy_ms = e_core_busy_ms.saturating_add(dur);
+                            }
+                        }
+                        Some(slot)
+                    };
+
+                    running.push(Reverse((end, tid, release_slot)));
                     scheduled_tasks.push(ScheduledTask {
                         crate_name: self.nodes[tasks[tid].crate_idx].name.clone(),
                         stage: tasks[tid].stage,
@@ -871,60 +1138,179 @@ impl BuildGraph {
                         is_critical_path: is_cp[tid],
                     });
                     dispatched = true;
-                } else {
-                    idx += 1;
+                }
+            } else {
+                loop {
+                    let cand_p = if p_idle.has_idle() {
+                        ready_p.peek().copied()
+                    } else {
+                        None
+                    };
+                    let cand_e = if e_idle.has_idle() {
+                        ready_e.peek().copied()
+                    } else {
+                        None
+                    };
+
+                    let (tid, pref, slot) = match (cand_p, cand_e) {
+                        (Some(ip), Some(ie)) => {
+                            if ip >= ie {
+                                ready_p.pop();
+                                let p = p_idle.take_lowest().unwrap();
+                                (
+                                    ip.rev_tid.0,
+                                    CoreClass::PCore,
+                                    CoreSlot {
+                                        class: CoreClass::PCore,
+                                        index: p,
+                                    },
+                                )
+                            } else {
+                                ready_e.pop();
+                                let e = e_idle.take_lowest().unwrap();
+                                (
+                                    ie.rev_tid.0,
+                                    CoreClass::ECore,
+                                    CoreSlot {
+                                        class: CoreClass::ECore,
+                                        index: e,
+                                    },
+                                )
+                            }
+                        }
+                        (Some(ip), None) => {
+                            ready_p.pop();
+                            let p = p_idle.take_lowest().unwrap();
+                            (
+                                ip.rev_tid.0,
+                                CoreClass::PCore,
+                                CoreSlot {
+                                    class: CoreClass::PCore,
+                                    index: p,
+                                },
+                            )
+                        }
+                        (None, Some(ie)) => {
+                            ready_e.pop();
+                            let e = e_idle.take_lowest().unwrap();
+                            (
+                                ie.rev_tid.0,
+                                CoreClass::ECore,
+                                CoreSlot {
+                                    class: CoreClass::ECore,
+                                    index: e,
+                                },
+                            )
+                        }
+                        (None, None) => break,
+                    };
+
+                    let dur = tasks[tid].duration_ms;
+                    let end = now_ms.saturating_add(dur);
+                    let release_slot = if dur == 0 {
+                        match slot.class {
+                            CoreClass::PCore => p_idle.release(slot.index),
+                            CoreClass::ECore => e_idle.release(slot.index),
+                        }
+                        None
+                    } else {
+                        match slot.class {
+                            CoreClass::PCore => {
+                                p_core_busy_ms = p_core_busy_ms.saturating_add(dur);
+                            }
+                            CoreClass::ECore => {
+                                e_core_busy_ms = e_core_busy_ms.saturating_add(dur);
+                            }
+                        }
+                        Some(slot)
+                    };
+
+                    running.push(Reverse((end, tid, release_slot)));
+                    scheduled_tasks.push(ScheduledTask {
+                        crate_name: self.nodes[tasks[tid].crate_idx].name.clone(),
+                        stage: tasks[tid].stage,
+                        start_ms: now_ms,
+                        end_ms: end,
+                        duration_ms: dur,
+                        core: slot,
+                        preferred_class: pref,
+                        critical_path_weight_ms: b_level[tid],
+                        wave: wave_depth[tid],
+                        is_critical_path: is_cp[tid],
+                    });
+                    dispatched = true;
                 }
             }
 
             if !dispatched && scheduled_tasks.len() < num_tasks {
-                // Advance clock to the earliest running task completion.
-                if let Some(next_time) = running.iter().map(|&(fin, _)| fin).min() {
+                if let Some(&Reverse((next_time, _, _))) = running.peek() {
                     now_ms = next_time.max(now_ms);
                 } else {
-                    // Fallback: advance to earliest ready task.
-                    if let Some(next_ready) =
-                        ready_pool.iter().map(|&tid| earliest_ready[tid]).min()
-                    {
-                        now_ms = next_ready;
-                    } else {
-                        break;
-                    }
+                    // Fail cleanly instead of spinning forever if spillover is disabled
+                    // and a required core class has zero cores configured.
+                    return Err(DagError::NoCoresConfigured);
                 }
             }
         }
 
-        let makespan_ms = scheduled_tasks.iter().map(|t| t.end_ms).max().unwrap_or(0);
-        let total_cpu_ms = scheduled_tasks
-            .iter()
-            .fold(0u64, |acc, t| acc.saturating_add(t.duration_ms));
+        let mut makespan_ms = 0u64;
+        let mut total_cpu_ms = 0u64;
+        let mut max_wave = 0usize;
+        for t in &scheduled_tasks {
+            if t.end_ms > makespan_ms {
+                makespan_ms = t.end_ms;
+            }
+            total_cpu_ms = total_cpu_ms.saturating_add(t.duration_ms);
+            if t.wave > max_wave {
+                max_wave = t.wave;
+            }
+        }
 
-        // 4. Aggregate wave summaries.
-        let max_wave = scheduled_tasks.iter().map(|t| t.wave).max().unwrap_or(0);
+        // 4. Single-pass O(T) wave bucketing.
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); max_wave + 1];
+        for (idx, t) in scheduled_tasks.iter().enumerate() {
+            buckets[t.wave].push(idx);
+        }
+
         let mut waves = Vec::with_capacity(max_wave + 1);
-        for w in 0..=max_wave {
-            let mut wt: Vec<&ScheduledTask> =
-                scheduled_tasks.iter().filter(|t| t.wave == w).collect();
-            if wt.is_empty() {
+        for (w, mut idxs) in buckets.into_iter().enumerate() {
+            if idxs.is_empty() {
                 continue;
             }
-            wt.sort_by(|a, b| {
-                b.critical_path_weight_ms
-                    .cmp(&a.critical_path_weight_ms)
-                    .then_with(|| b.duration_ms.cmp(&a.duration_ms))
+            idxs.sort_by(|&a, &b| {
+                scheduled_tasks[b]
+                    .critical_path_weight_ms
+                    .cmp(&scheduled_tasks[a].critical_path_weight_ms)
+                    .then_with(|| {
+                        scheduled_tasks[b]
+                            .duration_ms
+                            .cmp(&scheduled_tasks[a].duration_ms)
+                    })
             });
-            let start_ms = wt.iter().map(|t| t.start_ms).min().unwrap_or(0);
-            let end_ms = wt.iter().map(|t| t.end_ms).max().unwrap_or(0);
-            let wave_cpu = wt
-                .iter()
-                .fold(0u64, |acc, t| acc.saturating_add(t.duration_ms));
-            let top_crates = wt
+            let mut start_ms = u64::MAX;
+            let mut end_ms = 0u64;
+            let mut wave_cpu = 0u64;
+            for &i in &idxs {
+                let t = &scheduled_tasks[i];
+                if t.start_ms < start_ms {
+                    start_ms = t.start_ms;
+                }
+                if t.end_ms > end_ms {
+                    end_ms = t.end_ms;
+                }
+                wave_cpu = wave_cpu.saturating_add(t.duration_ms);
+            }
+            let top_crates = idxs
                 .iter()
                 .take(4)
-                .map(|t| format!("{}:{}", t.crate_name, t.stage))
+                .map(|&i| {
+                    let t = &scheduled_tasks[i];
+                    format!("{}:{}", t.crate_name, t.stage)
+                })
                 .collect();
             waves.push(WaveSummary {
                 wave_index: w,
-                task_count: wt.len(),
+                task_count: idxs.len(),
                 start_ms,
                 end_ms,
                 total_cpu_ms: wave_cpu,

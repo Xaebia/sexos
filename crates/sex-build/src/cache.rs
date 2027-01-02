@@ -5,9 +5,9 @@
 //! Pure-Rust `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, integer-only
 //! FIPS 180-4 SHA-256.
 
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -54,6 +54,24 @@ pub const SHA256_LEN_BYTES: usize = 32;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Digest(pub [u8; 32]);
 
+const HEX_ENCODE_LUT: [u8; 16] = *b"0123456789abcdef";
+
+const HEX_DECODE_LUT: [u8; 256] = {
+    let mut lut = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 10 {
+        lut[b'0' as usize + i] = i as u8;
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 6 {
+        lut[b'a' as usize + j] = (10 + j) as u8;
+        lut[b'A' as usize + j] = (10 + j) as u8;
+        j += 1;
+    }
+    lut
+};
+
 impl Digest {
     pub const ZERO: Self = Self([0u8; 32]);
 
@@ -63,11 +81,10 @@ impl Digest {
 
     /// Formats the digest as 64 lowercase hexadecimal characters.
     pub fn to_hex(&self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut s = String::with_capacity(64);
         for &b in &self.0 {
-            s.push(HEX[(b >> 4) as usize] as char);
-            s.push(HEX[(b & 0x0f) as usize] as char);
+            s.push(HEX_ENCODE_LUT[(b >> 4) as usize] as char);
+            s.push(HEX_ENCODE_LUT[(b & 0x0f) as usize] as char);
         }
         s
     }
@@ -79,21 +96,17 @@ impl Digest {
             return None;
         }
         let mut out = [0u8; 32];
-        for i in 0..32 {
-            let hi = hex_nibble(bytes[i * 2])?;
-            let lo = hex_nibble(bytes[i * 2 + 1])?;
-            out[i] = (hi << 4) | lo;
+        let mut bad = 0u8;
+        for (dst, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+            let hi = HEX_DECODE_LUT[pair[0] as usize];
+            let lo = HEX_DECODE_LUT[pair[1] as usize];
+            bad |= hi | lo;
+            *dst = (hi << 4) | lo;
+        }
+        if (bad & 0xF0) != 0 {
+            return None;
         }
         Some(Self(out))
-    }
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
     }
 }
 
@@ -149,20 +162,17 @@ impl Sha256 {
             }
         }
 
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            self.compress(&block);
-            data = &data[64..];
-        }
-
-        if !data.is_empty() {
-            self.buffer[..data.len()].copy_from_slice(data);
-            self.buffer_len = data.len();
+        let mut chunks = data.chunks_exact(64);
+        self.compress_chunks(&mut chunks);
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buffer[..rem.len()].copy_from_slice(rem);
+            self.buffer_len = rem.len();
         }
     }
 
     /// Updates the hasher with a length-prefixed byte slice (prevents ambiguity).
+    #[inline]
     pub fn update_len_prefixed(&mut self, bytes: &[u8]) {
         self.update(&(bytes.len() as u64).to_le_bytes());
         self.update(bytes);
@@ -174,17 +184,13 @@ impl Sha256 {
         self.buffer_len += 1;
 
         if self.buffer_len > 56 {
-            for b in &mut self.buffer[self.buffer_len..64] {
-                *b = 0;
-            }
+            self.buffer[self.buffer_len..64].fill(0);
             let block = self.buffer;
             self.compress(&block);
             self.buffer_len = 0;
         }
 
-        for b in &mut self.buffer[self.buffer_len..56] {
-            *b = 0;
-        }
+        self.buffer[self.buffer_len..56].fill(0);
         self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
         let block = self.buffer;
         self.compress(&block);
@@ -196,57 +202,155 @@ impl Sha256 {
         Digest(out)
     }
 
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
+    #[inline]
+    fn compress_chunks(&mut self, chunks: &mut core::slice::ChunksExact<'_, u8>) {
+        let mut st = self.state;
+        for chunk in chunks {
+            if let Ok(block) = <&[u8; 64]>::try_from(chunk) {
+                sha256_compress_state(&mut st, block);
+            }
         }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
+        self.state = st;
     }
+
+    #[inline]
+    fn compress(&mut self, block: &[u8; 64]) {
+        sha256_compress_state(&mut self.state, block);
+    }
+}
+
+#[inline(always)]
+fn sha256_compress_state(state: &mut [u32; 8], block: &[u8; 64]) {
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn round(
+        a: u32,
+        b: u32,
+        c: u32,
+        d: &mut u32,
+        e: u32,
+        f: u32,
+        g: u32,
+        h: &mut u32,
+        k: u32,
+        w: u32,
+    ) {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = (*h)
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(k)
+            .wrapping_add(w);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        *d = d.wrapping_add(temp1);
+        *h = temp1.wrapping_add(s0.wrapping_add(maj));
+    }
+
+    #[inline(always)]
+    fn expand(w: &mut [u32; 16], idx: usize) -> u32 {
+        let w1 = w[(idx + 1) & 15];
+        let w14 = w[(idx + 14) & 15];
+        let s0 = w1.rotate_right(7) ^ w1.rotate_right(18) ^ (w1 >> 3);
+        let s1 = w14.rotate_right(17) ^ w14.rotate_right(19) ^ (w14 >> 10);
+        w[idx] = w[idx]
+            .wrapping_add(s0)
+            .wrapping_add(w[(idx + 9) & 15])
+            .wrapping_add(s1);
+        w[idx]
+    }
+
+    let mut w = [
+        u32::from_be_bytes([block[0], block[1], block[2], block[3]]),
+        u32::from_be_bytes([block[4], block[5], block[6], block[7]]),
+        u32::from_be_bytes([block[8], block[9], block[10], block[11]]),
+        u32::from_be_bytes([block[12], block[13], block[14], block[15]]),
+        u32::from_be_bytes([block[16], block[17], block[18], block[19]]),
+        u32::from_be_bytes([block[20], block[21], block[22], block[23]]),
+        u32::from_be_bytes([block[24], block[25], block[26], block[27]]),
+        u32::from_be_bytes([block[28], block[29], block[30], block[31]]),
+        u32::from_be_bytes([block[32], block[33], block[34], block[35]]),
+        u32::from_be_bytes([block[36], block[37], block[38], block[39]]),
+        u32::from_be_bytes([block[40], block[41], block[42], block[43]]),
+        u32::from_be_bytes([block[44], block[45], block[46], block[47]]),
+        u32::from_be_bytes([block[48], block[49], block[50], block[51]]),
+        u32::from_be_bytes([block[52], block[53], block[54], block[55]]),
+        u32::from_be_bytes([block[56], block[57], block[58], block[59]]),
+        u32::from_be_bytes([block[60], block[61], block[62], block[63]]),
+    ];
+
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+
+    // Rounds 0..16
+    round(a, b, c, &mut d, e, f, g, &mut h, SHA256_K[0], w[0]);
+    round(h, a, b, &mut c, d, e, f, &mut g, SHA256_K[1], w[1]);
+    round(g, h, a, &mut b, c, d, e, &mut f, SHA256_K[2], w[2]);
+    round(f, g, h, &mut a, b, c, d, &mut e, SHA256_K[3], w[3]);
+    round(e, f, g, &mut h, a, b, c, &mut d, SHA256_K[4], w[4]);
+    round(d, e, f, &mut g, h, a, b, &mut c, SHA256_K[5], w[5]);
+    round(c, d, e, &mut f, g, h, a, &mut b, SHA256_K[6], w[6]);
+    round(b, c, d, &mut e, f, g, h, &mut a, SHA256_K[7], w[7]);
+
+    round(a, b, c, &mut d, e, f, g, &mut h, SHA256_K[8], w[8]);
+    round(h, a, b, &mut c, d, e, f, &mut g, SHA256_K[9], w[9]);
+    round(g, h, a, &mut b, c, d, e, &mut f, SHA256_K[10], w[10]);
+    round(f, g, h, &mut a, b, c, d, &mut e, SHA256_K[11], w[11]);
+    round(e, f, g, &mut h, a, b, c, &mut d, SHA256_K[12], w[12]);
+    round(d, e, f, &mut g, h, a, b, &mut c, SHA256_K[13], w[13]);
+    round(c, d, e, &mut f, g, h, a, &mut b, SHA256_K[14], w[14]);
+    round(b, c, d, &mut e, f, g, h, &mut a, SHA256_K[15], w[15]);
+
+    macro_rules! rounds16 {
+        ($base:expr) => {{
+            let w0 = expand(&mut w, 0);
+            round(a, b, c, &mut d, e, f, g, &mut h, SHA256_K[$base], w0);
+            let w1 = expand(&mut w, 1);
+            round(h, a, b, &mut c, d, e, f, &mut g, SHA256_K[$base + 1], w1);
+            let w2 = expand(&mut w, 2);
+            round(g, h, a, &mut b, c, d, e, &mut f, SHA256_K[$base + 2], w2);
+            let w3 = expand(&mut w, 3);
+            round(f, g, h, &mut a, b, c, d, &mut e, SHA256_K[$base + 3], w3);
+            let w4 = expand(&mut w, 4);
+            round(e, f, g, &mut h, a, b, c, &mut d, SHA256_K[$base + 4], w4);
+            let w5 = expand(&mut w, 5);
+            round(d, e, f, &mut g, h, a, b, &mut c, SHA256_K[$base + 5], w5);
+            let w6 = expand(&mut w, 6);
+            round(c, d, e, &mut f, g, h, a, &mut b, SHA256_K[$base + 6], w6);
+            let w7 = expand(&mut w, 7);
+            round(b, c, d, &mut e, f, g, h, &mut a, SHA256_K[$base + 7], w7);
+
+            let w8 = expand(&mut w, 8);
+            round(a, b, c, &mut d, e, f, g, &mut h, SHA256_K[$base + 8], w8);
+            let w9 = expand(&mut w, 9);
+            round(h, a, b, &mut c, d, e, f, &mut g, SHA256_K[$base + 9], w9);
+            let w10 = expand(&mut w, 10);
+            round(g, h, a, &mut b, c, d, e, &mut f, SHA256_K[$base + 10], w10);
+            let w11 = expand(&mut w, 11);
+            round(f, g, h, &mut a, b, c, d, &mut e, SHA256_K[$base + 11], w11);
+            let w12 = expand(&mut w, 12);
+            round(e, f, g, &mut h, a, b, c, &mut d, SHA256_K[$base + 12], w12);
+            let w13 = expand(&mut w, 13);
+            round(d, e, f, &mut g, h, a, b, &mut c, SHA256_K[$base + 13], w13);
+            let w14 = expand(&mut w, 14);
+            round(c, d, e, &mut f, g, h, a, &mut b, SHA256_K[$base + 14], w14);
+            let w15 = expand(&mut w, 15);
+            round(b, c, d, &mut e, f, g, h, &mut a, SHA256_K[$base + 15], w15);
+        }};
+    }
+
+    rounds16!(16);
+    rounds16!(32);
+    rounds16!(48);
+
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
 }
 
 /// One-shot SHA-256 helper.
@@ -274,6 +378,40 @@ pub struct MerkleEntry {
     pub content_hash: Digest,
 }
 
+/// Fast fixed-size 2-block SHA-256 for internal Merkle nodes:
+/// `MERKLE_NODE_DOMAIN` (24B) || `left` (32B) || `right` (32B) = 88 bytes (704 bits).
+#[inline]
+fn hash_merkle_node(left: &Digest, right: &Digest) -> Digest {
+    let mut b0 = [0u8; 64];
+    b0[..24].copy_from_slice(MERKLE_NODE_DOMAIN);
+    b0[24..56].copy_from_slice(&left.0);
+    b0[56..64].copy_from_slice(&right.0[..8]);
+
+    let mut b1 = [0u8; 64];
+    b1[..24].copy_from_slice(&right.0[8..32]);
+    b1[24] = 0x80;
+    b1[56..64].copy_from_slice(&(88u64 * 8).to_be_bytes());
+
+    let mut h = Sha256::new();
+    h.compress(&b0);
+    h.compress(&b1);
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    Digest(out)
+}
+
+#[inline]
+fn hash_merkle_leaf(e: &MerkleEntry) -> Digest {
+    let mut h = Sha256::new();
+    h.update(MERKLE_LEAF_DOMAIN);
+    h.update_len_prefixed(e.path.as_bytes());
+    h.update(e.content_hash.as_bytes());
+    h.finalize()
+}
+
 /// Computes the canonical balanced binary Merkle root over a set of file entries.
 ///
 /// Entries are sorted deterministically by `(path, content_hash)` so filesystem
@@ -283,42 +421,38 @@ pub fn compute_merkle_root(entries: &[MerkleEntry]) -> Digest {
         return sha256(MERKLE_EMPTY_DOMAIN);
     }
 
-    let mut sorted: Vec<&MerkleEntry> = entries.iter().collect();
-    sorted.sort_by(|a, b| {
-        a.path
-            .cmp(&b.path)
-            .then_with(|| a.content_hash.cmp(&b.content_hash))
+    let already_sorted = entries.windows(2).all(|w| {
+        w[0].path
+            .cmp(&w[1].path)
+            .then_with(|| w[0].content_hash.cmp(&w[1].content_hash))
+            != core::cmp::Ordering::Greater
     });
 
-    let mut level: Vec<Digest> = sorted
-        .into_iter()
-        .map(|e| {
-            let mut h = Sha256::new();
-            h.update(MERKLE_LEAF_DOMAIN);
-            h.update_len_prefixed(e.path.as_bytes());
-            h.update(e.content_hash.as_bytes());
-            h.finalize()
-        })
-        .collect();
+    let mut level: Vec<Digest> = if already_sorted {
+        entries.iter().map(hash_merkle_leaf).collect()
+    } else {
+        let mut sorted: Vec<&MerkleEntry> = entries.iter().collect();
+        sorted.sort_unstable_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| a.content_hash.cmp(&b.content_hash))
+        });
+        sorted.into_iter().map(hash_merkle_leaf).collect()
+    };
 
+    // In-place bottom-up tree reduction: zero intermediate Vec allocations.
     while level.len() > 1 {
-        let mut next = Vec::with_capacity(level.len().div_ceil(2));
-        let mut i = 0;
-        while i < level.len() {
-            let left = level[i];
-            let right = if i + 1 < level.len() {
-                level[i + 1]
-            } else {
-                left
-            };
-            let mut h = Sha256::new();
-            h.update(MERKLE_NODE_DOMAIN);
-            h.update(left.as_bytes());
-            h.update(right.as_bytes());
-            next.push(h.finalize());
-            i += 2;
+        let pairs = level.len() / 2;
+        for p in 0..pairs {
+            level[p] = hash_merkle_node(&level[p * 2], &level[p * 2 + 1]);
         }
-        level = next;
+        if (level.len() & 1) != 0 {
+            let last = level[level.len() - 1];
+            level[pairs] = hash_merkle_node(&last, &last);
+            level.truncate(pairs + 1);
+        } else {
+            level.truncate(pairs);
+        }
     }
 
     level[0]
@@ -361,12 +495,26 @@ impl ArtifactKey {
         h.update_len_prefixed(inputs.profile.as_bytes());
         h.update_len_prefixed(inputs.rustflags.as_bytes());
 
-        let mut deps: Vec<(&str, Digest)> = inputs.dep_rmeta_hashes.to_vec();
-        deps.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+        let deps = inputs.dep_rmeta_hashes;
         h.update(&(deps.len() as u64).to_le_bytes());
-        for (name, digest) in deps {
-            h.update_len_prefixed(name.as_bytes());
-            h.update(digest.as_bytes());
+        let already_sorted = deps.windows(2).all(|w| {
+            w[0].0
+                .cmp(w[1].0)
+                .then_with(|| w[0].1.cmp(&w[1].1))
+                != core::cmp::Ordering::Greater
+        });
+        if already_sorted {
+            for &(name, digest) in deps {
+                h.update_len_prefixed(name.as_bytes());
+                h.update(digest.as_bytes());
+            }
+        } else {
+            let mut sorted: Vec<(&str, Digest)> = deps.to_vec();
+            sorted.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+            for (name, digest) in sorted {
+                h.update_len_prefixed(name.as_bytes());
+                h.update(digest.as_bytes());
+            }
         }
 
         Self(h.finalize())
@@ -521,6 +669,15 @@ impl CacheTelemetry {
 
     /// Parses telemetry from a key=value manifest string.
     pub fn from_manifest_string(text: &str) -> Option<Self> {
+        let bytes = text.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if (b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r')
+                || b == 0x7F
+                || (b == 0xC2 && bytes.get(i + 1).is_some_and(|&n| (0x80..=0x9F).contains(&n)))
+            {
+                return None;
+            }
+        }
         let mut t = Self {
             lookups: 0,
             hits: 0,
@@ -563,11 +720,39 @@ impl CacheTelemetry {
     }
 }
 
-/// In-memory content-addressed Merkle build cache index with LRU eviction.
+const LRU_NIL: u32 = u32::MAX;
+const TABLE_EMPTY: u32 = u32::MAX;
+const INITIAL_TABLE_CAP: usize = 16;
+
+#[derive(Clone, Debug)]
+struct LruSlot {
+    entry: CacheEntry,
+    prev: u32,
+    next: u32,
+}
+
+#[inline]
+fn artifact_key_hash(key: &ArtifactKey) -> usize {
+    let b = &key.0.0;
+    let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let w1 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let w2 = u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
+    let w3 = u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
+    let mixed = w0 ^ w1.rotate_left(17) ^ w2.rotate_left(33) ^ w3.rotate_left(49);
+    mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize
+}
+
+/// In-memory content-addressed Merkle build cache index with O(1) hash lookup
+/// and O(1) intrusive-arena LRU eviction.
 #[derive(Clone, Debug)]
 pub struct BuildCache {
     policy: CachePolicy,
-    entries: BTreeMap<ArtifactKey, CacheEntry>,
+    slots: Vec<Option<LruSlot>>,
+    free_slots: Vec<u32>,
+    table: Vec<u32>,
+    len: usize,
+    lru_head: u32,
+    lru_tail: u32,
     used_bytes: u64,
     tick: u64,
     lookups: u64,
@@ -582,7 +767,12 @@ impl BuildCache {
     pub fn new(policy: CachePolicy) -> Self {
         Self {
             policy,
-            entries: BTreeMap::new(),
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            table: vec![TABLE_EMPTY; INITIAL_TABLE_CAP],
+            len: 0,
+            lru_head: LRU_NIL,
+            lru_tail: LRU_NIL,
             used_bytes: 0,
             tick: 0,
             lookups: 0,
@@ -599,31 +789,169 @@ impl BuildCache {
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len == 0
     }
 
     pub fn used_bytes(&self) -> u64 {
         self.used_bytes
     }
 
+    #[inline]
+    fn table_find(&self, key: &ArtifactKey) -> Option<(usize, u32)> {
+        let mask = self.table.len() - 1;
+        let mut pos = artifact_key_hash(key) & mask;
+        loop {
+            let slot_idx = self.table[pos];
+            if slot_idx == TABLE_EMPTY {
+                return None;
+            }
+            if let Some(ref slot) = self.slots[slot_idx as usize] {
+                if slot.entry.key == *key {
+                    return Some((pos, slot_idx));
+                }
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn table_grow(&mut self) {
+        let new_cap = self.table.len().saturating_mul(2).max(INITIAL_TABLE_CAP);
+        let mask = new_cap - 1;
+        let mut new_table = vec![TABLE_EMPTY; new_cap];
+        for (idx, maybe_slot) in self.slots.iter().enumerate() {
+            if let Some(ref slot) = maybe_slot {
+                let mut pos = artifact_key_hash(&slot.entry.key) & mask;
+                while new_table[pos] != TABLE_EMPTY {
+                    pos = (pos + 1) & mask;
+                }
+                new_table[pos] = idx as u32;
+            }
+        }
+        self.table = new_table;
+    }
+
+    #[inline]
+    fn table_insert(&mut self, key: &ArtifactKey, slot_idx: u32) {
+        if (self.len + 1).saturating_mul(2) > self.table.len() {
+            self.table_grow();
+        }
+        let mask = self.table.len() - 1;
+        let mut pos = artifact_key_hash(key) & mask;
+        while self.table[pos] != TABLE_EMPTY {
+            pos = (pos + 1) & mask;
+        }
+        self.table[pos] = slot_idx;
+    }
+
+    /// Backward-shift deletion keeps probe chains tombstone-free under infinite churn.
+    #[inline]
+    fn table_remove_at(&mut self, pos: usize) {
+        let mask = self.table.len() - 1;
+        let mut hole = pos;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let slot_idx = self.table[cur];
+            if slot_idx == TABLE_EMPTY {
+                self.table[hole] = TABLE_EMPTY;
+                break;
+            }
+            let natural = if let Some(ref slot) = self.slots[slot_idx as usize] {
+                artifact_key_hash(&slot.entry.key) & mask
+            } else {
+                cur
+            };
+            let dist_cur = cur.wrapping_sub(natural) & mask;
+            let dist_hole = hole.wrapping_sub(natural) & mask;
+            if dist_hole < dist_cur {
+                self.table[hole] = slot_idx;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn lru_unlink(&mut self, slot_idx: u32) {
+        let (prev, next) = match self.slots[slot_idx as usize] {
+            Some(ref s) => (s.prev, s.next),
+            None => return,
+        };
+        if prev != LRU_NIL {
+            if let Some(ref mut p) = self.slots[prev as usize] {
+                p.next = next;
+            }
+        } else {
+            self.lru_head = next;
+        }
+        if next != LRU_NIL {
+            if let Some(ref mut n) = self.slots[next as usize] {
+                n.prev = prev;
+            }
+        } else {
+            self.lru_tail = prev;
+        }
+        if let Some(ref mut s) = self.slots[slot_idx as usize] {
+            s.prev = LRU_NIL;
+            s.next = LRU_NIL;
+        }
+    }
+
+    #[inline]
+    fn lru_push_tail(&mut self, slot_idx: u32) {
+        let old_tail = self.lru_tail;
+        if let Some(ref mut s) = self.slots[slot_idx as usize] {
+            s.prev = old_tail;
+            s.next = LRU_NIL;
+        }
+        if old_tail != LRU_NIL {
+            if let Some(ref mut t) = self.slots[old_tail as usize] {
+                t.next = slot_idx;
+            }
+        } else {
+            self.lru_head = slot_idx;
+        }
+        self.lru_tail = slot_idx;
+    }
+
+    #[inline]
+    fn lru_move_to_tail(&mut self, slot_idx: u32) {
+        if slot_idx != self.lru_tail {
+            self.lru_unlink(slot_idx);
+            self.lru_push_tail(slot_idx);
+        }
+    }
+
+    fn remove_slot(&mut self, table_pos: usize, slot_idx: u32) -> Option<CacheEntry> {
+        self.table_remove_at(table_pos);
+        self.lru_unlink(slot_idx);
+        let removed = self.slots[slot_idx as usize].take();
+        if removed.is_some() {
+            self.len -= 1;
+            self.free_slots.push(slot_idx);
+        }
+        removed.map(|s| s.entry)
+    }
+
     /// Looks up an artifact by its content-addressed [`ArtifactKey`], updating
-    /// LRU recency and hit/saved-CPU telemetry.
+    /// LRU recency and hit/saved-CPU telemetry in O(1) time.
     pub fn lookup(&mut self, key: &ArtifactKey) -> Option<&CacheEntry> {
         self.lookups = self.lookups.saturating_add(1);
         self.tick = self.tick.saturating_add(1);
         let tick = self.tick;
 
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.last_access_tick = tick;
-            entry.hits = entry.hits.saturating_add(1);
+        if let Some((_pos, slot_idx)) = self.table_find(key) {
+            self.lru_move_to_tail(slot_idx);
+            let slot = self.slots[slot_idx as usize].as_mut()?;
+            slot.entry.last_access_tick = tick;
+            slot.entry.hits = slot.entry.hits.saturating_add(1);
             self.hits = self.hits.saturating_add(1);
-            self.saved_cpu_ms = self.saved_cpu_ms.saturating_add(entry.compile_cpu_ms);
-            self.restored_bytes = self.restored_bytes.saturating_add(entry.size_bytes);
-            Some(entry)
+            self.saved_cpu_ms = self.saved_cpu_ms.saturating_add(slot.entry.compile_cpu_ms);
+            self.restored_bytes = self.restored_bytes.saturating_add(slot.entry.size_bytes);
+            Some(&slot.entry)
         } else {
             self.misses = self.misses.saturating_add(1);
             None
@@ -631,7 +959,8 @@ impl BuildCache {
     }
 
     /// Inserts or replaces a cached artifact, evicting least-recently-used
-    /// entries until both `max_bytes` and `max_entries` are respected.
+    /// entries in O(1) per eviction until both `max_bytes` and `max_entries`
+    /// are respected.
     ///
     /// Returns the list of evicted [`ArtifactKey`]s in eviction order.
     pub fn insert(
@@ -646,8 +975,10 @@ impl BuildCache {
         self.tick = self.tick.saturating_add(1);
 
         // If replacing an existing key, subtract its old byte count first.
-        if let Some(old) = self.entries.remove(&key) {
-            self.used_bytes = self.used_bytes.saturating_sub(old.size_bytes);
+        if let Some((pos, slot_idx)) = self.table_find(&key) {
+            if let Some(old) = self.remove_slot(pos, slot_idx) {
+                self.used_bytes = self.used_bytes.saturating_sub(old.size_bytes);
+            }
         }
 
         let mut evicted = Vec::new();
@@ -657,12 +988,20 @@ impl BuildCache {
             return evicted;
         }
 
-        while !self.entries.is_empty()
+        while self.len > 0
             && (self.used_bytes.saturating_add(size_bytes) > self.policy.max_bytes
-                || self.entries.len() >= self.policy.max_entries)
+                || self.len >= self.policy.max_entries)
         {
-            if let Some(victim_key) = self.find_lru_key() {
-                if let Some(victim) = self.entries.remove(&victim_key) {
+            let victim_slot = self.lru_head;
+            if victim_slot == LRU_NIL {
+                break;
+            }
+            let victim_key = match self.slots[victim_slot as usize] {
+                Some(ref s) => s.entry.key,
+                None => break,
+            };
+            if let Some((table_pos, _)) = self.table_find(&victim_key) {
+                if let Some(victim) = self.remove_slot(table_pos, victim_slot) {
                     self.used_bytes = self.used_bytes.saturating_sub(victim.size_bytes);
                     self.evictions = self.evictions.saturating_add(1);
                     evicted.push(victim_key);
@@ -683,16 +1022,25 @@ impl BuildCache {
             hits: 0,
             restore_mode: self.policy.restore_mode,
         };
-        self.used_bytes = self.used_bytes.saturating_add(size_bytes);
-        self.entries.insert(key, entry);
-        evicted
-    }
+        let slot_node = LruSlot {
+            entry,
+            prev: LRU_NIL,
+            next: LRU_NIL,
+        };
+        let slot_idx = if let Some(free_idx) = self.free_slots.pop() {
+            self.slots[free_idx as usize] = Some(slot_node);
+            free_idx
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push(Some(slot_node));
+            idx
+        };
 
-    fn find_lru_key(&self) -> Option<ArtifactKey> {
-        self.entries
-            .iter()
-            .min_by_key(|(&k, e)| (e.last_access_tick, k))
-            .map(|(&k, _)| k)
+        self.len += 1;
+        self.used_bytes = self.used_bytes.saturating_add(size_bytes);
+        self.table_insert(&key, slot_idx);
+        self.lru_push_tail(slot_idx);
+        evicted
     }
 
     /// Returns a snapshot of cache hit-rate, eviction, and saved-CPU telemetry.
@@ -702,7 +1050,7 @@ impl BuildCache {
             hits: self.hits,
             misses: self.misses,
             evictions: self.evictions,
-            entries: self.entries.len(),
+            entries: self.len,
             used_bytes: self.used_bytes,
             max_bytes: self.policy.max_bytes,
             saved_cpu_ms: self.saved_cpu_ms,

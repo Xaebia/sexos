@@ -51,13 +51,11 @@ impl fmt::Display for ForbiddenInstruction {
 /// - `0F C7 /3` (`(b2 >> 3) & 7 == 3 && (b2 >> 6) != 3`): `XRSTORS` (memory form)
 #[inline]
 pub const fn classify_after_0f(b1: u8, b2: u8) -> Option<ForbiddenInstruction> {
-    let reg = (b2 >> 3) & 7;
-    let memory = (b2 >> 6) != 3;
     if b1 == 0x01 && b2 == 0xEF {
         Some(ForbiddenInstruction::Wrpkru)
-    } else if b1 == 0xAE && reg == 5 && memory {
+    } else if b1 == 0xAE && (b2 & 0x38) == 0x28 && b2 < 0xC0 {
         Some(ForbiddenInstruction::Xrstor)
-    } else if b1 == 0xC7 && reg == 3 && memory {
+    } else if b1 == 0xC7 && (b2 & 0x38) == 0x18 && b2 < 0xC0 {
         Some(ForbiddenInstruction::Xrstors)
     } else {
         None
@@ -146,74 +144,134 @@ impl fmt::Display for ScanError {
     }
 }
 
+#[inline(always)]
+fn scan_swar_word<F: FnMut(usize, ForbiddenInstruction)>(
+    data: &[u8],
+    base: usize,
+    word: u64,
+    x: u64,
+    mut mask: u64,
+    on_hit: &mut F,
+) {
+    while mask != 0 {
+        let lane = (mask.trailing_zeros() >> 3) as usize;
+        mask &= mask - 1;
+        // Filter the rare SWAR borrow false positive (`0x0F`, `0x0E`) directly
+        // from the XORed register without reloading `data[pos]`.
+        if ((x >> (lane * 8)) & 0xFF) == 0 {
+            let pos = base + lane;
+            let (b1, b2) = if lane <= 5 {
+                let shifted = word >> ((lane + 1) * 8);
+                (shifted as u8, (shifted >> 8) as u8)
+            } else {
+                (data[pos + 1], data[pos + 2])
+            };
+            if let Some(inst) = classify_after_0f(b1, b2) {
+                on_hit(pos, inst);
+            }
+        }
+    }
+}
+
+/// Zero-allocation 64-byte SIMD-friendly `0x0F` pre-filter + 64-bit SWAR scanner
+/// invoking `on_hit` in strict ascending offset order for every forbidden 3-byte sequence.
+pub(crate) fn scan_slice_swar_each<F: FnMut(usize, ForbiddenInstruction)>(
+    data: &[u8],
+    mut on_hit: F,
+) {
+    if data.len() < 3 {
+        return;
+    }
+    let limit = data.len() - 2;
+    let scan_head = &data[..limit];
+
+    let mut base = 0usize;
+    let mut chunks64 = scan_head.chunks_exact(64);
+    for chunk in &mut chunks64 {
+        // 4x16-byte lane-parallel reduction with zero loop-carried dependency:
+        // LLVM lowers this to 4x NEON `cmeq.16b` / SSE2 `pcmpeqb` + 3x `or`.
+        let mut lanes = [0u8; 16];
+        for i in 0..16 {
+            lanes[i] = u8::from(chunk[i] == 0x0F)
+                | u8::from(chunk[i + 16] == 0x0F)
+                | u8::from(chunk[i + 32] == 0x0F)
+                | u8::from(chunk[i + 48] == 0x0F);
+        }
+        if u128::from_ne_bytes(lanes) != 0 {
+            let mut sub = 0usize;
+            while sub < 64 {
+                let word = u64::from_le_bytes([
+                    chunk[sub],
+                    chunk[sub + 1],
+                    chunk[sub + 2],
+                    chunk[sub + 3],
+                    chunk[sub + 4],
+                    chunk[sub + 5],
+                    chunk[sub + 6],
+                    chunk[sub + 7],
+                ]);
+                let x = word ^ SWAR_0F;
+                let mask = x.wrapping_sub(SWAR_LO) & !x & SWAR_HI;
+                if mask != 0 {
+                    scan_swar_word(data, base + sub, word, x, mask, &mut on_hit);
+                }
+                sub += 8;
+            }
+        }
+        base += 64;
+    }
+
+    let mut chunks8 = chunks64.remainder().chunks_exact(8);
+    for chunk in &mut chunks8 {
+        let word = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let x = word ^ SWAR_0F;
+        let mask = x.wrapping_sub(SWAR_LO) & !x & SWAR_HI;
+        if mask != 0 {
+            scan_swar_word(data, base, word, x, mask, &mut on_hit);
+        }
+        base += 8;
+    }
+
+    // Scalar tail for the remaining `< 8` positions up to `limit`.
+    for pos in base..limit {
+        if data[pos] == 0x0F {
+            if let Some(inst) = classify_after_0f(data[pos + 1], data[pos + 2]) {
+                on_hit(pos, inst);
+            }
+        }
+    }
+}
+
 /// Scans a raw executable byte slice using 64-bit SWAR `0x0F`-byte detection.
 ///
 /// Returns `(byte_offset, ForbiddenInstruction)` for every matching 3-byte
 /// sequence at any alignment, including sequences crossing 8-byte word boundaries.
 pub fn scan_slice_swar(data: &[u8]) -> Vec<(usize, ForbiddenInstruction)> {
     let mut hits = Vec::new();
-    if data.len() < 3 {
-        return hits;
-    }
-    let limit = data.len() - 2;
-
-    let mut base = 0usize;
-    let chunks = data[..limit].chunks_exact(8);
-    let rem_start = chunks.len() * 8;
-
-    for chunk in chunks {
-        let word = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        let x = word ^ SWAR_0F;
-        let mut mask = x.wrapping_sub(SWAR_LO) & !x & SWAR_HI;
-
-        while mask != 0 {
-            let lane = (mask.trailing_zeros() / 8) as usize;
-            mask &= mask - 1;
-            let pos = base + lane;
-            // Re-verify `data[pos] == 0x0F` to filter the rare SWAR borrow false
-            // positive when byte `lane-1` is `0x0F` and byte `lane` is `0x0E`.
-            if data[pos] == 0x0F {
-                if let Some(inst) = classify_after_0f(data[pos + 1], data[pos + 2]) {
-                    hits.push((pos, inst));
-                }
-            }
-        }
-        base += 8;
-    }
-
-    // Scalar tail for the remaining `< 8` positions up to `limit`.
-    for pos in rem_start..limit {
-        if data[pos] == 0x0F {
-            if let Some(inst) = classify_after_0f(data[pos + 1], data[pos + 2]) {
-                hits.push((pos, inst));
-            }
-        }
-    }
-
+    scan_slice_swar_each(data, |pos, inst| hits.push((pos, inst)));
     hits
 }
 
 /// Scans a raw executable buffer and returns a [`ScanVerdict`].
 pub fn scan_raw_bytes(data: &[u8]) -> ScanVerdict {
-    let raw_hits = scan_slice_swar(data);
-    if raw_hits.is_empty() {
+    let mut findings = Vec::new();
+    scan_slice_swar_each(data, |off, instruction| {
+        findings.push(ScanFinding {
+            region: "raw".to_string(),
+            file_offset: off as u64,
+            virtual_address: off as u64,
+            instruction,
+            bytes: [data[off], data[off + 1], data[off + 2]],
+        });
+    });
+    if findings.is_empty() {
         ScanVerdict::Clean {
             bytes_scanned: data.len() as u64,
             regions_scanned: 1,
         }
     } else {
-        let findings = raw_hits
-            .into_iter()
-            .map(|(off, instruction)| ScanFinding {
-                region: "raw".to_string(),
-                file_offset: off as u64,
-                virtual_address: off as u64,
-                instruction,
-                bytes: [data[off], data[off + 1], data[off + 2]],
-            })
-            .collect();
         ScanVerdict::Forbidden {
             bytes_scanned: data.len() as u64,
             regions_scanned: 1,
@@ -284,7 +342,8 @@ pub fn list_exec_regions(data: &[u8]) -> Result<Vec<ExecRegion>, ScanError> {
     match e_type {
         1 => {
             // ET_REL: SHT_PROGBITS (1) sections with SHF_EXECINSTR (0x4).
-            let e_shoff = le64(data, 40) as usize;
+            let e_shoff =
+                usize::try_from(le64(data, 40)).map_err(|_| ScanError::TruncatedSectionHeaders)?;
             let e_shentsize = le16(data, 58) as usize;
             let e_shnum = le16(data, 60) as usize;
             let e_shstrndx = le16(data, 62) as usize;
@@ -301,11 +360,14 @@ pub fn list_exec_regions(data: &[u8]) -> Result<Vec<ExecRegion>, ScanError> {
 
             let shstrtab: &[u8] = if e_shstrndx < e_shnum {
                 let s = &data[e_shoff + e_shstrndx * e_shentsize..][..e_shentsize];
-                let off = le64(s, 24) as usize;
-                let sz = le64(s, 32) as usize;
-                match off.checked_add(sz) {
-                    Some(end) => data.get(off..end).unwrap_or(&[]),
-                    None => &[],
+                let off_ok = usize::try_from(le64(s, 24)).ok();
+                let sz_ok = usize::try_from(le64(s, 32)).ok();
+                match (off_ok, sz_ok) {
+                    (Some(off), Some(sz)) => match off.checked_add(sz) {
+                        Some(end) => data.get(off..end).unwrap_or(&[]),
+                        None => &[],
+                    },
+                    _ => &[],
                 }
             } else {
                 &[]
@@ -317,12 +379,16 @@ pub fn list_exec_regions(data: &[u8]) -> Result<Vec<ExecRegion>, ScanError> {
                 let sh_type = le32(sh, 4);
                 let sh_flags = le64(sh, 8);
                 let sh_addr = le64(sh, 16);
-                let sh_offset = le64(sh, 24) as usize;
-                let sh_size = le64(sh, 32) as usize;
+                let sh_offset_u64 = le64(sh, 24);
+                let sh_size_u64 = le64(sh, 32);
 
                 const SHT_PROGBITS: u32 = 1;
                 const SHF_EXECINSTR: u64 = 0x4;
                 if sh_type == SHT_PROGBITS && (sh_flags & SHF_EXECINSTR) != 0 {
+                    let sh_offset =
+                        usize::try_from(sh_offset_u64).map_err(|_| ScanError::SegmentOutOfBounds)?;
+                    let sh_size =
+                        usize::try_from(sh_size_u64).map_err(|_| ScanError::SegmentOutOfBounds)?;
                     let end = sh_offset
                         .checked_add(sh_size)
                         .ok_or(ScanError::SegmentOutOfBounds)?;
@@ -330,10 +396,10 @@ pub fn list_exec_regions(data: &[u8]) -> Result<Vec<ExecRegion>, ScanError> {
                         return Err(ScanError::SegmentOutOfBounds);
                     }
                     let va_end = sh_addr
-                        .checked_add(sh_size as u64)
+                        .checked_add(sh_size_u64)
                         .ok_or(ScanError::SegmentOutOfBounds)?;
                     if sh_size > 0 {
-                        file_ranges.push((sh_offset as u64, end as u64));
+                        file_ranges.push((sh_offset_u64, end as u64));
                         if sh_addr != 0 {
                             va_ranges.push((sh_addr, va_end));
                         }
@@ -350,7 +416,8 @@ pub fn list_exec_regions(data: &[u8]) -> Result<Vec<ExecRegion>, ScanError> {
         }
         2 | 3 => {
             // ET_EXEC (2) / ET_DYN (3): PT_LOAD (1) segments with PF_X (0x1).
-            let e_phoff = le64(data, 32) as usize;
+            let e_phoff =
+                usize::try_from(le64(data, 32)).map_err(|_| ScanError::TruncatedProgramHeaders)?;
             let e_phentsize = le16(data, 54) as usize;
             let e_phnum = le16(data, 56) as usize;
 
@@ -368,17 +435,21 @@ pub fn list_exec_regions(data: &[u8]) -> Result<Vec<ExecRegion>, ScanError> {
                 let ph = &data[e_phoff + idx * e_phentsize..][..e_phentsize];
                 let p_type = le32(ph, 0);
                 let p_flags = le32(ph, 4);
-                let p_offset = le64(ph, 8) as usize;
+                let p_offset_u64 = le64(ph, 8);
                 let p_vaddr = le64(ph, 16);
-                let p_filesz = le64(ph, 32) as usize;
+                let p_filesz_u64 = le64(ph, 32);
                 let p_memsz = le64(ph, 40);
 
                 const PT_LOAD: u32 = 1;
                 const PF_X: u32 = 0x1;
                 if p_type == PT_LOAD && (p_flags & PF_X) != 0 {
-                    if (p_filesz as u64) > p_memsz {
+                    if p_filesz_u64 > p_memsz {
                         return Err(ScanError::SegmentOutOfBounds);
                     }
+                    let p_offset =
+                        usize::try_from(p_offset_u64).map_err(|_| ScanError::SegmentOutOfBounds)?;
+                    let p_filesz =
+                        usize::try_from(p_filesz_u64).map_err(|_| ScanError::SegmentOutOfBounds)?;
                     let end = p_offset
                         .checked_add(p_filesz)
                         .ok_or(ScanError::SegmentOutOfBounds)?;
@@ -389,7 +460,7 @@ pub fn list_exec_regions(data: &[u8]) -> Result<Vec<ExecRegion>, ScanError> {
                         .checked_add(p_memsz)
                         .ok_or(ScanError::SegmentOutOfBounds)?;
                     if p_filesz > 0 {
-                        file_ranges.push((p_offset as u64, end as u64));
+                        file_ranges.push((p_offset_u64, end as u64));
                     }
                     if p_memsz > 0 {
                         va_ranges.push((p_vaddr, va_end));
@@ -409,16 +480,20 @@ pub fn list_exec_regions(data: &[u8]) -> Result<Vec<ExecRegion>, ScanError> {
 
     // Reject overlapping executable file or virtual-address ranges so seams
     // cannot be missed and hits cannot be double-counted or ambiguously aliased.
-    file_ranges.sort_by_key(|&(start, _)| start);
-    for pair in file_ranges.windows(2) {
-        if pair[0].1 > pair[1].0 {
-            return Err(ScanError::OverlappingSegments);
+    if file_ranges.len() > 1 {
+        file_ranges.sort_unstable_by_key(|&(start, _)| start);
+        for pair in file_ranges.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(ScanError::OverlappingSegments);
+            }
         }
     }
-    va_ranges.sort_by_key(|&(start, _)| start);
-    for pair in va_ranges.windows(2) {
-        if pair[0].1 > pair[1].0 {
-            return Err(ScanError::OverlappingSegments);
+    if va_ranges.len() > 1 {
+        va_ranges.sort_unstable_by_key(|&(start, _)| start);
+        for pair in va_ranges.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(ScanError::OverlappingSegments);
+            }
         }
     }
 
@@ -441,7 +516,7 @@ pub fn scan_elf_or_raw(data: &[u8]) -> Result<ScanVerdict, ScanError> {
         let slice = &data[region.file_offset..region.file_offset + region.size];
         bytes_scanned = bytes_scanned.saturating_add(slice.len() as u64);
 
-        for (rel_off, instruction) in scan_slice_swar(slice) {
+        scan_slice_swar_each(slice, |rel_off, instruction| {
             findings.push(ScanFinding {
                 region: region.name.clone(),
                 file_offset: (region.file_offset + rel_off) as u64,
@@ -449,7 +524,7 @@ pub fn scan_elf_or_raw(data: &[u8]) -> Result<ScanVerdict, ScanError> {
                 instruction,
                 bytes: [slice[rel_off], slice[rel_off + 1], slice[rel_off + 2]],
             });
-        }
+        });
     }
 
     if findings.is_empty() {

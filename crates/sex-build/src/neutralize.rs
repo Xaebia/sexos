@@ -25,14 +25,14 @@
 //! - Every rewrite runs a mandatory post-condition re-scan via [`scan_elf_or_raw`]
 //!   (or [`scan_raw_bytes`]) plus rolling cross-segment seam checking.
 
-use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::scan::{
-    classify_after_0f, list_exec_regions, scan_elf_or_raw, scan_raw_bytes, scan_slice_swar,
+    classify_after_0f, list_exec_regions, scan_elf_or_raw, scan_raw_bytes, scan_slice_swar_each,
     ExecRegion, ForbiddenInstruction, ScanError, ScanFinding,
 };
 
@@ -401,6 +401,7 @@ impl DecodedInsn {
 
 /// Decodes ModRM (+ optional SIB + displacement) starting at `idx`.
 /// Returns `(bytes_consumed, mod_bits, reg_bits, optional_disp_payload)`.
+#[inline]
 fn decode_modrm(code: &[u8], idx: usize) -> Option<(usize, u8, u8, Option<PayloadSpan>)> {
     let modrm = *code.get(idx)?;
     let mod_bits = modrm >> 6;
@@ -541,6 +542,7 @@ fn finish_modrm_imm(
 ///
 /// Returns `None` on any unsupported, `#UD`, truncated, or `> 15`-byte encoding
 /// so the caller always fails closed.
+#[inline]
 fn decode_x86_64_insn(code: &[u8]) -> Option<DecodedInsn> {
     if code.is_empty() {
         return None;
@@ -959,103 +961,189 @@ fn compute_branch_target(seg: &[u8], insn_start: usize, insn_end: usize, rel_sta
     }
 }
 
-/// Bounded CFG reachability walk from `anchor` checking whether `target_pos` is:
-/// - a reachable instruction boundary or direct branch target -> `GenuineOrAmbiguous`,
-/// - an instruction prefix/opcode/ModRM overlap -> `GenuineOrAmbiguous`,
-/// - strictly inside an operand payload of a reachable instruction -> `OperandPayload`.
+/// Compact O(1) bitset for visited instruction offsets during CFG walks.
+struct VisitedBitset {
+    words: Vec<u64>,
+}
+
+impl VisitedBitset {
+    fn new(bits: usize) -> Self {
+        Self {
+            words: vec![0u64; bits.div_ceil(64)],
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.words.fill(0);
+    }
+
+    #[inline]
+    fn insert(&mut self, bit: usize) -> bool {
+        let w = bit >> 6;
+        let m = 1u64 << (bit & 63);
+        let slot = &mut self.words[w];
+        let fresh = (*slot & m) == 0;
+        *slot |= m;
+        fresh
+    }
+
+    #[inline]
+    fn contains(&self, bit: usize) -> bool {
+        (self.words[bit >> 6] & (1u64 << (bit & 63))) != 0
+    }
+}
+
+/// Single-pass batched bounded CFG reachability walk across all sorted
+/// `rel_positions` in `seg`, reusing one [`VisitedBitset`] and worklist across
+/// every anchor.
 ///
-/// Stops fall-through at unconditional terminators and fails closed if the CFG
-/// visit budget is exceeded.
-fn classify_via_cfg(seg: &[u8], anchor: usize, target_pos: usize) -> Option<HitClassification> {
-    if anchor >= seg.len() {
-        return None;
+/// Semantically identical to running a per-hit CFG walk: `GenuineOrAmbiguous`
+/// always dominates `OperandPayload`, and budget exhaustion fails closed for
+/// every hit not already classified as `GenuineOrAmbiguous`.
+fn classify_region_hits_via_cfg(
+    seg: &[u8],
+    anchors: &[usize],
+    rel_positions: &[usize],
+    out: &mut [Option<HitClassification>],
+) {
+    if seg.is_empty() || rel_positions.is_empty() {
+        return;
     }
 
-    let mut visited = BTreeSet::new();
-    let mut worklist = alloc::vec![anchor];
-    let mut saw_operand: Option<HitClassification> = None;
+    let min_target = rel_positions[0];
+    let max_target = *rel_positions.last().unwrap();
+    let mut visited = VisitedBitset::new(seg.len());
+    let mut worklist: Vec<usize> = Vec::with_capacity(64);
 
-    while let Some(cursor) = worklist.pop() {
-        if !visited.insert(cursor) {
+    for &anchor in anchors {
+        if anchor >= seg.len() {
             continue;
         }
-        if visited.len() > MAX_CFG_VISITED_INSNS {
-            return Some(HitClassification::GenuineOrAmbiguous {
-                reason: "CFG walk budget exceeded (fail-closed)",
-            });
+        if out
+            .iter()
+            .all(|c| matches!(c, Some(HitClassification::GenuineOrAmbiguous { .. })))
+        {
+            break;
         }
-        if cursor == target_pos {
-            return Some(HitClassification::GenuineOrAmbiguous {
-                reason: "hit starts at a CFG-reachable x86_64 instruction boundary",
-            });
-        }
-        let Some(insn) = decode_x86_64_insn(&seg[cursor..]) else {
-            // Stop this path cleanly on unknown/truncated opcode (unless we
-            // haven't resolved `target_pos` — caller stays fail-closed).
-            continue;
-        };
-        let Some(end) = cursor.checked_add(insn.len) else {
-            return Some(HitClassification::GenuineOrAmbiguous {
-                reason: "instruction offset overflow (fail-closed)",
-            });
-        };
 
-        if target_pos > cursor && target_pos < end {
-            let rel = target_pos - cursor;
-            let mut in_payload = None;
-            for payload in insn.payloads.into_iter().flatten() {
-                if rel >= payload.start && rel < payload.end {
-                    in_payload = Some(HitClassification::OperandPayload {
-                        insn_start: cursor,
-                        insn_len: insn.len,
-                        operand_offset: cursor + payload.start,
-                        operand_len: payload.end - payload.start,
-                        operand_kind: payload.kind,
-                    });
-                    break;
+        visited.clear();
+        worklist.clear();
+        worklist.push(anchor);
+        let mut visited_count = 0usize;
+        let mut budget_exceeded = false;
+
+        while let Some(cursor) = worklist.pop() {
+            if !visited.insert(cursor) {
+                continue;
+            }
+            visited_count += 1;
+            if visited_count > MAX_CFG_VISITED_INSNS {
+                budget_exceeded = true;
+                break;
+            }
+
+            if cursor >= min_target && cursor <= max_target {
+                if let Ok(hi) = rel_positions.binary_search(&cursor) {
+                    if !matches!(out[hi], Some(HitClassification::GenuineOrAmbiguous { .. })) {
+                        out[hi] = Some(HitClassification::GenuineOrAmbiguous {
+                            reason: "hit starts at a CFG-reachable x86_64 instruction boundary",
+                        });
+                    }
                 }
             }
-            match in_payload {
-                Some(p) => saw_operand = Some(p),
-                None => {
-                    return Some(HitClassification::GenuineOrAmbiguous {
-                        reason: "hit overlaps instruction prefix/opcode/ModRM bytes",
+
+            let Some(insn) = decode_x86_64_insn(&seg[cursor..]) else {
+                continue;
+            };
+            let Some(end) = cursor.checked_add(insn.len) else {
+                for slot in out.iter_mut() {
+                    if !matches!(slot, Some(HitClassification::GenuineOrAmbiguous { .. })) {
+                        *slot = Some(HitClassification::GenuineOrAmbiguous {
+                            reason: "instruction offset overflow (fail-closed)",
+                        });
+                    }
+                }
+                break;
+            };
+
+            // Check any target strictly inside `(cursor, end)`.
+            if end > min_target && cursor < max_target {
+                let start_idx = rel_positions.partition_point(|&p| p <= cursor);
+                let mut hi = start_idx;
+                while hi < rel_positions.len() && rel_positions[hi] < end {
+                    if !matches!(out[hi], Some(HitClassification::GenuineOrAmbiguous { .. })) {
+                        let rel = rel_positions[hi] - cursor;
+                        let mut in_payload = None;
+                        for payload in insn.payloads.into_iter().flatten() {
+                            if rel >= payload.start && rel < payload.end {
+                                in_payload = Some(HitClassification::OperandPayload {
+                                    insn_start: cursor,
+                                    insn_len: insn.len,
+                                    operand_offset: cursor + payload.start,
+                                    operand_len: payload.end - payload.start,
+                                    operand_kind: payload.kind,
+                                });
+                                break;
+                            }
+                        }
+                        match in_payload {
+                            Some(p) => out[hi] = Some(p),
+                            None => {
+                                out[hi] = Some(HitClassification::GenuineOrAmbiguous {
+                                    reason: "hit overlaps instruction prefix/opcode/ModRM bytes",
+                                });
+                            }
+                        }
+                    }
+                    hi += 1;
+                }
+            }
+
+            // Follow direct branch target if in-bounds.
+            let (branch_target, follow_fallthrough) = match insn.branch {
+                BranchKind::None => (None, !insn.is_terminator),
+                BranchKind::CondRel { rel_start, rel_len }
+                | BranchKind::CallRel { rel_start, rel_len } => (
+                    compute_branch_target(seg, cursor, end, rel_start, rel_len),
+                    true,
+                ),
+                BranchKind::JmpRel { rel_start, rel_len } => (
+                    compute_branch_target(seg, cursor, end, rel_start, rel_len),
+                    false,
+                ),
+            };
+
+            if let Some(t) = branch_target {
+                if t >= min_target && t <= max_target {
+                    if let Ok(hi) = rel_positions.binary_search(&t) {
+                        if !matches!(out[hi], Some(HitClassification::GenuineOrAmbiguous { .. })) {
+                            out[hi] = Some(HitClassification::GenuineOrAmbiguous {
+                                reason: "hit starts at a direct branch target",
+                            });
+                        }
+                    }
+                }
+                if !visited.contains(t) {
+                    worklist.push(t);
+                }
+            }
+
+            if follow_fallthrough && end < seg.len() && !visited.contains(end) {
+                worklist.push(end);
+            }
+        }
+
+        if budget_exceeded {
+            for slot in out.iter_mut() {
+                if !matches!(slot, Some(HitClassification::GenuineOrAmbiguous { .. })) {
+                    *slot = Some(HitClassification::GenuineOrAmbiguous {
+                        reason: "CFG walk budget exceeded (fail-closed)",
                     });
                 }
             }
-        }
-
-        // Follow direct branch target if in-bounds.
-        let (branch_target, follow_fallthrough) = match insn.branch {
-            BranchKind::None => (None, !insn.is_terminator),
-            BranchKind::CondRel { rel_start, rel_len }
-            | BranchKind::CallRel { rel_start, rel_len } => (
-                compute_branch_target(seg, cursor, end, rel_start, rel_len),
-                true,
-            ),
-            BranchKind::JmpRel { rel_start, rel_len } => (
-                compute_branch_target(seg, cursor, end, rel_start, rel_len),
-                false,
-            ),
-        };
-
-        if let Some(t) = branch_target {
-            if t == target_pos {
-                return Some(HitClassification::GenuineOrAmbiguous {
-                    reason: "hit starts at a direct branch target",
-                });
-            }
-            if !visited.contains(&t) {
-                worklist.push(t);
-            }
-        }
-
-        if follow_fallthrough && end < seg.len() && !visited.contains(&end) {
-            worklist.push(end);
         }
     }
-
-    saw_operand
 }
 
 fn anchor_overlaps_triple(anchor: usize, rel_pos: usize) -> bool {
@@ -1065,101 +1153,90 @@ fn anchor_overlaps_triple(anchor: usize, rel_pos: usize) -> bool {
     }
 }
 
-fn classify_hit(
-    seg: &[u8],
-    seg_idx: usize,
-    seg_file_off: u64,
-    rel_pos: usize,
-    config: &NeutralizeConfig,
-) -> Result<HitClassification, NeutralizeError> {
-    let file_off = seg_file_off
-        .checked_add(rel_pos as u64)
-        .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
-
-    // 1. Explicit `code_anchor` overlapping the triple ALWAYS fails closed.
+fn collect_region_anchors(seg_idx: usize, config: &NeutralizeConfig) -> Vec<usize> {
+    let mut anchors = Vec::with_capacity(1 + config.code_anchors.len());
+    anchors.push(0usize);
     for &(ridx, off) in &config.code_anchors {
-        if ridx == seg_idx && anchor_overlaps_triple(off, rel_pos) {
-            return Ok(HitClassification::GenuineOrAmbiguous {
-                reason: "hit overlaps a declared code_anchor",
-            });
+        if ridx == seg_idx && off != 0 {
+            anchors.push(off);
         }
     }
+    anchors
+}
 
-    // 2. Bounded CFG walk from offset 0 and every declared code_anchor.
-    //    `GenuineOrAmbiguous` ALWAYS dominates `saw_operand` and `PaddingRange`!
-    let mut saw_operand: Option<HitClassification> = None;
-    let anchors = core::iter::once(0usize).chain(
-        config
-            .code_anchors
-            .iter()
-            .filter_map(|&(ridx, off)| (ridx == seg_idx).then_some(off)),
-    );
-    for anchor in anchors {
-        if let Some(c) = classify_via_cfg(seg, anchor, rel_pos) {
-            match c {
-                HitClassification::GenuineOrAmbiguous { .. } => return Ok(c),
-                HitClassification::OperandPayload { .. } => saw_operand = Some(c),
-                HitClassification::InertPadding { .. } => return Ok(c),
+fn classify_and_push_region_hits(
+    region: &ExecRegion,
+    seg: &[u8],
+    raw_hits: &[(usize, ForbiddenInstruction)],
+    config: &NeutralizeConfig,
+    hits: &mut Vec<TripleHit>,
+) -> Result<(), NeutralizeError> {
+    if raw_hits.is_empty() {
+        return Ok(());
+    }
+
+    let rel_positions: Vec<usize> = raw_hits.iter().map(|&(pos, _)| pos).collect();
+    let mut classifications: Vec<Option<HitClassification>> = vec![None; raw_hits.len()];
+
+    // 1. Explicit `code_anchor` overlapping any triple ALWAYS fails closed.
+    for (hi, &rel_pos) in rel_positions.iter().enumerate() {
+        for &(ridx, off) in &config.code_anchors {
+            if ridx == region.segment_idx && anchor_overlaps_triple(off, rel_pos) {
+                classifications[hi] = Some(HitClassification::GenuineOrAmbiguous {
+                    reason: "hit overlaps a declared code_anchor",
+                });
+                break;
             }
         }
     }
-    if let Some(c) = saw_operand {
-        return Ok(c);
+
+    // 2. Single batched bounded CFG walk from offset 0 and every declared code_anchor.
+    let anchors = collect_region_anchors(region.segment_idx, config);
+    classify_region_hits_via_cfg(seg, &anchors, &rel_positions, &mut classifications);
+
+    // 3. Finalize each hit (only CFG-unreachable hits may use explicit PaddingRange).
+    for (hi, &(rel_pos, instruction)) in raw_hits.iter().enumerate() {
+        let file_offset = (region.file_offset as u64)
+            .checked_add(rel_pos as u64)
+            .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
+        let vaddr = region
+            .virtual_address
+            .checked_add(rel_pos as u64)
+            .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
+        let page_offset = (vaddr & (PAGE_SIZE - 1)) as u16;
+        let crosses_page_boundary = page_offset >= (PAGE_SIZE as u16 - 2);
+        let bytes = [seg[rel_pos], seg[rel_pos + 1], seg[rel_pos + 2]];
+
+        let classification = match classifications[hi] {
+            Some(c) => c,
+            None => config
+                .padding_ranges
+                .iter()
+                .find(|p| p.contains_triple(file_offset))
+                .map(|p| HitClassification::InertPadding {
+                    padding_kind: p.kind,
+                    span_start: p.file_start,
+                    span_end: p.file_end,
+                })
+                .unwrap_or(HitClassification::GenuineOrAmbiguous {
+                    reason: "unable to prove accidental origin (fail-closed)",
+                }),
+        };
+
+        hits.push(TripleHit {
+            segment_idx: region.segment_idx,
+            region: region.name.clone(),
+            file_offset,
+            vaddr,
+            triple_kind: instruction,
+            bytes,
+            page_offset,
+            crosses_page_boundary,
+            classification,
+        });
     }
 
-    // 3. Only if unreachable from EVERY anchor/branch may an explicit,
-    //    linker-verified `PaddingRange` classify the hit as inert padding.
-    for pad in &config.padding_ranges {
-        if pad.contains_triple(file_off) {
-            return Ok(HitClassification::InertPadding {
-                padding_kind: pad.kind,
-                span_start: pad.file_start,
-                span_end: pad.file_end,
-            });
-        }
-    }
-
-    Ok(HitClassification::GenuineOrAmbiguous {
-        reason: "unable to prove accidental origin (fail-closed)",
-    })
-}
-
-fn build_triple_hit(
-    region: &ExecRegion,
-    seg: &[u8],
-    rel_pos: usize,
-    instruction: ForbiddenInstruction,
-    config: &NeutralizeConfig,
-) -> Result<TripleHit, NeutralizeError> {
-    let file_offset = (region.file_offset as u64)
-        .checked_add(rel_pos as u64)
-        .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
-    let vaddr = region
-        .virtual_address
-        .checked_add(rel_pos as u64)
-        .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
-    let page_offset = (vaddr & (PAGE_SIZE - 1)) as u16;
-    let crosses_page_boundary = page_offset >= (PAGE_SIZE as u16 - 2);
-    let bytes = [seg[rel_pos], seg[rel_pos + 1], seg[rel_pos + 2]];
-    let classification = classify_hit(
-        seg,
-        region.segment_idx,
-        region.file_offset as u64,
-        rel_pos,
-        config,
-    )?;
-
-    Ok(TripleHit {
-        segment_idx: region.segment_idx,
-        region: region.name.clone(),
-        file_offset,
-        vaddr,
-        triple_kind: instruction,
-        bytes,
-        page_offset,
-        crosses_page_boundary,
-        classification,
-    })
+    Ok(())
 }
 
 fn load_regions(data: &[u8]) -> Result<(bool, Vec<ExecRegion>), NeutralizeError> {
@@ -1183,6 +1260,7 @@ fn load_regions(data: &[u8]) -> Result<(bool, Vec<ExecRegion>), NeutralizeError>
     }
 }
 
+#[inline]
 fn window_has_forbidden_triple(
     seg: &[u8],
     operand_offset: usize,
@@ -1190,13 +1268,23 @@ fn window_has_forbidden_triple(
 ) -> bool {
     let win_start = operand_offset.saturating_sub(2);
     let win_end = operand_offset.saturating_add(6).min(seg.len());
-    let mut window = seg[win_start..win_end].to_vec();
-    let local_op = operand_offset - win_start;
-    if local_op + 4 > window.len() {
+    let win_len = win_end - win_start;
+    if win_len < 3 || win_len > 8 {
         return true;
     }
+    let local_op = operand_offset - win_start;
+    if local_op + 4 > win_len {
+        return true;
+    }
+    let mut window = [0u8; 8];
+    window[..win_len].copy_from_slice(&seg[win_start..win_end]);
     window[local_op..local_op + 4].copy_from_slice(&new_bytes);
-    !scan_slice_swar(&window).is_empty()
+    for i in 0..win_len - 2 {
+        if window[i] == 0x0F && classify_after_0f(window[i + 1], window[i + 2]).is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 fn build_linker_script_fragment(
@@ -1245,68 +1333,93 @@ fn solve_shift_plan(
     shift_indices: &[usize],
     max_shift: usize,
 ) -> Result<LinkerShiftPlan, NeutralizeError> {
+    // Pre-resolve each shiftable hit's region & operand metadata once.
+    struct ShiftTarget<'a> {
+        hit_idx: usize,
+        seg: &'a [u8],
+        operand_offset: usize,
+        operand_file_offset: u64,
+        operand_kind: OperandKind,
+        old_bytes: [u8; 4],
+        old_value: i32,
+    }
+
+    let mut targets = Vec::with_capacity(shift_indices.len());
+    for &hit_idx in shift_indices {
+        let hit = &hits[hit_idx];
+        let HitClassification::OperandPayload {
+            operand_offset,
+            operand_len: 4,
+            operand_kind,
+            ..
+        } = hit.classification
+        else {
+            return Err(NeutralizeError::Unneutralizable {
+                hit: hit.clone(),
+                reason: "operand payload is not a 4-byte relative displacement",
+            });
+        };
+
+        let Some(region) = regions.iter().find(|r| r.segment_idx == hit.segment_idx) else {
+            return Err(NeutralizeError::Unneutralizable {
+                hit: hit.clone(),
+                reason: "missing executable region metadata",
+            });
+        };
+        let seg = &data[region.file_offset..region.file_offset + region.size];
+        if operand_offset + 4 > seg.len() {
+            return Err(NeutralizeError::Unneutralizable {
+                hit: hit.clone(),
+                reason: "relative operand extends past segment bounds",
+            });
+        }
+        let old_bytes = [
+            seg[operand_offset],
+            seg[operand_offset + 1],
+            seg[operand_offset + 2],
+            seg[operand_offset + 3],
+        ];
+        let old_value = i32::from_le_bytes(old_bytes);
+        let operand_file_offset = (region.file_offset as u64)
+            .checked_add(operand_offset as u64)
+            .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
+        targets.push(ShiftTarget {
+            hit_idx,
+            seg,
+            operand_offset,
+            operand_file_offset,
+            operand_kind,
+            old_bytes,
+            old_value,
+        });
+    }
+
     let max_shift = max_shift.max(1);
+    let mut predictions = Vec::with_capacity(targets.len());
     for delta in 1..=max_shift {
         for direction in [ShiftDirection::Add, ShiftDirection::Sub] {
-            let mut predictions = Vec::with_capacity(shift_indices.len());
+            predictions.clear();
             let mut all_clean = true;
 
-            for &hit_idx in shift_indices {
-                let hit = &hits[hit_idx];
-                let HitClassification::OperandPayload {
-                    operand_offset,
-                    operand_len: 4,
-                    operand_kind,
-                    ..
-                } = hit.classification
-                else {
-                    return Err(NeutralizeError::Unneutralizable {
-                        hit: hit.clone(),
-                        reason: "operand payload is not a 4-byte relative displacement",
-                    });
-                };
-
-                let Some(region) = regions.iter().find(|r| r.segment_idx == hit.segment_idx) else {
-                    return Err(NeutralizeError::Unneutralizable {
-                        hit: hit.clone(),
-                        reason: "missing executable region metadata",
-                    });
-                };
-                let seg = &data[region.file_offset..region.file_offset + region.size];
-                if operand_offset + 4 > seg.len() {
-                    return Err(NeutralizeError::Unneutralizable {
-                        hit: hit.clone(),
-                        reason: "relative operand extends past segment bounds",
-                    });
-                }
-
-                let old_bytes = [
-                    seg[operand_offset],
-                    seg[operand_offset + 1],
-                    seg[operand_offset + 2],
-                    seg[operand_offset + 3],
-                ];
-                let old_value = i32::from_le_bytes(old_bytes);
-                let new_value = direction.apply(old_value, delta);
+            for t in &targets {
+                let new_value = direction.apply(t.old_value, delta);
                 let new_bytes = new_value.to_le_bytes();
 
-                let verified_clean = !window_has_forbidden_triple(seg, operand_offset, new_bytes);
+                let verified_clean = !window_has_forbidden_triple(t.seg, t.operand_offset, new_bytes);
                 if !verified_clean {
                     all_clean = false;
                     break;
                 }
 
-                let operand_file_offset = (region.file_offset as u64)
-                    .checked_add(operand_offset as u64)
-                    .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
+                let hit = &hits[t.hit_idx];
                 predictions.push(ShiftPrediction {
                     file_offset: hit.file_offset,
-                    operand_file_offset,
+                    operand_file_offset: t.operand_file_offset,
                     vaddr: hit.vaddr,
-                    operand_kind,
-                    old_value,
+                    operand_kind: t.operand_kind,
+                    old_value: t.old_value,
                     new_value,
-                    old_bytes,
+                    old_bytes: t.old_bytes,
                     new_bytes,
                     verified_clean,
                 });
@@ -1338,11 +1451,11 @@ fn solve_shift_plan(
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct ByteOrigin {
     byte: u8,
+    region_pos: usize,
     segment_idx: usize,
-    region: String,
     file_offset: u64,
     vaddr: u64,
     rel_pos: usize,
@@ -1358,13 +1471,24 @@ fn scan_adjacent_region_seams(
     config: &NeutralizeConfig,
     hits: &mut Vec<TripleHit>,
 ) -> Result<(), NeutralizeError> {
-    let mut sorted: Vec<&ExecRegion> = regions.iter().filter(|r| r.size > 0).collect();
-    sorted.sort_by_key(|r| r.virtual_address);
+    if regions.len() < 2 {
+        return Ok(());
+    }
+    let mut sorted: Vec<(usize, &ExecRegion)> = regions
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.size > 0)
+        .collect();
+    if sorted.len() < 2 {
+        return Ok(());
+    }
+    sorted.sort_unstable_by_key(|(_, r)| r.virtual_address);
 
-    let mut history: Vec<ByteOrigin> = Vec::with_capacity(2);
+    let mut history: [Option<ByteOrigin>; 2] = [None; 2];
+    let mut history_len = 0usize;
     let mut prev_va_end: Option<u64> = None;
 
-    for region in sorted {
+    for (region_pos, region) in sorted {
         let seg_end = region
             .file_offset
             .checked_add(region.size)
@@ -1379,19 +1503,23 @@ fn scan_adjacent_region_seams(
 
         let contiguous_va = prev_va_end == Some(region.virtual_address);
         if !contiguous_va {
-            history.clear();
+            history_len = 0;
         }
 
-        // Build seam window: up to 2 history bytes + up to 2 leading bytes of this region.
-        if !history.is_empty() {
+        // Build seam window on the stack: up to 2 history bytes + up to 2 leading bytes.
+        if history_len > 0 {
             let lead = slice.len().min(2);
-            let mut window: Vec<ByteOrigin> = Vec::with_capacity(history.len() + lead);
-            window.extend(history.iter().cloned());
+            let mut window: [Option<ByteOrigin>; 4] = [None; 4];
+            let mut win_len = 0usize;
+            for item in history.iter().take(history_len) {
+                window[win_len] = *item;
+                win_len += 1;
+            }
             for (i, &b) in slice[..lead].iter().enumerate() {
-                window.push(ByteOrigin {
+                window[win_len] = Some(ByteOrigin {
                     byte: b,
+                    region_pos,
                     segment_idx: region.segment_idx,
-                    region: region.name.clone(),
                     file_offset: (region.file_offset as u64)
                         .checked_add(i as u64)
                         .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?,
@@ -1401,17 +1529,17 @@ fn scan_adjacent_region_seams(
                         .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?,
                     rel_pos: i,
                 });
+                win_len += 1;
             }
 
-            // Only emit triples that START inside `history` (intra-region triples
-            // inside `region` are already reported by `scan_slice_swar`).
-            for start in 0..history.len() {
-                if start + 3 > window.len() {
+            // Only emit triples that START inside `history`.
+            for start in 0..history_len {
+                if start + 3 > win_len {
                     break;
                 }
-                let b0 = &window[start];
-                let b1 = &window[start + 1];
-                let b2 = &window[start + 2];
+                let b0 = window[start].unwrap();
+                let b1 = window[start + 1].unwrap();
+                let b2 = window[start + 2].unwrap();
                 if b0.byte != 0x0F {
                     continue;
                 }
@@ -1430,29 +1558,16 @@ fn scan_adjacent_region_seams(
                     && b1.file_offset.checked_add(1) == Some(b2.file_offset);
 
                 let b0_reachable = if file_contiguous {
-                    regions
-                        .iter()
-                        .find(|r| r.segment_idx == b0.segment_idx)
-                        .and_then(|r| {
-                            let end = r.file_offset.checked_add(r.size)?;
-                            let seg = data.get(r.file_offset..end)?;
-                            let anchors = core::iter::once(0usize).chain(
-                                config
-                                    .code_anchors
-                                    .iter()
-                                    .filter_map(|&(ridx, off)| (ridx == r.segment_idx).then_some(off)),
-                            );
-                            for a in anchors {
-                                if matches!(
-                                    classify_via_cfg(seg, a, b0.rel_pos),
-                                    Some(HitClassification::GenuineOrAmbiguous { .. })
-                                ) {
-                                    return Some(());
-                                }
-                            }
-                            None
-                        })
-                        .is_some()
+                    let r = &regions[b0.region_pos];
+                    let end = r.file_offset.checked_add(r.size);
+                    if let Some(seg) = end.and_then(|e| data.get(r.file_offset..e)) {
+                        let anchors = collect_region_anchors(r.segment_idx, config);
+                        let mut out = [None];
+                        classify_region_hits_via_cfg(seg, &anchors, &[b0.rel_pos], &mut out);
+                        matches!(out[0], Some(HitClassification::GenuineOrAmbiguous { .. }))
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 };
@@ -1482,7 +1597,7 @@ fn scan_adjacent_region_seams(
 
                 hits.push(TripleHit {
                     segment_idx: b0.segment_idx,
-                    region: b0.region.clone(),
+                    region: regions[b0.region_pos].name.clone(),
                     file_offset: b0.file_offset,
                     vaddr: b0.vaddr,
                     triple_kind: kind,
@@ -1498,10 +1613,10 @@ fn scan_adjacent_region_seams(
         let tail_start = slice.len().saturating_sub(2);
         for (idx_off, &b) in slice[tail_start..].iter().enumerate() {
             let rel_pos = tail_start + idx_off;
-            history.push(ByteOrigin {
+            let origin = ByteOrigin {
                 byte: b,
+                region_pos,
                 segment_idx: region.segment_idx,
-                region: region.name.clone(),
                 file_offset: (region.file_offset as u64)
                     .checked_add(rel_pos as u64)
                     .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?,
@@ -1510,11 +1625,14 @@ fn scan_adjacent_region_seams(
                     .checked_add(rel_pos as u64)
                     .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?,
                 rel_pos,
-            });
-        }
-        if history.len() > 2 {
-            let drop = history.len() - 2;
-            history.drain(0..drop);
+            };
+            if history_len < 2 {
+                history[history_len] = Some(origin);
+                history_len += 1;
+            } else {
+                history[0] = history[1];
+                history[1] = Some(origin);
+            }
         }
 
         prev_va_end = Some(va_end);
@@ -1535,6 +1653,7 @@ pub fn neutralize_plan(
 ) -> Result<NeutralizePlan, NeutralizeError> {
     let (_is_elf, regions) = load_regions(data)?;
     let mut hits = Vec::new();
+    let mut raw_hits: Vec<(usize, ForbiddenInstruction)> = Vec::new();
     let mut bytes_scanned = 0u64;
 
     for region in &regions {
@@ -1548,9 +1667,9 @@ pub fn neutralize_plan(
         bytes_scanned = bytes_scanned
             .checked_add(seg.len() as u64)
             .ok_or(NeutralizeError::Scan(ScanError::SegmentOutOfBounds))?;
-        for (rel_pos, kind) in scan_slice_swar(seg) {
-            hits.push(build_triple_hit(region, seg, rel_pos, kind, config)?);
-        }
+        raw_hits.clear();
+        scan_slice_swar_each(seg, |rel_pos, kind| raw_hits.push((rel_pos, kind)));
+        classify_and_push_region_hits(region, seg, &raw_hits, config, &mut hits)?;
     }
 
     scan_adjacent_region_seams(data, &regions, config, &mut hits)?;
