@@ -392,7 +392,14 @@ impl Trace {
 
     #[inline]
     fn push_words(&mut self, line: &str) -> Result<(), String> {
-        let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let line = line.trim_start_matches([' ', '\t']);
+        if line.is_empty() {
+            return Ok(());
+        }
+        let (word, rest) = match line.find([' ', '\t']) {
+            Some(pos) => (&line[..pos], &line[pos + 1..]),
+            None => (line, ""),
+        };
         let mut it = Words::new(rest);
         let ev = match word {
             "r" => Ev::Read(hex32(it.next())?, hex32(it.next())?),
@@ -437,7 +444,11 @@ impl Trace {
                 return Ok(());
             }
             "@" => {
-                let (k, v) = rest.split_once(' ').unwrap_or((rest, ""));
+                let rest = rest.trim_start_matches([' ', '\t']);
+                let (k, v) = match rest.find([' ', '\t']) {
+                    Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+                    None => (rest, ""),
+                };
                 self.meta.insert(k.to_string(), v.to_string());
                 return Ok(());
             }

@@ -254,9 +254,21 @@ fn replay_adversarial_malformed_controls_overflows_and_dma_ordering() {
     assert!(Trace::parse("m del\x7f!\n").is_err(), "DEL must be rejected");
     assert!(Trace::parse("m c1\u{0085}x\n").is_err(), "C1 NEL must be rejected");
     assert!(Trace::parse("m c1\u{009f}x\n").is_err(), "C1 APC must be rejected");
-    // Valid UTF-8 mark and tab whitespace remain accepted.
-    let ok = Trace::parse("r 0\t1\nm café\n").unwrap();
-    assert_eq!(ok.events, vec![Ev::Read(0, 1), Ev::Mark("café".into())]);
+    // Valid UTF-8 mark and tab whitespace remain accepted, including tab right after command word.
+    let ok = Trace::parse("r 0\t1\nr\t4\t2\n@\tdev\t8086:2725\nm café\n").unwrap();
+    assert_eq!(ok.events, vec![Ev::Read(0, 1), Ev::Read(4, 2), Ev::Mark("café".into())]);
+    assert_eq!(ok.meta("dev"), Some("8086:2725"));
+
+    // Leading spaces after `;` (e.g. Spindle wrapping a trace line right after `;`) parse cleanly.
+    let spaced_log = "[trace.x] s=0 e=\"r 0 1; w 4 2;   ; m boot ok\"\n";
+    assert_eq!(
+        Trace::from_log(spaced_log, "x").unwrap().events,
+        vec![Ev::Read(0, 1), Ev::Write(4, 2), Ev::Mark("boot ok".into())]
+    );
+    let wrapped_after_semi = "[trace.x] s=0 e=\"r 0 1;\n  w 4 2;\n  @ rev 421\"\n";
+    let wrapped_t = Trace::from_log(wrapped_after_semi, "x").unwrap();
+    assert_eq!(wrapped_t.events, vec![Ev::Read(0, 1), Ev::Write(4, 2)]);
+    assert_eq!(wrapped_t.meta("rev"), Some("421"));
 
     // Non-ASCII UTF-8 inside hex blob must error cleanly (never panic on char boundary).
     assert!(Trace::parse("d 0 aéb\n").is_err());
