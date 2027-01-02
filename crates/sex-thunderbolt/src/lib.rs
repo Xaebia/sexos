@@ -13,12 +13,14 @@
 //! message layouts. Nothing here touches hardware directly: the server maps the
 //! NHI's registers and its DMA pool onto [`Nhi`].
 #![no_std]
+#![forbid(unsafe_code)]
 
 #[cfg(any(test, feature = "alloc"))]
 extern crate alloc;
 
 #[cfg(any(test, feature = "alloc"))]
 pub mod dp_mst_dock;
+pub mod drom;
 pub mod frame;
 pub mod icm;
 pub mod mailbox;
@@ -48,7 +50,25 @@ pub const ICM_NHI: [(u16, &str); 13] = [
 ];
 
 /// The name of an integrated Intel NHI, if it is one.
-pub fn known(vendor: u16, device: u16) -> Option<&'static str> {
-    if vendor != 0x8086 { return None; }
-    ICM_NHI.iter().find(|(d, _)| *d == device).map(|(_, n)| *n)
+#[inline]
+pub const fn known(vendor: u16, device: u16) -> Option<&'static str> {
+    if vendor != 0x8086 {
+        return None;
+    }
+    match device {
+        0x8a17 => Some("Ice Lake NHI0"),
+        0x8a0d => Some("Ice Lake NHI1"),
+        0x9a1b => Some("Tiger Lake-LP NHI0"),
+        0x9a1d => Some("Tiger Lake-LP NHI1"),
+        0x9a1f => Some("Tiger Lake-H NHI0"),
+        0x9a21 => Some("Tiger Lake-H NHI1"),
+        0x463e => Some("Alder Lake NHI0"),
+        0x466d => Some("Alder Lake NHI1"),
+        0xa73e => Some("Raptor Lake NHI0"),
+        0xa76d => Some("Raptor Lake NHI1"),
+        0x7eb2 => Some("Meteor Lake-M NHI0"),
+        0x7ec2 => Some("Meteor Lake-P NHI0"),
+        0x7ec3 => Some("Meteor Lake-P NHI1"),
+        _ => None,
+    }
 }

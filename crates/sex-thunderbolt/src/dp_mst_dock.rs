@@ -4,9 +4,10 @@
 //!
 //! Models daisy-chained MST docks and monitors, computes per-stream bandwidth
 //! with optional VESA Display Stream Compression ([`DscCompression`]), allocates
-//! 64-slot Virtual Channel (VC) payload tables (slot 0 = MTP header, slots
-//! 1..=63 = VC payload streams), rejects link oversubscription, and preserves
-//! logical monitor IDs and desktop layouts across dock disconnect/reconnect.
+//! 64-slot Virtual Channel (VC) payload tables in O(1) via a 64-bit VC ID
+//! bitset (slot 0 = MTP header, slots 1..=63 = VC payload streams), rejects
+//! link oversubscription, and preserves logical monitor IDs and desktop layouts
+//! across dock disconnect/reconnect.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -84,6 +85,7 @@ impl DscCompression {
         self.effective_bpp_x16_u32(source_bpp as u32)
     }
 
+    #[inline(always)]
     const fn effective_bpp_x16_u32(self, source_bpp: u32) -> u32 {
         let src_x16 = source_bpp.saturating_mul(16);
         match self {
@@ -130,24 +132,38 @@ impl DisplayMode {
         bpc: 8,
     };
 
-    /// Exact required DisplayPort stream bandwidth in Mbps (`u128`, never overflows or truncates).
-    fn required_mbps_u128(self, dsc: DscCompression) -> u128 {
+    /// Exact required DisplayPort stream bandwidth in Mbps (`u64` fast path, `None` only on overflow).
+    #[inline(always)]
+    fn required_mbps_u64_fast(self, dsc: DscCompression) -> Option<u64> {
+        const DENOM_U64: u64 = 16 * 1_000_000;
+        let source_bpp = (self.bpc as u32) * 3;
+        let eff_bpp_x16 = dsc.effective_bpp_x16_u32(source_bpp) as u64;
+        let px = (self.width as u64).checked_mul(self.height as u64)?;
+        let px_s = px.checked_mul(self.refresh_hz as u64)?;
+        let tot = px_s.checked_mul(106)? / 100;
+        let bits_x16 = tot.checked_mul(eff_bpp_x16)?;
+        Some(bits_x16.div_ceil(DENOM_U64))
+    }
+
+    #[cold]
+    fn required_mbps_u128_slow(self, dsc: DscCompression) -> u128 {
         let source_bpp = (self.bpc as u32) * 3;
         let eff_bpp_x16 = dsc.effective_bpp_x16_u32(source_bpp) as u128;
-        // Active pixels per second with ~6% CVT-RBv2 blanking overhead (* 106 / 100).
         let active_px_per_sec =
             (self.width as u128) * (self.height as u128) * (self.refresh_hz as u128);
         let total_px_per_sec = (active_px_per_sec * 106) / 100;
-        // bits/sec = total_px_per_sec * eff_bpp_x16 / 16; convert to Mbps (ceil / 1_000_000).
         let bits_per_sec_x16 = total_px_per_sec * eff_bpp_x16;
-        let denom = 16u128 * 1_000_000u128;
-        bits_per_sec_x16.div_ceil(denom)
+        bits_per_sec_x16.div_ceil(16u128 * 1_000_000u128)
     }
 
     /// Required DisplayPort stream bandwidth in Mbps, including ~6% CVT-RBv2
     /// blanking overhead and optional [`DscCompression`]. Saturates at `u32::MAX`.
+    #[inline]
     pub fn required_mbps(self, dsc: DscCompression) -> u32 {
-        self.required_mbps_u128(dsc).min(u32::MAX as u128) as u32
+        match self.required_mbps_u64_fast(dsc) {
+            Some(v) => v.min(u32::MAX as u64) as u32,
+            None => self.required_mbps_u128_slow(dsc).min(u32::MAX as u128) as u32,
+        }
     }
 }
 
@@ -170,6 +186,7 @@ impl MstRelativeAddress {
     }
 
     /// True when the RAD has `1..=MAX_MST_HOPS` hops and every port is in `1..=MAX_MST_PORT`.
+    #[inline]
     pub fn is_valid(&self) -> bool {
         !self.hops.is_empty()
             && self.hops.len() <= MAX_MST_HOPS
@@ -229,6 +246,9 @@ pub struct VcAllocation {
 pub struct VcPayloadTable {
     slots: [u8; TOTAL_VC_SLOTS],
     allocations: Vec<VcAllocation>,
+    used_slots: u8,
+    /// Bitmask of allocated VC IDs (bit 0 is permanently set for the MTP header).
+    vc_id_mask: u64,
 }
 
 impl VcPayloadTable {
@@ -236,29 +256,33 @@ impl VcPayloadTable {
         Self {
             slots: [0u8; TOTAL_VC_SLOTS],
             allocations: Vec::new(),
+            used_slots: 0,
+            vc_id_mask: 1u64,
         }
     }
 
     /// Raw 64-slot MTP table (`slots[0]` is always `0` for the MTP header).
+    #[inline]
     pub fn raw_slots(&self) -> &[u8; TOTAL_VC_SLOTS] {
         &self.slots
     }
 
     /// Active VC allocations in slot order.
+    #[inline]
     pub fn allocations(&self) -> &[VcAllocation] {
         &self.allocations
     }
 
-    /// Total payload slots currently allocated (0..=63).
-    pub fn used_slots(&self) -> u8 {
-        self.allocations
-            .iter()
-            .fold(0u8, |acc, a| acc.saturating_add(a.slot_count))
+    /// Total payload slots currently allocated (0..=63) in O(1).
+    #[inline]
+    pub const fn used_slots(&self) -> u8 {
+        self.used_slots
     }
 
-    /// Remaining free payload slots (0..=63).
-    pub fn free_slots(&self) -> u8 {
-        USABLE_VC_SLOTS.saturating_sub(self.used_slots())
+    /// Remaining free payload slots (0..=63) in O(1).
+    #[inline]
+    pub const fn free_slots(&self) -> u8 {
+        USABLE_VC_SLOTS.saturating_sub(self.used_slots)
     }
 
     fn allocate(
@@ -271,7 +295,7 @@ impl VcPayloadTable {
         if slot_count == 0 {
             return Err(MstError::InvalidMode);
         }
-        let used = self.used_slots();
+        let used = self.used_slots;
         if used.saturating_add(slot_count) > USABLE_VC_SLOTS {
             return Err(MstError::LinkOversubscribed {
                 needed_slots: slot_count,
@@ -281,9 +305,10 @@ impl VcPayloadTable {
         }
         let vc_id = self.next_free_vc_id().ok_or(MstError::VcIdExhausted)?;
         let start_slot = 1 + used;
-        for s in start_slot..(start_slot + slot_count) {
-            self.slots[s as usize] = vc_id;
-        }
+        let end_slot = start_slot + slot_count;
+        self.slots[start_slot as usize..end_slot as usize].fill(vc_id);
+        self.used_slots = used + slot_count;
+        self.vc_id_mask |= 1u64 << vc_id;
         let alloc = VcAllocation {
             vc_id,
             monitor_id,
@@ -296,36 +321,55 @@ impl VcPayloadTable {
         Ok(alloc)
     }
 
-    fn remove_monitor(&mut self, monitor_id: MonitorId) -> Option<VcAllocation> {
+    /// Removes `monitor_id` and compacts only the tail allocations that shifted.
+    /// Returns `(removed, first_moved_index)`.
+    fn remove_monitor(&mut self, monitor_id: MonitorId) -> Option<(VcAllocation, usize)> {
         let pos = self
             .allocations
             .iter()
             .position(|a| a.monitor_id == monitor_id)?;
+        let old_used = self.used_slots;
         let removed = self.allocations.remove(pos);
-        self.compact();
-        Some(removed)
+        self.used_slots = self.used_slots.saturating_sub(removed.slot_count);
+        if removed.vc_id >= 1 && removed.vc_id <= USABLE_VC_SLOTS {
+            self.vc_id_mask &= !(1u64 << removed.vc_id);
+        }
+        self.compact_from(pos, removed.start_slot, old_used);
+        Some((removed, pos))
     }
 
     fn clear(&mut self) {
         self.slots = [0u8; TOTAL_VC_SLOTS];
         self.allocations.clear();
+        self.used_slots = 0;
+        self.vc_id_mask = 1u64;
     }
 
-    /// Compact remaining allocations so payload slots stay contiguous from slot 1.
-    fn compact(&mut self) {
-        self.slots = [0u8; TOTAL_VC_SLOTS];
-        let mut cursor = 1u8;
-        for alloc in &mut self.allocations {
+    /// Compact allocations starting from `pos` so payload slots stay contiguous from slot 1.
+    fn compact_from(&mut self, pos: usize, start_cursor: u8, old_used: u8) {
+        let mut cursor = start_cursor;
+        for alloc in &mut self.allocations[pos..] {
             alloc.start_slot = cursor;
-            for s in cursor..(cursor + alloc.slot_count) {
-                self.slots[s as usize] = alloc.vc_id;
-            }
-            cursor += alloc.slot_count;
+            let end = cursor + alloc.slot_count;
+            self.slots[cursor as usize..end as usize].fill(alloc.vc_id);
+            cursor = end;
+        }
+        let old_end = (1 + old_used) as usize;
+        if (cursor as usize) < old_end {
+            self.slots[cursor as usize..old_end].fill(0);
         }
     }
 
-    fn next_free_vc_id(&self) -> Option<u8> {
-        (1..=USABLE_VC_SLOTS).find(|&id| !self.allocations.iter().any(|a| a.vc_id == id))
+    /// O(1) lowest free VC ID in `1..=63` via single `trailing_zeros`.
+    #[inline(always)]
+    const fn next_free_vc_id(&self) -> Option<u8> {
+        let free = !self.vc_id_mask;
+        let id = free.trailing_zeros();
+        if id <= USABLE_VC_SLOTS as u32 {
+            Some(id as u8)
+        } else {
+            None
+        }
     }
 }
 
@@ -383,6 +427,7 @@ pub struct MstTopology {
     /// Persistent `MonitorIdentity -> (MonitorId, MonitorLayout)` preserved across dock reconnects.
     remembered_layouts: BTreeMap<MonitorIdentity, (MonitorId, MonitorLayout)>,
     next_monitor_id: u32,
+    id_wrapped: bool,
 }
 
 impl MstTopology {
@@ -399,6 +444,7 @@ impl MstTopology {
             monitors: BTreeMap::new(),
             remembered_layouts: BTreeMap::new(),
             next_monitor_id: 1,
+            id_wrapped: false,
         })
     }
 
@@ -423,33 +469,74 @@ impl MstTopology {
     }
 
     /// Current 64-slot VC payload table.
+    #[inline]
     pub fn vc_table(&self) -> &VcPayloadTable {
         &self.vc_table
+    }
+
+    #[inline]
+    fn compute_slots_and_mbps(
+        &self,
+        mode: DisplayMode,
+        dsc: DscCompression,
+    ) -> Result<(u8, u32), MstError> {
+        if mode.width == 0 || mode.height == 0 || mode.refresh_hz == 0 || mode.bpc == 0 {
+            return Err(MstError::InvalidMode);
+        }
+        let cap_mbps = self.link_capacity_mbps() as u64;
+        if cap_mbps == 0 {
+            return Err(MstError::InvalidMode);
+        }
+        if let Some(req_mbps) = mode.required_mbps_u64_fast(dsc) {
+            if req_mbps == 0 {
+                return Err(MstError::InvalidMode);
+            }
+            if let Some(num) = req_mbps.checked_mul(USABLE_VC_SLOTS as u64) {
+                let slots = num.div_ceil(cap_mbps).min(u8::MAX as u64) as u8;
+                return Ok((slots, req_mbps.min(u32::MAX as u64) as u32));
+            }
+        }
+        self.compute_slots_and_mbps_slow(mode, dsc, cap_mbps)
+    }
+
+    #[cold]
+    fn compute_slots_and_mbps_slow(
+        &self,
+        mode: DisplayMode,
+        dsc: DscCompression,
+        cap_mbps: u64,
+    ) -> Result<(u8, u32), MstError> {
+        let req_mbps_u128 = mode.required_mbps_u128_slow(dsc);
+        if req_mbps_u128 == 0 {
+            return Err(MstError::InvalidMode);
+        }
+        let slots = (req_mbps_u128.saturating_mul(USABLE_VC_SLOTS as u128))
+            .div_ceil(cap_mbps as u128)
+            .min(u8::MAX as u128) as u8;
+        let required_mbps = req_mbps_u128.min(u32::MAX as u128) as u32;
+        Ok((slots, required_mbps))
     }
 
     /// Compute the number of VC payload slots (out of 63) required for `mode` with `dsc`
     /// on the current link rate and lane count.
     ///
     /// Returns `u8::MAX` if the stream requires more than 255 slots.
+    #[inline]
     pub fn required_vc_slots(&self, mode: DisplayMode, dsc: DscCompression) -> Result<u8, MstError> {
-        if mode.width == 0 || mode.height == 0 || mode.refresh_hz == 0 || mode.bpc == 0 {
-            return Err(MstError::InvalidMode);
-        }
-        let req_mbps = mode.required_mbps_u128(dsc);
-        if req_mbps == 0 {
-            return Err(MstError::InvalidMode);
-        }
-        let cap_mbps = self.link_capacity_mbps() as u128;
-        if cap_mbps == 0 {
-            return Err(MstError::InvalidMode);
-        }
-        // slots = ceil(req_mbps * 63 / cap_mbps)
-        let slots = (req_mbps.saturating_mul(USABLE_VC_SLOTS as u128)).div_ceil(cap_mbps);
-        Ok(slots.min(u8::MAX as u128) as u8)
+        self.compute_slots_and_mbps(mode, dsc).map(|(slots, _)| slots)
     }
 
+    #[inline]
     fn alloc_monitor_id(&self) -> MonitorId {
-        let mut cand = self.next_monitor_id.max(1);
+        let cand = self.next_monitor_id.max(1);
+        if !self.id_wrapped {
+            return MonitorId(cand);
+        }
+        self.alloc_monitor_id_wrapped(cand)
+    }
+
+    #[cold]
+    fn alloc_monitor_id_wrapped(&self, mut cand: u32) -> MonitorId {
         while self.monitors.contains_key(&MonitorId(cand))
             || self.remembered_layouts.values().any(|&(id, _)| id == MonitorId(cand))
         {
@@ -476,19 +563,18 @@ impl MstTopology {
         if self.monitors.values().any(|m| m.address == address) {
             return Err(MstError::AddressInUse);
         }
-        // The same panel reported at a second address would reuse its remembered
-        // ID and overwrite the first entry, orphaning that entry's VC slots.
-        if self.monitors.values().any(|m| m.identity == identity) {
-            return Err(MstError::IdentityInUse);
-        }
-        let slot_count = self.required_vc_slots(mode, dsc)?;
-        let required_mbps = mode.required_mbps(dsc);
-
-        // Determine monitor ID & layout (without mutating persistent state if oversubscribed).
+        // Single lookup resolves both active-identity collision and remembered layout.
         let (monitor_id, layout, is_new) = match self.remembered_layouts.get(&identity) {
-            Some(&(id, saved_layout)) => (id, saved_layout, false),
+            Some(&(id, saved_layout)) => {
+                if self.monitors.contains_key(&id) {
+                    return Err(MstError::IdentityInUse);
+                }
+                (id, saved_layout, false)
+            }
             None => (self.alloc_monitor_id(), MonitorLayout::default(), true),
         };
+
+        let (slot_count, required_mbps) = self.compute_slots_and_mbps(mode, dsc)?;
 
         // Attempt VC slot allocation first so oversubscription leaves topology untouched.
         let vc_allocation = self
@@ -496,7 +582,12 @@ impl MstTopology {
             .allocate(monitor_id, slot_count, required_mbps, dsc)?;
 
         if is_new {
-            self.next_monitor_id = monitor_id.0.wrapping_add(1).max(1);
+            if monitor_id.0 == u32::MAX {
+                self.id_wrapped = true;
+                self.next_monitor_id = 1;
+            } else {
+                self.next_monitor_id = monitor_id.0 + 1;
+            }
             self.remembered_layouts
                 .insert(identity, (monitor_id, layout));
         }
@@ -536,15 +627,16 @@ impl MstTopology {
             .monitors
             .remove(&id)
             .ok_or(MstError::MonitorNotFound(id))?;
-        self.vc_table.remove_monitor(id);
-        self.refresh_vc_allocations();
+        if let Some((_, moved_from)) = self.vc_table.remove_monitor(id) {
+            self.refresh_vc_allocations_from(moved_from);
+        }
         Ok(removed)
     }
 
-    /// Compaction moves the surviving streams' start slots; copy the table's
-    /// current allocations back into each connected monitor.
-    fn refresh_vc_allocations(&mut self) {
-        for alloc in self.vc_table.allocations() {
+    /// Compaction moves the surviving streams' start slots from `from_idx` onward;
+    /// copy the table's updated allocations back into each affected connected monitor.
+    fn refresh_vc_allocations_from(&mut self, from_idx: usize) {
+        for alloc in &self.vc_table.allocations()[from_idx..] {
             if let Some(mon) = self.monitors.get_mut(&alloc.monitor_id) {
                 mon.vc_allocation = alloc.clone();
             }
@@ -576,11 +668,13 @@ impl MstTopology {
     }
 
     /// Look up a currently connected monitor by ID.
+    #[inline]
     pub fn monitor(&self, id: MonitorId) -> Option<&ConnectedMonitor> {
         self.monitors.get(&id)
     }
 
     /// Number of currently connected monitors.
+    #[inline]
     pub fn connected_monitor_count(&self) -> usize {
         self.monitors.len()
     }

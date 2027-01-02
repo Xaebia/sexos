@@ -34,39 +34,63 @@ pub enum Error { Full, TooLong }
 pub struct Ring { pub hop: u16, pub tx: bool, pub size: u16, pub descriptors: u64, pub buffers: u64, pub bus: u64, pub head: u16, pub tail: u16, pub running: bool }
 
 impl Ring {
+    #[inline]
     pub fn tx(layout: &Layout, hop: u16) -> Self {
         Ring { hop, tx: true, size: SLOTS, descriptors: layout.tx_descriptors, buffers: layout.tx_buffers, bus: layout.bus, head: 0, tail: 0, running: false }
     }
+    #[inline]
     pub fn rx(layout: &Layout, hop: u16) -> Self {
         Ring { hop, tx: false, size: SLOTS, descriptors: layout.rx_descriptors, buffers: layout.rx_buffers, bus: layout.bus, head: 0, tail: 0, running: false }
     }
+    #[inline(always)]
     fn valid(&self) -> bool {
         self.size >= 2 && self.hop <= CAPS_HOPS_MASK as u16 && self.head < self.size && self.tail < self.size
     }
-    fn next_slot(&self, slot: u16) -> u16 { ((slot as u32 + 1) % self.size as u32) as u16 }
+    #[inline(always)]
+    fn next_slot(&self, slot: u16) -> u16 {
+        let next = slot.wrapping_add(1);
+        if next < self.size { next } else { 0 }
+    }
+    #[inline(always)]
     fn base(&self) -> u32 { (if self.tx { TX_RING_BASE } else { RX_RING_BASE }) + self.hop as u32 * 16 }
+    #[inline(always)]
     fn options(&self) -> u32 { (if self.tx { TX_OPTIONS_BASE } else { RX_OPTIONS_BASE }) + self.hop as u32 * 32 }
-    fn descriptor(&self, slot: u16) -> u64 { self.descriptors.saturating_add(slot as u64 * DESCRIPTOR_BYTES) }
-    fn buffer(&self, slot: u16) -> u64 { self.buffers.saturating_add(slot as u64 * FRAME_SIZE as u64) }
+    #[inline(always)]
+    fn descriptor_checked(&self, slot: u16) -> Option<u64> {
+        self.descriptors.checked_add(slot as u64 * DESCRIPTOR_BYTES)
+    }
+    #[inline(always)]
+    fn buffer_checked(&self, slot: u16) -> Option<u64> {
+        self.buffers.checked_add(slot as u64 * FRAME_SIZE as u64)
+    }
+    #[inline(always)]
     pub fn full(&self) -> bool { !self.valid() || self.next_slot(self.head) == self.tail }
+    #[inline(always)]
     pub fn empty(&self) -> bool { !self.valid() || self.head == self.tail }
 
+    #[inline]
     fn write_descriptor(&self, n: &mut impl Nhi, slot: u16, length: u32, pdf: u8) -> bool {
-        let Some(buf_off) = self.buffers.checked_add(slot as u64 * FRAME_SIZE as u64) else { return false };
+        let Some(buf_off) = self.buffer_checked(slot) else { return false };
         let Some(buf_bus) = self.bus.checked_add(buf_off) else { return false };
-        let Some(desc_off) = self.descriptors.checked_add(slot as u64 * DESCRIPTOR_BYTES) else { return false };
-        let mut d = [0u8; 16];
-        d[0..8].copy_from_slice(&buf_bus.to_le_bytes());
-        let word = (length & 0xfff) | (pdf as u32 & 0xf) << 12 | (pdf as u32 & 0xf) << 16 | DESC_POSTED << 20;
-        d[8..12].copy_from_slice(&word.to_le_bytes());
+        let Some(desc_off) = self.descriptor_checked(slot) else { return false };
+        let addr = buf_bus.to_le_bytes();
+        let word = ((length & 0xfff) | (pdf as u32 & 0xf) << 12 | (pdf as u32 & 0xf) << 16 | DESC_POSTED << 20).to_le_bytes();
+        let d = [
+            addr[0], addr[1], addr[2], addr[3], addr[4], addr[5], addr[6], addr[7],
+            word[0], word[1], word[2], word[3], 0, 0, 0, 0,
+        ];
         n.store(desc_off, &d);
         true
     }
 
     /// The flags/length word of a slot's descriptor.
+    #[inline]
     fn status(&self, n: &impl Nhi, slot: u16) -> u32 {
+        let Some(off) = self.descriptor_checked(slot).and_then(|d| d.checked_add(8)) else {
+            return u32::MAX;
+        };
         let mut w = [0u8; 4];
-        n.load(self.descriptor(slot) + 8, &mut w);
+        n.load(off, &mut w);
         u32::from_le_bytes(w)
     }
 
@@ -85,8 +109,16 @@ impl Ring {
         {
             return;
         }
-        let zero = [0u8; DESCRIPTOR_BYTES as usize];
-        for slot in 0..self.size { n.store(self.descriptor(slot), &zero); }
+        // Batch-zero descriptors in chunks of SLOTS to minimize DMA write fences.
+        let zeros = [0u8; SLOTS as usize * DESCRIPTOR_BYTES as usize];
+        let mut slot = 0u16;
+        while slot < self.size {
+            let chunk = (self.size - slot).min(SLOTS);
+            if let Some(off) = self.descriptor_checked(slot) {
+                n.store(off, &zeros[..chunk as usize * DESCRIPTOR_BYTES as usize]);
+            }
+            slot += chunk;
+        }
         let (base, options) = (self.base(), self.options());
         n.write(base, at as u32);
         n.write(base + 4, (at >> 32) as u32);
@@ -124,6 +156,7 @@ impl Ring {
     }
 
     /// Frees TX slots the controller has finished with.
+    #[inline]
     pub fn reap(&mut self, n: &impl Nhi) -> u16 {
         if !self.tx || !self.valid() { return 0; }
         let mut done = 0u16;
@@ -137,13 +170,16 @@ impl Ring {
     }
 
     /// Queues one frame (already CRC'd) of type `pdf` on a TX ring.
+    #[inline]
     pub fn send(&mut self, n: &mut impl Nhi, frame: &[u8], pdf: u8) -> Result<(), Error> {
         if frame.is_empty() || frame.len() > FRAME_SIZE { return Err(Error::TooLong); }
         if !self.tx || !self.running || !self.valid() { return Err(Error::Full); }
         self.reap(n);
         if self.full() { return Err(Error::Full); }
         let slot = self.head;
-        n.store(self.buffer(slot), frame);
+        let Some(buf_off) = self.buffer_checked(slot) else { return Err(Error::Full) };
+        if self.bus.checked_add(buf_off).is_none() { return Err(Error::Full); }
+        n.store(buf_off, frame);
         if !self.write_descriptor(n, slot, frame.len() as u32, pdf) { return Err(Error::Full); }
         self.head = self.next_slot(self.head);
         n.write(self.base() + 8, (self.head as u32) << 16);
@@ -154,6 +190,7 @@ impl Ring {
     /// descriptor flags). Reposts the slot. Returns `None` on dead DMA (`u32::MAX`).
     /// Oversized or zero-length hardware descriptors still repost the slot and
     /// report length `0` so the caller rejects them cleanly without stalling the ring.
+    #[inline]
     pub fn receive(&mut self, n: &mut impl Nhi, out: &mut [u8; FRAME_SIZE]) -> Option<(u8, usize, u32)> {
         if self.tx || !self.running || !self.valid() || self.empty() { return None; }
         let status = self.status(n, self.tail);
@@ -164,9 +201,11 @@ impl Ring {
         let pdf = ((status >> 12) & 0xf) as u8;
         let length = if raw_len == 0 || raw_len > FRAME_SIZE {
             0
-        } else {
-            n.load(self.buffer(self.tail), &mut out[..raw_len]);
+        } else if let Some(buf_off) = self.buffer_checked(self.tail) {
+            n.load(buf_off, &mut out[..raw_len]);
             raw_len
+        } else {
+            0
         };
         self.tail = self.next_slot(self.tail);
         // The slot before the tail was the empty one: post it.

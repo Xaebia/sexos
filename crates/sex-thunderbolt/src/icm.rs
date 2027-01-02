@@ -8,7 +8,9 @@
 //! packet id (23:16), total packets (31:24). Layouts follow the Titan Ridge /
 //! Ice Lake protocol that Tiger Lake speaks (Linux `tb_msgs.h`).
 
-use crate::frame::{self, Words, PDF_ERROR, PDF_ICM_COMMAND, PDF_ICM_EVENT, PDF_ICM_RESPONSE, PDF_READ};
+use crate::frame::{
+    self, Words, MAX_WORDS, PDF_ERROR, PDF_ICM_COMMAND, PDF_ICM_EVENT, PDF_ICM_RESPONSE, PDF_READ,
+};
 use crate::regs::{self, FRAME_SIZE};
 use crate::ring::{Layout, Ring, SLOTS};
 use crate::Nhi;
@@ -51,19 +53,41 @@ pub const MAX_DEVICES: usize = 16;
 /// Maximum RX frames drained in a single [`Manager::poll`] call (prevents starvation/hangs).
 pub const MAX_POLL_FRAMES: usize = SLOTS as usize * 4;
 
-pub fn header(code: u8, flags: u8, packet: u8, total: u8) -> u32 {
+/// O(1) SWAR index of the first zero byte in a 64-bit route string (`0..=8`).
+#[inline(always)]
+pub(crate) const fn route_depth_swar(route: u64) -> u32 {
+    let zero_mask = route.wrapping_sub(0x0101_0101_0101_0101)
+        & !route
+        & 0x8080_8080_8080_8080;
+    zero_mask.trailing_zeros() >> 3
+}
+
+#[inline]
+pub const fn header(code: u8, flags: u8, packet: u8, total: u8) -> u32 {
     code as u32 | (flags as u32) << 8 | (packet as u32) << 16 | (total as u32) << 24
 }
+#[inline]
 pub fn code(w: &Words) -> u8 { w.word(0) as u8 }
+#[inline]
 pub fn flags(w: &Words) -> u8 { (w.word(0) >> 8) as u8 }
+#[inline]
 pub fn packet(w: &Words) -> (u8, u8) { ((w.word(0) >> 16) as u8, (w.word(0) >> 24) as u8) }
 
+#[inline]
 fn uuid_words(uuid: &[u8; 16]) -> [u32; 4] {
-    core::array::from_fn(|i| u32::from_le_bytes([uuid[i * 4], uuid[i * 4 + 1], uuid[i * 4 + 2], uuid[i * 4 + 3]]))
+    [
+        u32::from_le_bytes([uuid[0], uuid[1], uuid[2], uuid[3]]),
+        u32::from_le_bytes([uuid[4], uuid[5], uuid[6], uuid[7]]),
+        u32::from_le_bytes([uuid[8], uuid[9], uuid[10], uuid[11]]),
+        u32::from_le_bytes([uuid[12], uuid[13], uuid[14], uuid[15]]),
+    ]
 }
+#[inline]
 fn uuid_of(w: &Words, at: usize) -> [u8; 16] {
     let mut u = [0u8; 16];
-    for i in 0..4 { u[i * 4..i * 4 + 4].copy_from_slice(&w.word(at + i).to_le_bytes()); }
+    for i in 0..4 {
+        u[i * 4..i * 4 + 4].copy_from_slice(&w.word(at + i).to_le_bytes());
+    }
     u
 }
 
@@ -71,11 +95,13 @@ fn uuid_of(w: &Words, at: usize) -> [u8; 16] {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Security { None, User, Secure, DpOnly, UsbOnly, NoPcie }
 impl Security {
-    pub fn of(level: u8) -> Self {
+    #[inline]
+    pub const fn of(level: u8) -> Self {
         match level { 0 => Self::None, 1 => Self::User, 2 => Self::Secure, 3 => Self::DpOnly, 4 => Self::UsbOnly, _ => Self::NoPcie }
     }
     /// Whether a device at this level waits for the OS to approve its PCIe tunnel.
-    pub fn needs_approval(self) -> bool { matches!(self, Self::User | Self::Secure) }
+    #[inline]
+    pub const fn needs_approval(self) -> bool { matches!(self, Self::User | Self::Secure) }
 }
 
 /// A Thunderbolt device (router) the firmware reported.
@@ -117,15 +143,23 @@ impl Device {
         })
     }
     /// The link speed in Gb/s per lane.
-    pub fn gbps(&self) -> u8 { if self.gen3 { 20 } else { 10 } }
+    #[inline]
+    pub const fn gbps(&self) -> u8 { if self.gen3 { 20 } else { 10 } }
 }
 
 /// The routers below `parent` (each hop of a route is one byte, the port taken).
-pub fn below(route: u64, parent: u64) -> bool {
-    if route == parent { return false; }
-    let depth = (0..8).take_while(|i| (parent >> (8 * i)) & 0xff != 0).count();
-    if depth == 8 { return false; }
-    route & ((1u64 << (8 * depth)) - 1) == parent
+/// Computed in O(1) via SWAR zero-byte detection.
+#[inline]
+pub const fn below(route: u64, parent: u64) -> bool {
+    if route == parent {
+        return false;
+    }
+    let depth = route_depth_swar(parent);
+    if depth == 8 {
+        return false;
+    }
+    let mask = (1u64 << (8 * depth)) - 1;
+    (route & mask) == parent
 }
 
 /// What the driver-ready answer says.
@@ -144,7 +178,8 @@ impl Ready {
         }
     }
     /// NVM version as the vendor prints it (major.minor).
-    pub fn nvm(&self) -> (u8, u8) { ((self.nvm_version >> 16) as u8, (self.nvm_version >> 8) as u8) }
+    #[inline]
+    pub const fn nvm(&self) -> (u8, u8) { ((self.nvm_version >> 16) as u8, (self.nvm_version >> 8) as u8) }
 }
 
 /// APPROVE_DEVICE for a device the firmware reported.
@@ -227,7 +262,9 @@ impl Manager {
             frames_in: 0, frames_out: 0, bad_frames: 0 }
     }
 
+    #[inline]
     pub fn device(&self, route: u64) -> Option<&Device> { self.devices.iter().flatten().find(|d| d.route == route) }
+    #[inline]
     pub fn count(&self) -> usize { self.devices.iter().flatten().count() }
 
     /// Asks the firmware to tunnel a device's PCIe (the user approved it, or it
@@ -313,6 +350,7 @@ impl Manager {
         }
         self.tx.reap(n);
         let mut buf = [0u8; FRAME_SIZE];
+        let mut decoded = Words { pdf: 0, len: 0, w: [0; MAX_WORDS] };
         // RX flag 0x4 (buffer overrun) is the same bit as POSTED, which the
         // controller may leave set; like Linux, trust the size and CRC instead,
         // and bound the drain loop so a misbehaving controller cannot starve poll().
@@ -324,8 +362,13 @@ impl Manager {
                 self.bad_frames += 1;
                 continue;
             }
-            match frame::decode(pdf, &buf[..len]) {
-                Ok(w) => { self.frames_in += 1; self.frame(n, &w, now, &mut events); }
+            match frame::decode_into(pdf, &buf[..len], &mut decoded.w) {
+                Ok(word_count) => {
+                    decoded.pdf = pdf;
+                    decoded.len = word_count;
+                    self.frames_in += 1;
+                    self.frame(n, &decoded, now, &mut events);
+                }
                 Err(_) => self.bad_frames += 1,
             }
             if matches!(self.phase, Phase::Failed(_)) { return; }
@@ -416,12 +459,23 @@ impl Manager {
                 if w.len < 3 { self.bad_frames += 1; return; }
                 let route = (w.word(1) as u64) << 32 | w.word(2) as u64;
                 if route == 0 { self.bad_frames += 1; return; }
-                // Deepest first, so the hot-plug code drops a dock's children before the dock.
+                // Single pass into depth-indexed bitsets, then emit deepest-first
+                // so hot-plug drops a dock's children before the dock itself.
+                let mut by_depth = [0u16; 9];
+                for (idx, slot) in self.devices.iter().enumerate() {
+                    let Some(d) = *slot else { continue };
+                    if d.route == route || below(d.route, route) {
+                        by_depth[route_depth_swar(d.route) as usize] |= 1u16 << idx;
+                    }
+                }
                 for depth in (0..=8).rev() {
-                    for slot in self.devices.iter_mut() {
-                        let Some(d) = *slot else { continue };
-                        let level = (0..8).take_while(|i| (d.route >> (8 * i)) & 0xff != 0).count();
-                        if level == depth && (d.route == route || below(d.route, route)) { *slot = None; events(Event::Disconnected(d)); }
+                    let mut mask = by_depth[depth];
+                    while mask != 0 {
+                        let idx = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        if let Some(d) = self.devices[idx].take() {
+                            events(Event::Disconnected(d));
+                        }
                     }
                 }
                 self.approvals.iter_mut().for_each(|a| if a.is_some_and(|r| r == route || below(r, route)) { *a = None });
