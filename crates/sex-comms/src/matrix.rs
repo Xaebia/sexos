@@ -10,11 +10,12 @@
 //! - Push notifications, typing indicators, and read receipts
 //! - Federation transaction ingestion and well-known discovery
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -211,6 +212,45 @@ const MAX_LOCALPART_LEN: usize = 200;
 const MAX_ID_LEN: usize = 255;
 const MAX_TOKEN_LEN: usize = 512;
 const MAX_PASSWORD_LEN: usize = 4096;
+const MAX_KEYS_PER_UPLOAD: usize = 10_000;
+const MAX_FED_PDUS_PER_TXN: usize = 4_096;
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn push_hex_lower(out: &mut String, bytes: &[u8]) {
+    let mut buf = [0u8; 64];
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let chunk = (bytes.len() - offset).min(32);
+        for i in 0..chunk {
+            let b = bytes[offset + i];
+            buf[i * 2] = HEX_LOWER[(b >> 4) as usize];
+            buf[i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+        }
+        if let Ok(s) = core::str::from_utf8(&buf[..chunk * 2]) {
+            out.push_str(s);
+        }
+        offset += chunk;
+    }
+}
+
+/// Zero-alloc `core::fmt::Write` sink directly feeding a SHA-256 hasher.
+struct HashWriter<'a>(&'a mut Sha256);
+
+impl core::fmt::Write for HashWriter<'_> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0.update(s.as_bytes());
+        Ok(())
+    }
+}
+
+#[inline]
+fn key_matches_algo(key_id: &str, algo: &str) -> bool {
+    key_id.len() > algo.len()
+        && key_id.starts_with(algo)
+        && key_id.as_bytes()[algo.len()] == b':'
+}
 
 /// Constant-time byte-slice equality comparison.
 ///
@@ -253,6 +293,8 @@ pub struct MatrixCore<S: CommsStorage> {
     typing: BTreeMap<String, BTreeMap<String, u64>>,
     /// Deterministic nonce counter for tokens, IDs, and devices.
     nonce: u64,
+    /// Hoisted scratch key for zero-alloc `BTreeMap<(String, String), String>` probes.
+    scratch_pair: (String, String),
 }
 
 impl<S: CommsStorage> MatrixCore<S> {
@@ -264,6 +306,7 @@ impl<S: CommsStorage> MatrixCore<S> {
             pending_sso: BTreeMap::new(),
             typing: BTreeMap::new(),
             nonce: 1,
+            scratch_pair: (String::new(), String::new()),
         }
     }
 
@@ -843,12 +886,13 @@ impl<S: CommsStorage> MatrixCore<S> {
     ) -> Result<MatrixEvent, MatrixError> {
         self.ensure_member(room_id, &session.user_id, Membership::Join)?;
 
-        // Idempotency by (sender, txn_id)
+        // Idempotency by (sender, txn_id) using hoisted scratch key (0 allocs).
         if let Some(room) = self.storage.get_room(room_id) {
-            if let Some(existing_id) = room
-                .txn_dedup
-                .get(&(session.user_id.clone(), txn_id.to_string()))
-            {
+            self.scratch_pair.0.clear();
+            self.scratch_pair.0.push_str(&session.user_id);
+            self.scratch_pair.1.clear();
+            self.scratch_pair.1.push_str(txn_id);
+            if let Some(existing_id) = room.txn_dedup.get(&self.scratch_pair) {
                 if let Some(ev) = room.timeline.iter().find(|e| &e.event_id == existing_id) {
                     return Ok(ev.clone());
                 }
@@ -929,11 +973,13 @@ impl<S: CommsStorage> MatrixCore<S> {
             .unwrap_or(0);
         let next_pos = self.storage.current_stream_pos();
 
-        // Prune expired typing notifications.
-        for room_typing in self.typing.values_mut() {
+        // Prune expired typing notifications and drop empty room entries.
+        self.typing.retain(|_, room_typing| {
             room_typing.retain(|_, exp| *exp > now_ms);
-        }
+            !room_typing.is_empty()
+        });
 
+        let prev_batch = format!("s{since_pos}");
         let mut join_map = serde_json::Map::new();
         let mut invite_map = serde_json::Map::new();
         let mut leave_map = serde_json::Map::new();
@@ -945,28 +991,15 @@ impl<S: CommsStorage> MatrixCore<S> {
 
             match membership {
                 Membership::Join => {
-                    let new_events: Vec<&MatrixEvent> = room
-                        .timeline
-                        .iter()
-                        .filter(|e| e.stream_pos > since_pos)
-                        .collect();
-
                     let mut state_events = Vec::new();
                     let mut timeline_events = Vec::new();
-                    if since_pos == 0 {
-                        // Initial sync: include full state & timeline.
-                        for ev in &room.timeline {
+                    for ev in &room.timeline {
+                        if since_pos == 0 || ev.stream_pos > since_pos {
+                            let ev_json = event_to_client_json(ev);
                             if ev.state_key.is_some() {
-                                state_events.push(event_to_client_json(ev));
+                                state_events.push(ev_json.clone());
                             }
-                            timeline_events.push(event_to_client_json(ev));
-                        }
-                    } else {
-                        for ev in &new_events {
-                            if ev.state_key.is_some() {
-                                state_events.push(event_to_client_json(ev));
-                            }
-                            timeline_events.push(event_to_client_json(ev));
+                            timeline_events.push(ev_json);
                         }
                     }
 
@@ -974,11 +1007,16 @@ impl<S: CommsStorage> MatrixCore<S> {
                     let mut ephemeral_events = Vec::new();
                     if let Some(typers) = self.typing.get(&room.room_id) {
                         if !typers.is_empty() {
-                            let users: Vec<&String> = typers.keys().collect();
-                            ephemeral_events.push(json!({
-                                "type": "m.typing",
-                                "content": { "user_ids": users }
-                            }));
+                            let users: Vec<Value> = typers
+                                .keys()
+                                .map(|u| Value::String(u.clone()))
+                                .collect();
+                            let mut content = serde_json::Map::new();
+                            content.insert("user_ids".to_string(), Value::Array(users));
+                            let mut ev = serde_json::Map::new();
+                            ev.insert("type".to_string(), Value::String("m.typing".to_string()));
+                            ev.insert("content".to_string(), Value::Object(content));
+                            ephemeral_events.push(Value::Object(ev));
                         }
                     }
                     if !room.receipts.is_empty() {
@@ -986,40 +1024,62 @@ impl<S: CommsStorage> MatrixCore<S> {
                         for r in room.receipts.values() {
                             let entry = receipt_content
                                 .entry(r.event_id.clone())
-                                .or_insert_with(|| json!({}));
-                            if let Some(obj) = entry.as_object_mut() {
+                                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                            if let Value::Object(obj) = entry {
                                 let rt = obj
                                     .entry(r.receipt_type.clone())
-                                    .or_insert_with(|| json!({}));
-                                if let Some(rt_obj) = rt.as_object_mut() {
-                                    rt_obj.insert(r.user_id.clone(), json!({ "ts": r.ts_ms }));
+                                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                                if let Value::Object(rt_obj) = rt {
+                                    let mut ts_obj = serde_json::Map::new();
+                                    ts_obj.insert("ts".to_string(), Value::Number(r.ts_ms.into()));
+                                    rt_obj.insert(r.user_id.clone(), Value::Object(ts_obj));
                                 }
                             }
                         }
-                        ephemeral_events.push(json!({
-                            "type": "m.receipt",
-                            "content": Value::Object(receipt_content)
-                        }));
+                        let mut ev = serde_json::Map::new();
+                        ev.insert("type".to_string(), Value::String("m.receipt".to_string()));
+                        ev.insert("content".to_string(), Value::Object(receipt_content));
+                        ephemeral_events.push(Value::Object(ev));
                     }
 
                     if since_pos == 0 || !timeline_events.is_empty() || !ephemeral_events.is_empty()
                     {
-                        join_map.insert(
-                            room.room_id.clone(),
-                            json!({
-                                "state": { "events": state_events },
-                                "timeline": {
-                                    "events": timeline_events,
-                                    "limited": false,
-                                    "prev_batch": format!("s{}", since_pos)
-                                },
-                                "ephemeral": { "events": ephemeral_events },
-                                "summary": {
-                                    "m.joined_member_count": room.members.values().filter(|m| **m == Membership::Join).count(),
-                                    "m.invited_member_count": room.members.values().filter(|m| **m == Membership::Invite).count()
-                                }
-                            }),
+                        let mut joined_count = 0usize;
+                        let mut invited_count = 0usize;
+                        for &m in room.members.values() {
+                            match m {
+                                Membership::Join => joined_count += 1,
+                                Membership::Invite => invited_count += 1,
+                                _ => {}
+                            }
+                        }
+                        let mut state_obj = serde_json::Map::new();
+                        state_obj.insert("events".to_string(), Value::Array(state_events));
+
+                        let mut tl_obj = serde_json::Map::new();
+                        tl_obj.insert("events".to_string(), Value::Array(timeline_events));
+                        tl_obj.insert("limited".to_string(), Value::Bool(false));
+                        tl_obj.insert("prev_batch".to_string(), Value::String(prev_batch.clone()));
+
+                        let mut eph_obj = serde_json::Map::new();
+                        eph_obj.insert("events".to_string(), Value::Array(ephemeral_events));
+
+                        let mut sum_obj = serde_json::Map::new();
+                        sum_obj.insert(
+                            "m.joined_member_count".to_string(),
+                            Value::Number((joined_count as u64).into()),
                         );
+                        sum_obj.insert(
+                            "m.invited_member_count".to_string(),
+                            Value::Number((invited_count as u64).into()),
+                        );
+
+                        let mut room_obj = serde_json::Map::new();
+                        room_obj.insert("state".to_string(), Value::Object(state_obj));
+                        room_obj.insert("timeline".to_string(), Value::Object(tl_obj));
+                        room_obj.insert("ephemeral".to_string(), Value::Object(eph_obj));
+                        room_obj.insert("summary".to_string(), Value::Object(sum_obj));
+                        join_map.insert(room.room_id.clone(), Value::Object(room_obj));
                     }
                 }
                 Membership::Invite => {
@@ -1029,23 +1089,25 @@ impl<S: CommsStorage> MatrixCore<S> {
                         .filter(|e| e.state_key.is_some())
                         .map(event_to_client_json)
                         .collect();
-                    invite_map.insert(
-                        room.room_id.clone(),
-                        json!({ "invite_state": { "events": invite_state } }),
-                    );
+                    let mut st_obj = serde_json::Map::new();
+                    st_obj.insert("events".to_string(), Value::Array(invite_state));
+                    let mut room_obj = serde_json::Map::new();
+                    room_obj.insert("invite_state".to_string(), Value::Object(st_obj));
+                    invite_map.insert(room.room_id.clone(), Value::Object(room_obj));
                 }
                 Membership::Leave | Membership::Ban => {
-                    let new_events: Vec<Value> = room
-                        .timeline
-                        .iter()
-                        .filter(|e| e.stream_pos > since_pos)
-                        .map(event_to_client_json)
-                        .collect();
+                    let mut new_events = Vec::new();
+                    for ev in &room.timeline {
+                        if ev.stream_pos > since_pos {
+                            new_events.push(event_to_client_json(ev));
+                        }
+                    }
                     if !new_events.is_empty() {
-                        leave_map.insert(
-                            room.room_id.clone(),
-                            json!({ "timeline": { "events": new_events } }),
-                        );
+                        let mut tl_obj = serde_json::Map::new();
+                        tl_obj.insert("events".to_string(), Value::Array(new_events));
+                        let mut room_obj = serde_json::Map::new();
+                        room_obj.insert("timeline".to_string(), Value::Object(tl_obj));
+                        leave_map.insert(room.room_id.clone(), Value::Object(room_obj));
                     }
                 }
             }
@@ -1118,6 +1180,11 @@ impl<S: CommsStorage> MatrixCore<S> {
         session: &AuthSession,
         req: &KeysUploadRequest,
     ) -> Result<Value, MatrixError> {
+        if req.one_time_keys.len() > MAX_KEYS_PER_UPLOAD
+            || req.fallback_keys.len() > MAX_KEYS_PER_UPLOAD
+        {
+            return Err(MatrixError::bad_json("too many keys in upload"));
+        }
         if let Some(dk) = &req.device_keys {
             if dk.user_id != session.user_id || dk.device_id != session.device_id {
                 return Err(MatrixError::forbidden(
@@ -1159,10 +1226,10 @@ impl<S: CommsStorage> MatrixCore<S> {
             }
             device_keys_out.insert(user_id.clone(), Value::Object(user_devices));
         }
-        Ok(json!({
-            "device_keys": Value::Object(device_keys_out),
-            "failures": {}
-        }))
+        let mut resp = serde_json::Map::new();
+        resp.insert("device_keys".to_string(), Value::Object(device_keys_out));
+        resp.insert("failures".to_string(), Value::Object(serde_json::Map::new()));
+        Ok(Value::Object(resp))
     }
 
     /// Claim one-time keys for Olm session establishment (`POST /_matrix/client/v3/keys/claim`).
@@ -1171,25 +1238,36 @@ impl<S: CommsStorage> MatrixCore<S> {
         for (user_id, dev_map) in &req.one_time_keys {
             let mut user_out = serde_json::Map::new();
             for (device_id, algo) in dev_map {
-                let prefix = format!("{algo}:");
-                let bundle = self.storage.get_key_bundle_mut(user_id, device_id);
-                let matching_key = bundle
-                    .one_time_keys
-                    .keys()
-                    .find(|k| k.starts_with(&prefix))
-                    .cloned();
+                // Probe immutably first so unknown (user_id, device_id) never insert empty bundles.
+                let (otk_to_pop, fallback_copy) = {
+                    let Some(bundle) = self.storage.get_key_bundle(user_id, device_id) else {
+                        continue;
+                    };
+                    if let Some(key_id) = bundle
+                        .one_time_keys
+                        .keys()
+                        .find(|k| key_matches_algo(k, algo))
+                    {
+                        (Some(key_id.clone()), None)
+                    } else if let Some((fb_id, fb_val)) = bundle
+                        .fallback_keys
+                        .iter()
+                        .find(|(k, _)| key_matches_algo(k, algo))
+                    {
+                        (None, Some((fb_id.clone(), fb_val.clone())))
+                    } else {
+                        continue;
+                    }
+                };
 
                 let mut dev_out = serde_json::Map::new();
-                if let Some(key_id) = matching_key {
+                if let Some(key_id) = otk_to_pop {
+                    let bundle = self.storage.get_key_bundle_mut(user_id, device_id);
                     if let Some(val) = bundle.one_time_keys.remove(&key_id) {
                         dev_out.insert(key_id, val);
                     }
-                } else if let Some((fb_id, fb_val)) = bundle
-                    .fallback_keys
-                    .iter()
-                    .find(|(k, _)| k.starts_with(&prefix))
-                {
-                    dev_out.insert(fb_id.clone(), fb_val.clone());
+                } else if let Some((fb_id, fb_val)) = fallback_copy {
+                    dev_out.insert(fb_id, fb_val);
                 }
 
                 if !dev_out.is_empty() {
@@ -1200,10 +1278,10 @@ impl<S: CommsStorage> MatrixCore<S> {
                 claimed.insert(user_id.clone(), Value::Object(user_out));
             }
         }
-        Ok(json!({
-            "one_time_keys": Value::Object(claimed),
-            "failures": {}
-        }))
+        let mut resp = serde_json::Map::new();
+        resp.insert("one_time_keys".to_string(), Value::Object(claimed));
+        resp.insert("failures".to_string(), Value::Object(serde_json::Map::new()));
+        Ok(Value::Object(resp))
     }
 
     /// Register or remove a pusher (`POST /_matrix/client/v3/pushers/set`).
@@ -1251,21 +1329,73 @@ impl<S: CommsStorage> MatrixCore<S> {
         if !self.config.federation_enabled {
             return Err(MatrixError::forbidden("Federation disabled"));
         }
+        if txn_id.is_empty() || txn_id.len() > MAX_ID_LEN || has_ascii_control(txn_id) {
+            return Err(MatrixError::bad_json("invalid federation txn_id"));
+        }
+        if txn.origin.is_empty()
+            || txn.origin.len() > MAX_ID_LEN
+            || has_ascii_control(&txn.origin)
+        {
+            return Err(MatrixError::bad_json("invalid federation origin"));
+        }
+        if txn.pdus.len() > MAX_FED_PDUS_PER_TXN {
+            return Err(MatrixError::bad_json("too many PDUs in federation transaction"));
+        }
         let dedup_key = format!("{}:{}:{}", txn.origin.len(), txn.origin, txn_id);
         let mut results = serde_json::Map::new();
         if !self.storage.mark_federation_txn_seen(dedup_key) {
             return Ok(json!({ "pdus": {} }));
         }
+        if txn.pdus.is_empty() {
+            return Ok(json!({ "pdus": {} }));
+        }
 
-        for pdu in &txn.pdus {
-            if let Some(room) = self.storage.get_room_mut(&pdu.room_id) {
-                let already = room.timeline.iter().any(|e| e.event_id == pdu.event_id);
-                if !already {
-                    let mut incoming = pdu.clone();
-                    // Assign local monotonic stream_pos for local /sync visibility.
-                    let pos = self.storage.next_stream_pos();
-                    incoming.stream_pos = pos;
-                    if let Some(room_mut) = self.storage.get_room_mut(&pdu.room_id) {
+        // Fast O(N log M) dedup per room for multi-PDU batches, including intra-batch duplicates.
+        if txn.pdus.len() >= 4 {
+            let mut by_room: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+            for (idx, pdu) in txn.pdus.iter().enumerate() {
+                if pdu.event_id.is_empty()
+                    || pdu.event_id.len() > MAX_ID_LEN
+                    || has_ascii_control(&pdu.event_id)
+                {
+                    let mut err = serde_json::Map::new();
+                    err.insert("error".to_string(), Value::String("Invalid event_id".to_string()));
+                    results.insert(pdu.event_id.clone(), Value::Object(err));
+                    continue;
+                }
+                by_room.entry(pdu.room_id.as_str()).or_default().push(idx);
+            }
+            for (room_id, indices) in by_room {
+                let Some(room) = self.storage.get_room(room_id) else {
+                    for idx in indices {
+                        let mut err = serde_json::Map::new();
+                        err.insert(
+                            "error".to_string(),
+                            Value::String("Unknown room on local homeserver".to_string()),
+                        );
+                        results.insert(txn.pdus[idx].event_id.clone(), Value::Object(err));
+                    }
+                    continue;
+                };
+                let mut known: BTreeSet<&str> =
+                    room.timeline.iter().map(|e| e.event_id.as_str()).collect();
+                let mut to_insert = Vec::new();
+                for idx in indices {
+                    let eid = txn.pdus[idx].event_id.as_str();
+                    if known.insert(eid) {
+                        to_insert.push(idx);
+                    }
+                    results.insert(txn.pdus[idx].event_id.clone(), Value::Object(serde_json::Map::new()));
+                }
+                let mut assigned = Vec::with_capacity(to_insert.len());
+                for idx in to_insert {
+                    let mut incoming = txn.pdus[idx].clone();
+                    incoming.stream_pos = self.storage.next_stream_pos();
+                    assigned.push(incoming);
+                }
+                if let Some(room_mut) = self.storage.get_room_mut(room_id) {
+                    room_mut.timeline.reserve(assigned.len());
+                    for incoming in assigned {
                         if let Some(sk) = &incoming.state_key {
                             room_mut
                                 .current_state
@@ -1274,15 +1404,56 @@ impl<S: CommsStorage> MatrixCore<S> {
                         room_mut.timeline.push(incoming);
                     }
                 }
-                results.insert(pdu.event_id.clone(), json!({}));
-            } else {
-                results.insert(
-                    pdu.event_id.clone(),
-                    json!({ "error": "Unknown room on local homeserver" }),
-                );
+            }
+            let mut resp = serde_json::Map::new();
+            resp.insert("pdus".to_string(), Value::Object(results));
+            return Ok(Value::Object(resp));
+        }
+
+        for pdu in &txn.pdus {
+            if pdu.event_id.is_empty()
+                || pdu.event_id.len() > MAX_ID_LEN
+                || has_ascii_control(&pdu.event_id)
+            {
+                let mut err = serde_json::Map::new();
+                err.insert("error".to_string(), Value::String("Invalid event_id".to_string()));
+                results.insert(pdu.event_id.clone(), Value::Object(err));
+                continue;
+            }
+            let should_insert = match self.storage.get_room(&pdu.room_id) {
+                Some(room) => Some(!room.timeline.iter().any(|e| e.event_id == pdu.event_id)),
+                None => None,
+            };
+            match should_insert {
+                Some(true) => {
+                    let mut incoming = pdu.clone();
+                    incoming.stream_pos = self.storage.next_stream_pos();
+                    if let Some(room_mut) = self.storage.get_room_mut(&pdu.room_id) {
+                        if let Some(sk) = &incoming.state_key {
+                            room_mut
+                                .current_state
+                                .insert((incoming.event_type.clone(), sk.clone()), incoming.event_id.clone());
+                        }
+                        room_mut.timeline.push(incoming);
+                    }
+                    results.insert(pdu.event_id.clone(), Value::Object(serde_json::Map::new()));
+                }
+                Some(false) => {
+                    results.insert(pdu.event_id.clone(), Value::Object(serde_json::Map::new()));
+                }
+                None => {
+                    let mut err = serde_json::Map::new();
+                    err.insert(
+                        "error".to_string(),
+                        Value::String("Unknown room on local homeserver".to_string()),
+                    );
+                    results.insert(pdu.event_id.clone(), Value::Object(err));
+                }
             }
         }
-        Ok(json!({ "pdus": Value::Object(results) }))
+        let mut resp = serde_json::Map::new();
+        resp.insert("pdus".to_string(), Value::Object(results));
+        Ok(Value::Object(resp))
     }
 
     /// Queue an outbound federation event to a remote server.
@@ -1383,20 +1554,25 @@ impl<S: CommsStorage> MatrixCore<S> {
                 .last()
                 .map(|e| vec![e.event_id.clone()])
                 .unwrap_or_default();
-            let mut auth = Vec::new();
-            for key in [
+            let mut auth = Vec::with_capacity(3);
+            for (ev_type, state_key) in [
                 ("m.room.create", ""),
                 ("m.room.power_levels", ""),
                 ("m.room.member", sender),
             ] {
-                if let Some(eid) = room
-                    .current_state
-                    .get(&(key.0.to_string(), key.1.to_string()))
-                {
+                self.scratch_pair.0.clear();
+                self.scratch_pair.0.push_str(ev_type);
+                self.scratch_pair.1.clear();
+                self.scratch_pair.1.push_str(state_key);
+                if let Some(eid) = room.current_state.get(&self.scratch_pair) {
                     auth.push(eid.clone());
                 }
             }
-            let next_depth = room.timeline.last().map(|e| e.depth + 1).unwrap_or(1);
+            let next_depth = room
+                .timeline
+                .last()
+                .map(|e| e.depth.saturating_add(1))
+                .unwrap_or(1);
             (prev, auth, next_depth)
         };
 
@@ -1500,7 +1676,11 @@ impl<S: CommsStorage> MatrixCore<S> {
         if let Some(bundle) = self.storage.get_key_bundle(user_id, device_id) {
             for key_id in bundle.one_time_keys.keys() {
                 let algo = key_id.split(':').next().unwrap_or("unknown");
-                *counts.entry(algo.to_string()).or_insert(0) += 1;
+                if let Some(c) = counts.get_mut(algo) {
+                    *c += 1;
+                } else {
+                    counts.insert(algo.to_string(), 1);
+                }
             }
         }
         counts
@@ -1514,7 +1694,11 @@ impl<S: CommsStorage> MatrixCore<S> {
         hasher.update(self.config.server_name.as_bytes());
         hasher.update(n.to_le_bytes());
         let digest = hasher.finalize();
-        format!("{}_{}", prefix, &hex::encode(&digest[..6]))
+        let mut out = String::with_capacity(prefix.len() + 1 + 12);
+        out.push_str(prefix);
+        out.push('_');
+        push_hex_lower(&mut out, &digest[..6]);
+        out
     }
 
     fn next_token(&mut self, prefix: &str) -> String {
@@ -1526,15 +1710,28 @@ impl<S: CommsStorage> MatrixCore<S> {
         hasher.update(n.to_le_bytes());
         hasher.update(b":sex-comms-v1");
         let digest = hasher.finalize();
-        format!("{}_{}", prefix, URL_SAFE_NO_PAD.encode(&digest[..24]))
+        let mut b64 = [0u8; 32];
+        let b64_len = URL_SAFE_NO_PAD
+            .encode_slice(&digest[..24], &mut b64)
+            .unwrap_or(0);
+        let mut out = String::with_capacity(prefix.len() + 1 + b64_len);
+        out.push_str(prefix);
+        out.push('_');
+        if let Ok(s) = core::str::from_utf8(&b64[..b64_len]) {
+            out.push_str(s);
+        }
+        out
     }
 }
 
 fn sanitize_localpart(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '=' | '/'))
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'=' | b'/') {
+            out.push(b.to_ascii_lowercase() as char);
+        }
+    }
+    out
 }
 
 fn hash_secret(salt: &str, secret: &str) -> String {
@@ -1543,7 +1740,10 @@ fn hash_secret(salt: &str, secret: &str) -> String {
     hasher.update(salt.as_bytes());
     hasher.update(b":");
     hasher.update(secret.as_bytes());
-    hex::encode(hasher.finalize())
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    push_hex_lower(&mut out, &digest);
+    out
 }
 
 fn compute_event_id(
@@ -1562,22 +1762,35 @@ fn compute_event_id(
     if let Some(sk) = state_key {
         hasher.update(sk.as_bytes());
     }
-    hasher.update(content.to_string().as_bytes());
+    let _ = write!(HashWriter(&mut hasher), "{content}");
     hasher.update(origin_server_ts.to_le_bytes());
     hasher.update(stream_pos.to_le_bytes());
-    format!("${}", URL_SAFE_NO_PAD.encode(&hasher.finalize()[..24]))
+    let digest = hasher.finalize();
+    let mut b64 = [0u8; 32];
+    let b64_len = URL_SAFE_NO_PAD
+        .encode_slice(&digest[..24], &mut b64)
+        .unwrap_or(0);
+    let mut out = String::with_capacity(1 + b64_len);
+    out.push('$');
+    if let Ok(s) = core::str::from_utf8(&b64[..b64_len]) {
+        out.push_str(s);
+    }
+    out
 }
 
 pub fn event_to_client_json(ev: &MatrixEvent) -> Value {
     let mut obj = serde_json::Map::new();
-    obj.insert("event_id".to_string(), json!(ev.event_id));
-    obj.insert("room_id".to_string(), json!(ev.room_id));
-    obj.insert("sender".to_string(), json!(ev.sender));
-    obj.insert("type".to_string(), json!(ev.event_type));
+    obj.insert("event_id".to_string(), Value::String(ev.event_id.clone()));
+    obj.insert("room_id".to_string(), Value::String(ev.room_id.clone()));
+    obj.insert("sender".to_string(), Value::String(ev.sender.clone()));
+    obj.insert("type".to_string(), Value::String(ev.event_type.clone()));
     obj.insert("content".to_string(), ev.content.clone());
-    obj.insert("origin_server_ts".to_string(), json!(ev.origin_server_ts));
+    obj.insert(
+        "origin_server_ts".to_string(),
+        Value::Number(ev.origin_server_ts.into()),
+    );
     if let Some(sk) = &ev.state_key {
-        obj.insert("state_key".to_string(), json!(sk));
+        obj.insert("state_key".to_string(), Value::String(sk.clone()));
     }
     if let Some(u) = &ev.unsigned {
         obj.insert("unsigned".to_string(), u.clone());
