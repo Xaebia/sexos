@@ -130,13 +130,18 @@ impl ComputeDispatchPlan {
             return [0, 1, 1];
         }
         let groups = items.div_ceil(wg_x as u64);
-        // Ampere / Vulkan maxComputeWorkGroupCount.x is 65535 per dimension; fold into Y if exceeded.
+        // Ampere / Vulkan maxComputeWorkGroupCount is 65535 per dimension; fold into Y then Z if exceeded.
         const MAX_DIM: u64 = 65_535;
         if groups <= MAX_DIM {
             [groups as u32, 1, 1]
         } else {
             let y = groups.div_ceil(MAX_DIM);
-            [MAX_DIM as u32, y as u32, 1]
+            if y <= MAX_DIM {
+                [MAX_DIM as u32, y as u32, 1]
+            } else {
+                let z = y.div_ceil(MAX_DIM).min(u32::MAX as u64);
+                [MAX_DIM as u32, MAX_DIM as u32, z as u32]
+            }
         }
     }
 }
@@ -152,19 +157,29 @@ pub struct ComputeKernelArtifact {
     pub bindings: Vec<StorageBufferBinding>,
 }
 
-/// Encodes a NUL-terminated UTF-8 string into little-endian SPIR-V literal words.
-fn encode_spirv_string(s: &str) -> Vec<u32> {
+/// Returns the number of 32-bit SPIR-V literal words required for a NUL-terminated UTF-8 string.
+#[inline]
+const fn spirv_str_word_len(s: &str) -> usize {
+    (s.len() + 1).div_ceil(4)
+}
+
+/// Appends a NUL-terminated UTF-8 string directly as little-endian SPIR-V literal words.
+#[inline]
+fn push_spirv_str_words(out: &mut Vec<u32>, s: &str) {
     let bytes = s.as_bytes();
-    let total_bytes = bytes.len() + 1; // include NUL
-    let word_count = total_bytes.div_ceil(4);
-    let mut words = vec![0u32; word_count];
-    for (i, &b) in bytes.iter().enumerate() {
-        words[i / 4] |= (b as u32) << ((i % 4) * 8);
+    let mut chunks = bytes.chunks_exact(4);
+    for c in &mut chunks {
+        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
     }
-    words
+    let rem = chunks.remainder();
+    let mut tail = [0u8; 4];
+    tail[..rem.len()].copy_from_slice(rem);
+    // Always pushes one final word containing the trailing bytes + NUL terminator.
+    out.push(u32::from_le_bytes(tail));
 }
 
 /// Emits a single SPIR-V instruction word stream into `out`.
+#[inline]
 fn push_inst(out: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
     let word_count = (1 + operands.len()) as u32;
     out.push((word_count << 16) | (opcode as u32));
@@ -182,51 +197,52 @@ pub fn build_compute_spirv_1_5(
     workgroup_size: [u32; 3],
     bindings: &[StorageBufferBinding],
 ) -> Vec<u32> {
-    let mut next_id: u32 = 1;
-    let mut alloc_id = || {
-        let id = next_id;
-        next_id += 1;
-        id
-    };
+    let n = bindings.len();
 
-    // Allocate all SSA IDs up front in deterministic order.
-    let ext_glsl = alloc_id();
-    let entry_fn = alloc_id();
+    // Deterministic SSA IDs laid out contiguously without intermediate Vec allocations.
+    let ext_glsl: u32 = 1;
+    let entry_fn: u32 = 2;
 
-    let ty_void = alloc_id();
-    let ty_fn_void = alloc_id();
-    let ty_u32 = alloc_id();
-    let ty_v3u32 = alloc_id();
-    let ty_ptr_input_v3u32 = alloc_id();
-    let var_gid = alloc_id();
+    let ty_void: u32 = 3;
+    let ty_fn_void: u32 = 4;
+    let ty_u32: u32 = 5;
+    let ty_v3u32: u32 = 6;
+    let ty_ptr_input_v3u32: u32 = 7;
+    let var_gid: u32 = 8;
 
-    let ty_rt_u32 = alloc_id();
-    let ty_ssbo_struct = alloc_id();
-    let ty_ptr_ssbo_struct = alloc_id();
-    let ty_ptr_ssbo_u32 = alloc_id();
+    let ty_rt_u32: u32 = 9;
+    let ty_ssbo_struct: u32 = 10;
+    let ty_ptr_ssbo_struct: u32 = 11;
+    let ty_ptr_ssbo_u32: u32 = 12;
+    let const_u32_0: u32 = 13;
 
-    let const_u32_0 = alloc_id();
+    let ssbo_base: u32 = 14;
+    let n_u32 = n as u32;
+    let entry_label: u32 = ssbo_base.wrapping_add(n_u32);
+    let gid_val: u32 = entry_label.wrapping_add(1);
+    let gid_x: u32 = entry_label.wrapping_add(2);
+    let load_base: u32 = entry_label.wrapping_add(3);
+    let bound: u32 = load_base.wrapping_add(n_u32.wrapping_mul(2));
 
-    let mut ssbo_vars = Vec::with_capacity(bindings.len());
-    for _ in bindings {
-        ssbo_vars.push(alloc_id());
+    let ep_str_words = spirv_str_word_len(entry_point);
+    let mut exact_words = 5 // header
+        + 2 // OpCapability
+        + (2 + spirv_str_word_len("GLSL.std.450")) // OpExtInstImport
+        + 3 // OpMemoryModel
+        + (3 + ep_str_words + 1 + n) // OpEntryPoint
+        + 6 // OpExecutionMode
+        + (2 + ep_str_words) // OpName(entry_fn)
+        + 4 + 4 + 3 + 5 // fixed decorations
+        + 2 + 3 + 4 + 4 + 4 + 4 + 3 + 3 + 4 + 4 + 4 // fixed types/consts/gid var
+        + 5 + 2 + 4 + 5 + 1 + 1; // function framing + gid load/extract + return/end
+    for b in bindings {
+        exact_words += 2 + spirv_str_word_len(b.name); // OpName
+        exact_words += 4 + 4 + usize::from(b.access == BufferAccess::ReadOnly) * 3; // Decorations
+        exact_words += 4; // OpVariable
+        exact_words += 6 + 4 + usize::from(b.access == BufferAccess::ReadWrite) * 3; // AccessChain + Load + Store
     }
 
-    let entry_label = alloc_id();
-    let gid_val = alloc_id();
-    let gid_x = alloc_id();
-
-    // Optional read from first readable SSBO and write-back touch to first writable SSBO
-    // so every interface variable is statically referenced in the function body.
-    let mut load_chain_ids = Vec::with_capacity(bindings.len());
-    let mut load_val_ids = Vec::with_capacity(bindings.len());
-    for _ in bindings {
-        load_chain_ids.push(alloc_id());
-        load_val_ids.push(alloc_id());
-    }
-
-    let bound = next_id;
-    let mut words = Vec::with_capacity(128 + bindings.len() * 16);
+    let mut words = Vec::with_capacity(exact_words);
 
     // 1. Header (5 words)
     words.push(SPIRV_MAGIC);
@@ -239,9 +255,12 @@ pub fn build_compute_spirv_1_5(
     push_inst(&mut words, op::CAPABILITY, &[spv::CAPABILITY_SHADER]);
 
     // 3. Extended instruction import ("GLSL.std.450")
-    let mut ext_ops = vec![ext_glsl];
-    ext_ops.extend_from_slice(&encode_spirv_string("GLSL.std.450"));
-    push_inst(&mut words, op::EXT_INST_IMPORT, &ext_ops);
+    {
+        let wc = (2 + spirv_str_word_len("GLSL.std.450")) as u32;
+        words.push((wc << 16) | (op::EXT_INST_IMPORT as u32));
+        words.push(ext_glsl);
+        push_spirv_str_words(&mut words, "GLSL.std.450");
+    }
 
     // 4. Memory model
     push_inst(
@@ -251,11 +270,17 @@ pub fn build_compute_spirv_1_5(
     );
 
     // 5. EntryPoint (SPIR-V 1.5 requires all referenced global variables in interface list)
-    let mut ep_ops = vec![spv::EXECUTION_MODEL_GLCOMPUTE, entry_fn];
-    ep_ops.extend_from_slice(&encode_spirv_string(entry_point));
-    ep_ops.push(var_gid);
-    ep_ops.extend_from_slice(&ssbo_vars);
-    push_inst(&mut words, op::ENTRY_POINT, &ep_ops);
+    {
+        let wc = (3 + ep_str_words + 1 + n) as u32;
+        words.push((wc << 16) | (op::ENTRY_POINT as u32));
+        words.push(spv::EXECUTION_MODEL_GLCOMPUTE);
+        words.push(entry_fn);
+        push_spirv_str_words(&mut words, entry_point);
+        words.push(var_gid);
+        for i in 0..n_u32 {
+            words.push(ssbo_base + i);
+        }
+    }
 
     // 6. ExecutionMode LocalSize
     push_inst(
@@ -272,14 +297,17 @@ pub fn build_compute_spirv_1_5(
 
     // 7. Debug OpName annotations
     {
-        let mut ops = vec![entry_fn];
-        ops.extend_from_slice(&encode_spirv_string(entry_point));
-        push_inst(&mut words, op::NAME, &ops);
+        let wc = (2 + ep_str_words) as u32;
+        words.push((wc << 16) | (op::NAME as u32));
+        words.push(entry_fn);
+        push_spirv_str_words(&mut words, entry_point);
     }
-    for (b, &var_id) in bindings.iter().zip(ssbo_vars.iter()) {
-        let mut ops = vec![var_id];
-        ops.extend_from_slice(&encode_spirv_string(b.name));
-        push_inst(&mut words, op::NAME, &ops);
+    for (i, b) in bindings.iter().enumerate() {
+        let var_id = ssbo_base + i as u32;
+        let wc = (2 + spirv_str_word_len(b.name)) as u32;
+        words.push((wc << 16) | (op::NAME as u32));
+        words.push(var_id);
+        push_spirv_str_words(&mut words, b.name);
     }
 
     // 8. Decorations
@@ -307,7 +335,8 @@ pub fn build_compute_spirv_1_5(
         op::MEMBER_DECORATE,
         &[ty_ssbo_struct, 0, spv::DECORATION_OFFSET, 0],
     );
-    for (b, &var_id) in bindings.iter().zip(ssbo_vars.iter()) {
+    for (i, b) in bindings.iter().enumerate() {
+        let var_id = ssbo_base + i as u32;
         push_inst(
             &mut words,
             op::DECORATE,
@@ -361,13 +390,13 @@ pub fn build_compute_spirv_1_5(
     );
     push_inst(&mut words, op::CONSTANT, &[ty_u32, const_u32_0, 0]);
 
-    for &var_id in &ssbo_vars {
+    for i in 0..n_u32 {
         push_inst(
             &mut words,
             op::VARIABLE,
             &[
                 ty_ptr_ssbo_struct,
-                var_id,
+                ssbo_base + i,
                 spv::STORAGE_CLASS_STORAGE_BUFFER,
             ],
         );
@@ -383,11 +412,11 @@ pub fn build_compute_spirv_1_5(
     push_inst(&mut words, op::LOAD, &[ty_v3u32, gid_val, var_gid]);
     push_inst(&mut words, op::COMPOSITE_EXTRACT, &[ty_u32, gid_x, gid_val, 0]);
 
-    for ((b, &var_id), (&chain_id, &val_id)) in bindings
-        .iter()
-        .zip(ssbo_vars.iter())
-        .zip(load_chain_ids.iter().zip(load_val_ids.iter()))
-    {
+    for (i, b) in bindings.iter().enumerate() {
+        let i_u32 = i as u32;
+        let var_id = ssbo_base + i_u32;
+        let chain_id = load_base + i_u32 * 2;
+        let val_id = chain_id + 1;
         push_inst(
             &mut words,
             op::ACCESS_CHAIN,
@@ -461,17 +490,113 @@ fn result_id_operand_index(opcode: u16) -> Option<usize> {
 
 /// Decodes a NUL-terminated SPIR-V literal string starting at `words`.
 fn decode_spirv_string(words: &[u32]) -> String {
-    let mut bytes = Vec::new();
-    for &w in words {
-        for shift in [0, 8, 16, 24] {
-            let b = ((w >> shift) & 0xFF) as u8;
+    let mut stack_buf = [0u8; 64];
+    if words.len() <= 16 {
+        let mut len = 0usize;
+        'outer: for &w in words {
+            for b in w.to_le_bytes() {
+                if b == 0 {
+                    break 'outer;
+                }
+                stack_buf[len] = b;
+                len += 1;
+            }
+        }
+        return match core::str::from_utf8(&stack_buf[..len]) {
+            Ok(s) => String::from(s),
+            Err(_) => String::from_utf8_lossy(&stack_buf[..len]).into_owned(),
+        };
+    }
+    let mut bytes = Vec::with_capacity(words.len().saturating_mul(4));
+    'outer_heap: for &w in words {
+        for b in w.to_le_bytes() {
             if b == 0 {
-                return String::from_utf8_lossy(&bytes).into_owned();
+                break 'outer_heap;
             }
             bytes.push(b);
         }
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
+}
+
+/// O(1), OOM-proof SSA ID uniqueness tracker:
+/// - `Inline([u64; 4])` for `bound <= 256` (zero heap allocation)
+/// - `Bitset(Vec<u64>)` for dense bounds (`<= 65,536` and `<= 8 * words.len()`)
+/// - `SparseSet { mask, table }` for arbitrarily large/adversarial `bound` (up to `u32::MAX`)
+///   so memory stays `O(words.len())` regardless of header `bound`.
+enum SsaIdSet {
+    Inline([u64; 4]),
+    Bitset(Vec<u64>),
+    Sparse { mask: usize, table: Vec<u32> },
+}
+
+impl SsaIdSet {
+    fn new(bound: u32, module_words: usize) -> Self {
+        if bound <= 256 {
+            Self::Inline([0u64; 4])
+        } else if bound <= 65_536 && (bound as usize) <= module_words.saturating_mul(8).max(256) {
+            let word_len = (bound as usize).div_ceil(64);
+            Self::Bitset(vec![0u64; word_len])
+        } else {
+            // Every instruction with a result ID consumes >= 2 words, so unique IDs <= (module_words - 5) / 2.
+            let max_ids = module_words.saturating_sub(5) / 2;
+            let cap = max_ids
+                .saturating_mul(2)
+                .max(16)
+                .checked_next_power_of_two()
+                .unwrap_or(1 << 28);
+            Self::Sparse {
+                mask: cap - 1,
+                table: vec![0u32; cap],
+            }
+        }
+    }
+
+    /// Inserts non-zero SSA `id`; returns `false` if already present.
+    #[inline]
+    fn insert(&mut self, id: u32) -> bool {
+        match self {
+            Self::Inline(bits) => {
+                let idx = (id as usize) >> 6;
+                let mask = 1u64 << (id & 63);
+                if (bits[idx] & mask) != 0 {
+                    return false;
+                }
+                bits[idx] |= mask;
+                true
+            }
+            Self::Bitset(bits) => {
+                let idx = (id as usize) >> 6;
+                let mask = 1u64 << (id & 63);
+                if (bits[idx] & mask) != 0 {
+                    return false;
+                }
+                bits[idx] |= mask;
+                true
+            }
+            Self::Sparse { mask, table } => {
+                let mut h = id;
+                h ^= h >> 16;
+                h = h.wrapping_mul(0x7feb_352d);
+                h ^= h >> 15;
+                let mut slot = (h as usize) & *mask;
+                loop {
+                    let cur = table[slot];
+                    if cur == 0 {
+                        table[slot] = id;
+                        return true;
+                    }
+                    if cur == id {
+                        return false;
+                    }
+                    slot = (slot + 1) & *mask;
+                }
+            }
+        }
+    }
 }
 
 /// Validates a SPIR-V 1.5 compute shader module's header, framing, SSA invariants,
@@ -495,14 +620,14 @@ pub fn validate_spirv_module(words: &[u32]) -> Result<SpirvStats, SpirvError> {
         return Err(SpirvError::NonZeroSchema(words[4]));
     }
 
-    let mut seen_ids = vec![false; bound as usize];
+    let mut seen_ids = SsaIdSet::new(bound, words.len());
     let mut unique_ssa_ids = 0usize;
     let mut instruction_count = 0usize;
 
     let mut has_shader_cap = false;
     let mut has_memory_model = false;
     let mut has_compute_ep = false;
-    let mut entry_point_name = String::new();
+    let mut ep_name_range: Option<(usize, usize)> = None;
     let mut local_size: Option<[u32; 3]> = None;
     let mut in_function = false;
     let mut saw_return = false;
@@ -517,7 +642,7 @@ pub fn validate_spirv_module(words: &[u32]) -> Result<SpirvStats, SpirvError> {
         if word_count == 0 {
             return Err(SpirvError::ZeroWordCount { word_index: idx });
         }
-        if idx + word_count > words.len() {
+        if word_count > words.len() - idx {
             return Err(SpirvError::TruncatedInstruction {
                 word_index: idx,
                 word_count,
@@ -532,10 +657,9 @@ pub fn validate_spirv_module(words: &[u32]) -> Result<SpirvStats, SpirvError> {
                 if id == 0 || id >= bound {
                     return Err(SpirvError::ResultIdOutOfBounds { id, bound });
                 }
-                if seen_ids[id as usize] {
+                if !seen_ids.insert(id) {
                     return Err(SpirvError::DuplicateSsaId(id));
                 }
-                seen_ids[id as usize] = true;
                 unique_ssa_ids += 1;
             }
         }
@@ -554,7 +678,7 @@ pub fn validate_spirv_module(words: &[u32]) -> Result<SpirvStats, SpirvError> {
             op::ENTRY_POINT => {
                 if operands.len() >= 3 && operands[0] == spv::EXECUTION_MODEL_GLCOMPUTE {
                     has_compute_ep = true;
-                    entry_point_name = decode_spirv_string(&operands[2..]);
+                    ep_name_range = Some((idx + 3, idx + word_count));
                 }
             }
             op::EXECUTION_MODE => {
@@ -601,6 +725,11 @@ pub fn validate_spirv_module(words: &[u32]) -> Result<SpirvStats, SpirvError> {
     if in_function || completed_functions == 0 {
         return Err(SpirvError::UnbalancedFunction);
     }
+
+    let entry_point_name = match ep_name_range {
+        Some((start, end)) => decode_spirv_string(&words[start..end]),
+        None => String::new(),
+    };
 
     Ok(SpirvStats {
         version,
