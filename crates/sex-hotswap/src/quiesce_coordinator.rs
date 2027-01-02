@@ -29,9 +29,11 @@
 #[cfg(test)]
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BinaryHeap};
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 use core::fmt;
 
 /// Magic header for serialized SexOS live-state handoff capsules (`SXSX`).
@@ -64,13 +66,6 @@ pub const INVARIANT_STATE_HYDRATED: u64 = 1 << 2;
 /// Default required canary invariant mask (all core invariants).
 pub const DEFAULT_REQUIRED_INVARIANTS: u64 =
     INVARIANT_IPC_RESPONSIVE | INVARIANT_CAPS_VALID | INVARIANT_STATE_HYDRATED;
-
-/// Deterministic CRC-32 (IEEE 802.3 polynomial `0xEDB8_8320`).
-fn crc32_update(crc: u32, bytes: &[u8]) -> u32 {
-    let mut h = crc32fast::Hasher::new_with_initial(!crc);
-    h.update(bytes);
-    !h.finalize()
-}
 
 /// Constant-time comparison of two 32-bit digests/checksums.
 #[inline(never)]
@@ -141,17 +136,17 @@ impl SxsxCapsule {
         active_clients: u32,
         payload: &[u8],
     ) -> u32 {
-        let mut crc = 0xFFFF_FFFFu32;
-        crc = crc32_update(crc, &magic);
-        crc = crc32_update(crc, &version.to_le_bytes());
-        crc = crc32_update(crc, &(server_id.len() as u32).to_le_bytes());
-        crc = crc32_update(crc, server_id.as_bytes());
-        crc = crc32_update(crc, &generation.to_le_bytes());
-        crc = crc32_update(crc, binary_digest);
-        crc = crc32_update(crc, &active_clients.to_le_bytes());
-        crc = crc32_update(crc, &(payload.len() as u32).to_le_bytes());
-        crc = crc32_update(crc, payload);
-        !crc
+        let mut h = crc32fast::Hasher::new();
+        h.update(&magic);
+        h.update(&version.to_le_bytes());
+        h.update(&(server_id.len() as u32).to_le_bytes());
+        h.update(server_id.as_bytes());
+        h.update(&generation.to_le_bytes());
+        h.update(binary_digest);
+        h.update(&active_clients.to_le_bytes());
+        h.update(&(payload.len() as u32).to_le_bytes());
+        h.update(payload);
+        h.finalize()
     }
 
     /// Verifies the capsule magic, version, bounds, and CRC-32 checksum.
@@ -305,15 +300,9 @@ impl CanaryHealthProbe {
         }
     }
 
-    /// Evaluates a [`CanarySample`] against this probe's latency, client-continuity,
-    /// and invariant requirements.
-    pub fn evaluate(
-        &self,
-        server_id: &str,
-        expected_clients: u32,
-        sample: CanarySample,
-    ) -> CanaryProbeReport {
-        let failure_reason = if sample.latency_us > self.max_latency_us {
+    /// Checks a [`CanarySample`] without allocating a report.
+    fn check(&self, expected_clients: u32, sample: CanarySample) -> Option<CanaryFailureReason> {
+        if sample.latency_us > self.max_latency_us {
             Some(CanaryFailureReason::LatencyBudgetExceeded {
                 observed_us: sample.latency_us,
                 budget_us: self.max_latency_us,
@@ -332,8 +321,18 @@ impl CanaryHealthProbe {
             })
         } else {
             None
-        };
+        }
+    }
 
+    /// Evaluates a [`CanarySample`] against this probe's latency, client-continuity,
+    /// and invariant requirements.
+    pub fn evaluate(
+        &self,
+        server_id: &str,
+        expected_clients: u32,
+        sample: CanarySample,
+    ) -> CanaryProbeReport {
+        let failure_reason = self.check(expected_clients, sample);
         CanaryProbeReport {
             server_id: server_id.to_string(),
             latency_us: sample.latency_us,
@@ -743,10 +742,25 @@ pub trait HotswapBackend {
     fn rollback_server(&mut self, entry: &RollbackEntry) -> Result<(), HotswapStepError>;
 }
 
+/// Stack-allocated bitset covering up to [`MAX_SERVERS`] dense node slots.
+const TARGET_BITSET_WORDS: usize = (MAX_SERVERS + 63) / 64;
+
+/// Cached dense topological order and inverse rank map for a [`HotswapCoordinator`].
+/// Invalidated whenever a new server is registered.
+#[derive(Clone, Debug)]
+struct TopoCache {
+    /// Dense node slot indices in exact lexicographical Kahn order.
+    order: Vec<usize>,
+    /// Maps dense node slot index -> position in `order`.
+    rank: Vec<usize>,
+}
+
 /// Multi-server dependency-ordered `hotswap` transaction coordinator.
 #[derive(Clone, Debug, Default)]
 pub struct HotswapCoordinator {
-    servers: BTreeMap<String, ServerNode>,
+    servers: BTreeMap<String, usize>,
+    nodes: Vec<ServerNode>,
+    topo_cache: Option<TopoCache>,
 }
 
 impl HotswapCoordinator {
@@ -754,6 +768,8 @@ impl HotswapCoordinator {
     pub fn new() -> Self {
         Self {
             servers: BTreeMap::new(),
+            nodes: Vec::new(),
+            topo_cache: None,
         }
     }
 
@@ -767,21 +783,135 @@ impl HotswapCoordinator {
         if self.servers.contains_key(&node.id) {
             return Err(CoordinatorError::DuplicateServerId(node.id));
         }
-        if self.servers.len() >= MAX_SERVERS {
+        if self.nodes.len() >= MAX_SERVERS {
             return Err(CoordinatorError::TooManyServers { max: MAX_SERVERS });
         }
-        self.servers.insert(node.id.clone(), node);
+        let slot = self.nodes.len();
+        self.servers.insert(node.id.clone(), slot);
+        self.nodes.push(node);
+        self.topo_cache = None;
         Ok(())
     }
 
     /// Returns a reference to a registered server by ID.
     pub fn server(&self, id: &str) -> Option<&ServerNode> {
-        self.servers.get(id)
+        self.servers.get(id).and_then(|&slot| self.nodes.get(slot))
     }
 
     /// Returns the number of registered servers.
     pub fn server_count(&self) -> usize {
-        self.servers.len()
+        self.nodes.len()
+    }
+
+    /// Computes exact deterministic Kahn topological order over dense `u16`
+    /// indices in lexicographical `server_id` order, using a flat CSR adjacency
+    /// list and generation-stamped edge deduplication (zero per-node map/set
+    /// allocations, zero `String` clones on the valid path).
+    fn compute_topo_cache(&self) -> Result<TopoCache, CoordinatorError> {
+        let n = self.nodes.len();
+        if n == 0 {
+            return Ok(TopoCache {
+                order: Vec::new(),
+                rank: Vec::new(),
+            });
+        }
+
+        // `self.servers` iterates in exact lexicographical `server_id` order.
+        let mut lex_to_slot: Vec<usize> = Vec::with_capacity(n);
+        let mut slot_to_lex: Vec<u16> = vec![0; n];
+        for (lex, &slot) in self.servers.values().enumerate() {
+            lex_to_slot.push(slot);
+            slot_to_lex[slot] = lex as u16;
+        }
+
+        // 1. Validate dependencies once and collect deduplicated (parent, child) edges.
+        let mut in_degree: Vec<u16> = vec![0; n];
+        let mut out_degree: Vec<u16> = vec![0; n];
+        let mut dep_seen: Vec<u16> = vec![0; n];
+        let mut raw_edges: Vec<(u16, u16)> = Vec::with_capacity(n);
+
+        for (child_lex, &child_slot) in lex_to_slot.iter().enumerate() {
+            // `n <= MAX_SERVERS (4_096) < u16::MAX`, so `stamp` is unique and non-zero.
+            let stamp = (child_lex as u16) + 1;
+            let node = &self.nodes[child_slot];
+            for dep in &node.dependencies {
+                let Some(&dep_slot) = self.servers.get(dep.as_str()) else {
+                    return Err(CoordinatorError::UnknownDependency {
+                        server: node.id.clone(),
+                        missing_dependency: dep.clone(),
+                    });
+                };
+                let parent_lex = slot_to_lex[dep_slot];
+                let parent_idx = parent_lex as usize;
+                // Deduplicate repeated dependency edges while preserving self-loop detection.
+                if dep_seen[parent_idx] != stamp {
+                    dep_seen[parent_idx] = stamp;
+                    in_degree[child_lex] += 1;
+                    out_degree[parent_idx] += 1;
+                    raw_edges.push((parent_lex, child_lex as u16));
+                }
+            }
+        }
+
+        // 2. Pack flat CSR adjacency array in one prefix-sum pass.
+        let mut offsets: Vec<usize> = Vec::with_capacity(n + 1);
+        offsets.push(0);
+        let mut running = 0usize;
+        for &deg in &out_degree {
+            running += deg as usize;
+            offsets.push(running);
+        }
+        let mut cursor: Vec<usize> = offsets[..n].to_vec();
+        let mut children: Vec<u16> = vec![0; raw_edges.len()];
+        for (parent_lex, child_lex) in raw_edges {
+            let p = parent_lex as usize;
+            let pos = cursor[p];
+            children[pos] = child_lex;
+            cursor[p] = pos + 1;
+        }
+
+        // 3. Seed min-heap with all zero-in-degree roots (exact lex tie-breaking).
+        let mut ready: BinaryHeap<Reverse<u16>> = BinaryHeap::new();
+        for (lex, &deg) in in_degree.iter().enumerate() {
+            if deg == 0 {
+                ready.push(Reverse(lex as u16));
+            }
+        }
+
+        // 4. Pop lexicographically smallest ready node, decrementing dependents.
+        let mut order: Vec<usize> = Vec::with_capacity(n);
+        let mut rank: Vec<usize> = vec![0; n];
+        while let Some(Reverse(parent_lex)) = ready.pop() {
+            let p = parent_lex as usize;
+            let slot = lex_to_slot[p];
+            rank[slot] = order.len();
+            order.push(slot);
+
+            for &child_lex in &children[offsets[p]..offsets[p + 1]] {
+                let c = child_lex as usize;
+                in_degree[c] = in_degree[c].saturating_sub(1);
+                if in_degree[c] == 0 {
+                    ready.push(Reverse(child_lex));
+                }
+            }
+        }
+
+        // 5. Any unvisited node implies a cycle in the dependency graph.
+        if order.len() != n {
+            let mut visited = vec![false; n];
+            for &slot in &order {
+                visited[slot] = true;
+            }
+            let mut involved_servers = Vec::with_capacity(n - order.len());
+            for &slot in &lex_to_slot {
+                if !visited[slot] {
+                    involved_servers.push(self.nodes[slot].id.clone());
+                }
+            }
+            return Err(CoordinatorError::DependencyCycle { involved_servers });
+        }
+
+        Ok(TopoCache { order, rank })
     }
 
     /// Computes the exact deterministic topological order over all registered
@@ -789,83 +919,27 @@ impl HotswapCoordinator {
     ///
     /// Refuses missing dependencies and any dependency cycle (including self-loops).
     pub fn topological_order(&self) -> Result<Vec<String>, CoordinatorError> {
-        // 1. Validate all dependency references exist and build adjacency / in-degree maps.
-        let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
-        let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
-        for id in self.servers.keys() {
-            in_degree.insert(id.clone(), 0);
-            dependents.insert(id.clone(), Vec::new());
-        }
-
-        for (id, node) in &self.servers {
-            let mut seen_deps: BTreeSet<&str> = BTreeSet::new();
-            for dep in &node.dependencies {
-                if !self.servers.contains_key(dep) {
-                    return Err(CoordinatorError::UnknownDependency {
-                        server: id.clone(),
-                        missing_dependency: dep.clone(),
-                    });
-                }
-                // Deduplicate repeated dependency edges while preserving self-loop detection.
-                if seen_deps.insert(dep.as_str()) {
-                    if let Some(deg) = in_degree.get_mut(id) {
-                        *deg += 1;
-                    }
-                    if let Some(children) = dependents.get_mut(dep) {
-                        children.push(id.clone());
-                    }
-                }
+        let computed;
+        let cache = match self.topo_cache.as_ref() {
+            Some(c) => c,
+            None => {
+                computed = self.compute_topo_cache()?;
+                &computed
             }
-        }
-
-        // 2. Seed deterministic ready set with all zero-in-degree roots.
-        let mut ready: BTreeSet<String> = BTreeSet::new();
-        for (id, &deg) in &in_degree {
-            if deg == 0 {
-                ready.insert(id.clone());
-            }
-        }
-
-        // 3. Pop lexicographically smallest ready node, decrementing dependents.
-        let mut order: Vec<String> = Vec::with_capacity(self.servers.len());
-        while let Some(next_id) = ready.iter().next().cloned() {
-            ready.remove(&next_id);
-            order.push(next_id.clone());
-
-            if let Some(children) = dependents.get(&next_id) {
-                for child in children {
-                    if let Some(deg) = in_degree.get_mut(child) {
-                        *deg = deg.saturating_sub(1);
-                        if *deg == 0 {
-                            ready.insert(child.clone());
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4. Any unvisited node implies a cycle in the dependency graph.
-        if order.len() != self.servers.len() {
-            let visited: BTreeSet<&str> = order.iter().map(String::as_str).collect();
-            let involved_servers: Vec<String> = self
-                .servers
-                .keys()
-                .filter(|id| !visited.contains(id.as_str()))
-                .cloned()
-                .collect();
-            return Err(CoordinatorError::DependencyCycle { involved_servers });
-        }
-
-        Ok(order)
+        };
+        Ok(cache
+            .order
+            .iter()
+            .map(|&slot| self.nodes[slot].id.clone())
+            .collect())
     }
 
-    /// Validates a [`HotswapTransaction`] and returns its target server IDs in
-    /// exact `boot_dag` topological order.
-    pub fn plan_transaction_order(
+    /// Validates transaction targets in input order using a zero-alloc stack bitset
+    /// for duplicate detection, returning `(slot, target_idx)` pairs.
+    fn validate_transaction_targets(
         &self,
         tx: &HotswapTransaction,
-    ) -> Result<Vec<String>, CoordinatorError> {
+    ) -> Result<Vec<(usize, usize)>, CoordinatorError> {
         if tx.quiesce_budget_us == 0 {
             return Err(CoordinatorError::InvalidQuiesceBudget);
         }
@@ -873,18 +947,24 @@ impl HotswapCoordinator {
             return Err(CoordinatorError::EmptyTransaction);
         }
 
-        let mut target_set: BTreeSet<&str> = BTreeSet::new();
-        for target in &tx.targets {
-            let Some(node) = self.servers.get(&target.server_id) else {
+        let mut seen_bits = [0u64; TARGET_BITSET_WORDS];
+        let mut planned: Vec<(usize, usize)> = Vec::with_capacity(tx.targets.len());
+        for (target_idx, target) in tx.targets.iter().enumerate() {
+            let Some(&slot) = self.servers.get(target.server_id.as_str()) else {
                 return Err(CoordinatorError::UnknownTransactionTarget(
                     target.server_id.clone(),
                 ));
             };
-            if !target_set.insert(target.server_id.as_str()) {
+            let word = slot >> 6;
+            let mask = 1u64 << (slot & 63);
+            if seen_bits[word] & mask != 0 {
                 return Err(CoordinatorError::DuplicateTransactionTarget(
                     target.server_id.clone(),
                 ));
             }
+            seen_bits[word] |= mask;
+
+            let node = &self.nodes[slot];
             if node.quiesced {
                 return Err(CoordinatorError::ServerAlreadyQuiesced(
                     target.server_id.clone(),
@@ -897,12 +977,31 @@ impl HotswapCoordinator {
                     target_generation: target.target_generation,
                 });
             }
+            planned.push((slot, target_idx));
         }
 
-        let full_order = self.topological_order()?;
-        Ok(full_order
+        Ok(planned)
+    }
+
+    /// Validates a [`HotswapTransaction`] and returns its target server IDs in
+    /// exact `boot_dag` topological order.
+    pub fn plan_transaction_order(
+        &self,
+        tx: &HotswapTransaction,
+    ) -> Result<Vec<String>, CoordinatorError> {
+        let mut planned = self.validate_transaction_targets(tx)?;
+        let computed;
+        let cache = match self.topo_cache.as_ref() {
+            Some(c) => c,
+            None => {
+                computed = self.compute_topo_cache()?;
+                &computed
+            }
+        };
+        planned.sort_unstable_by_key(|&(slot, _)| cache.rank[slot]);
+        Ok(planned
             .into_iter()
-            .filter(|id| target_set.contains(id.as_str()))
+            .map(|(slot, _)| self.nodes[slot].id.clone())
             .collect())
     }
 
@@ -917,75 +1016,66 @@ impl HotswapCoordinator {
         tx: &HotswapTransaction,
         backend: &mut B,
     ) -> Result<TransactionOutcome, CoordinatorError> {
-        let execution_order = self.plan_transaction_order(tx)?;
-
-        // Map target specs by server_id for O(log N) lookup in topological order.
-        let mut target_map: BTreeMap<&str, &ServerSwapTarget> = BTreeMap::new();
-        for target in &tx.targets {
-            target_map.insert(target.server_id.as_str(), target);
+        let mut planned = self.validate_transaction_targets(tx)?;
+        if self.topo_cache.is_none() {
+            self.topo_cache = Some(self.compute_topo_cache()?);
+        }
+        if let Some(cache) = self.topo_cache.as_ref() {
+            planned.sort_unstable_by_key(|&(slot, _)| cache.rank[slot]);
         }
 
+        let count = planned.len();
         let mut journal = RollbackJournal::new(tx.tx_id);
-        let mut telemetry: Vec<ServerSwapTelemetry> = Vec::with_capacity(execution_order.len());
-        let mut attempted_order: Vec<String> = Vec::with_capacity(execution_order.len());
+        let mut journal_slots: Vec<usize> = Vec::with_capacity(count);
+        let mut telemetry: Vec<ServerSwapTelemetry> = Vec::with_capacity(count);
+        let mut attempted_order: Vec<String> = Vec::with_capacity(count);
         let mut total_quiesce_us: u64 = 0;
         let mut max_server_quiesce_us: u64 = 0;
-        // Servers that passed every check, still quiesced: (id, generation,
-        // digest, restored clients, payload). They resume only once the whole
+        // Servers that passed every check, still quiesced: (slot, target_idx,
+        // restored clients, journal_idx). They resume only once the whole
         // transaction has passed, so a later failure cannot roll back work a
         // resumed server already acknowledged.
-        let mut passed: Vec<(String, u64, [u8; 32], u32, Vec<u8>)> =
-            Vec::with_capacity(execution_order.len());
+        let mut passed: Vec<(usize, usize, u32, usize)> = Vec::with_capacity(count);
 
-        for server_id in &execution_order {
-            attempted_order.push(server_id.clone());
-            let target = match target_map.get(server_id.as_str()) {
-                Some(&t) => t,
-                None => {
-                    return Err(CoordinatorError::UnknownTransactionTarget(
-                        server_id.clone(),
-                    ));
-                }
-            };
+        for &(slot, target_idx) in &planned {
+            let target = &tx.targets[target_idx];
+            let server_id = target.server_id.as_str();
+            attempted_order.push(target.server_id.clone());
 
-            let prior_snapshot = match self.servers.get(server_id) {
-                Some(node) => node.clone(),
-                None => {
-                    return Err(CoordinatorError::UnknownTransactionTarget(
-                        server_id.clone(),
-                    ));
-                }
-            };
+            let prior_generation = self.nodes[slot].generation;
+            let prior_binary_digest = self.nodes[slot].binary_digest;
+            let prior_active_clients = self.nodes[slot].active_clients;
 
             // Step 1: Quiesce (within budget_us, client count unchanged).
-            let quiesce_res = match backend.quiesce(&prior_snapshot) {
+            let quiesce_res = match backend.quiesce(&self.nodes[slot]) {
                 Ok(res) => res,
                 Err(err) => {
                     return self.abort_and_rollback(
                         tx.tx_id,
-                        server_id.clone(),
+                        target.server_id.clone(),
                         HotswapFailure::BackendError(err),
                         attempted_order,
                         journal,
+                        &journal_slots,
                         0,
                         backend,
                     );
                 }
             };
 
-            if let Some(node) = self.servers.get_mut(server_id) {
-                node.quiesced = true;
-            }
+            self.nodes[slot].quiesced = true;
 
             if quiesce_res.dropped_clients > 0 {
                 return self.resume_and_abort(
                     tx.tx_id,
-                    server_id.clone(),
+                    slot,
+                    target.server_id.clone(),
                     HotswapFailure::ClientsDropped {
                         dropped_clients: quiesce_res.dropped_clients,
                     },
                     attempted_order,
                     journal,
+                    &journal_slots,
                     quiesce_res.dropped_clients,
                     backend,
                 );
@@ -994,28 +1084,32 @@ impl HotswapCoordinator {
             if quiesce_res.quiesce_us >= tx.quiesce_budget_us {
                 return self.resume_and_abort(
                     tx.tx_id,
-                    server_id.clone(),
+                    slot,
+                    target.server_id.clone(),
                     HotswapFailure::QuiesceBudgetExceeded {
                         observed_us: quiesce_res.quiesce_us,
                         budget_us: tx.quiesce_budget_us,
                     },
                     attempted_order,
                     journal,
+                    &journal_slots,
                     0,
                     backend,
                 );
             }
 
             // Step 2: Export and verify SXSX capsule.
-            let capsule = match backend.export_capsule(&prior_snapshot) {
+            let capsule = match backend.export_capsule(&self.nodes[slot]) {
                 Ok(cap) => cap,
                 Err(err) => {
                     return self.resume_and_abort(
                         tx.tx_id,
-                        server_id.clone(),
+                        slot,
+                        target.server_id.clone(),
                         HotswapFailure::BackendError(err),
                         attempted_order,
                         journal,
+                        &journal_slots,
                         0,
                         backend,
                     );
@@ -1023,20 +1117,22 @@ impl HotswapCoordinator {
             };
 
             if !capsule.verify()
-                || capsule.server_id != prior_snapshot.id
-                || capsule.generation != prior_snapshot.generation
+                || capsule.server_id != server_id
+                || capsule.generation != prior_generation
                 || !crate::sxsx_capsule::ct_eq_32(
                     &capsule.binary_digest,
-                    &prior_snapshot.binary_digest,
+                    &prior_binary_digest,
                 )
-                || capsule.active_clients != prior_snapshot.active_clients
+                || capsule.active_clients != prior_active_clients
             {
                 return self.resume_and_abort(
                     tx.tx_id,
-                    server_id.clone(),
+                    slot,
+                    target.server_id.clone(),
                     HotswapFailure::InvalidSxsxCapsule,
                     attempted_order,
                     journal,
+                    &journal_slots,
                     0,
                     backend,
                 );
@@ -1045,14 +1141,17 @@ impl HotswapCoordinator {
             let capsule_bytes = capsule.wire_bytes();
 
             // Record rollback entry BEFORE mutating the binary so any failure in
-            // swap, hydrate, or canary probe unwinds this server first.
+            // swap, hydrate, or canary probe unwinds this server first. Moving
+            // `capsule` directly into the journal avoids cloning the payload.
+            let journal_idx = journal.len();
             journal.record(RollbackEntry {
-                server_id: prior_snapshot.id.clone(),
-                prior_generation: prior_snapshot.generation,
-                prior_binary_digest: prior_snapshot.binary_digest,
-                prior_capsule: capsule.clone(),
+                server_id: target.server_id.clone(),
+                prior_generation,
+                prior_binary_digest,
+                prior_capsule: capsule,
                 swapped_to_generation: target.target_generation,
             });
+            journal_slots.push(slot);
 
             // Step 3: Swap binary.
             if let Err(err) = backend.swap_binary(
@@ -1062,25 +1161,31 @@ impl HotswapCoordinator {
             ) {
                 return self.abort_and_rollback(
                     tx.tx_id,
-                    server_id.clone(),
+                    target.server_id.clone(),
                     HotswapFailure::BackendError(err),
                     attempted_order,
                     journal,
+                    &journal_slots,
                     0,
                     backend,
                 );
             }
 
             // Step 4: Hydrate SXSX capsule into new binary.
-            let hydrate_res = match backend.hydrate(server_id, &capsule, target.target_generation) {
+            let hydrate_res = match backend.hydrate(
+                server_id,
+                &journal.entries[journal_idx].prior_capsule,
+                target.target_generation,
+            ) {
                 Ok(res) => res,
                 Err(err) => {
                     return self.abort_and_rollback(
                         tx.tx_id,
-                        server_id.clone(),
+                        target.server_id.clone(),
                         HotswapFailure::BackendError(err),
                         attempted_order,
                         journal,
+                        &journal_slots,
                         0,
                         backend,
                     );
@@ -1088,71 +1193,67 @@ impl HotswapCoordinator {
             };
 
             if hydrate_res.dropped_clients > 0
-                || hydrate_res.restored_clients != prior_snapshot.active_clients
+                || hydrate_res.restored_clients != prior_active_clients
             {
                 let dropped = if hydrate_res.dropped_clients > 0 {
                     hydrate_res.dropped_clients
                 } else {
-                    prior_snapshot
-                        .active_clients
-                        .abs_diff(hydrate_res.restored_clients)
+                    prior_active_clients.abs_diff(hydrate_res.restored_clients)
                 };
                 return self.abort_and_rollback(
                     tx.tx_id,
-                    server_id.clone(),
+                    target.server_id.clone(),
                     HotswapFailure::ClientsDropped {
                         dropped_clients: dropped,
                     },
                     attempted_order,
                     journal,
+                    &journal_slots,
                     dropped,
                     backend,
                 );
             }
 
             // Step 5: Run shadow canary health probe.
-            let canary_sample =
-                match backend.run_canary_probe(server_id, prior_snapshot.active_clients) {
-                    Ok(sample) => sample,
-                    Err(err) => {
-                        return self.abort_and_rollback(
-                            tx.tx_id,
-                            server_id.clone(),
-                            HotswapFailure::BackendError(err),
-                            attempted_order,
-                            journal,
-                            0,
-                            backend,
-                        );
-                    }
-                };
+            let canary_sample = match backend.run_canary_probe(server_id, prior_active_clients) {
+                Ok(sample) => sample,
+                Err(err) => {
+                    return self.abort_and_rollback(
+                        tx.tx_id,
+                        target.server_id.clone(),
+                        HotswapFailure::BackendError(err),
+                        attempted_order,
+                        journal,
+                        &journal_slots,
+                        0,
+                        backend,
+                    );
+                }
+            };
 
-            let canary_report = target.canary_probe.evaluate(
-                server_id,
-                prior_snapshot.active_clients,
-                canary_sample,
-            );
-
-            if !canary_report.passed {
+            if target
+                .canary_probe
+                .check(prior_active_clients, canary_sample)
+                .is_some()
+            {
+                let canary_report =
+                    target
+                        .canary_probe
+                        .evaluate(server_id, prior_active_clients, canary_sample);
                 return self.abort_and_rollback(
                     tx.tx_id,
-                    server_id.clone(),
+                    target.server_id.clone(),
                     HotswapFailure::CanaryProbeFailed(canary_report),
                     attempted_order,
                     journal,
+                    &journal_slots,
                     0,
                     backend,
                 );
             }
 
             // This server passed; keep it quiesced until every target has.
-            passed.push((
-                server_id.clone(),
-                target.target_generation,
-                target.target_binary_digest,
-                hydrate_res.restored_clients,
-                capsule.payload,
-            ));
+            passed.push((slot, target_idx, hydrate_res.restored_clients, journal_idx));
 
             total_quiesce_us = total_quiesce_us.saturating_add(quiesce_res.quiesce_us);
             if quiesce_res.quiesce_us > max_server_quiesce_us {
@@ -1160,43 +1261,51 @@ impl HotswapCoordinator {
             }
 
             telemetry.push(ServerSwapTelemetry {
-                server_id: server_id.clone(),
-                prior_generation: prior_snapshot.generation,
+                server_id: target.server_id.clone(),
+                prior_generation,
                 new_generation: target.target_generation,
                 quiesce_us: quiesce_res.quiesce_us,
                 capsule_bytes,
                 hydrate_us: hydrate_res.hydrate_us,
-                canary_latency_us: canary_report.latency_us,
+                canary_latency_us: canary_sample.latency_us,
                 active_clients: hydrate_res.restored_clients,
                 dropped_clients: 0,
             });
         }
 
         // Every target passed: commit and resume normal dispatch, in order.
-        for (server_id, generation, digest, clients, payload) in passed {
-            if let Err(err) = backend.resume(&server_id) {
+        // Payloads remain inside `journal` until every `resume` succeeds so a
+        // commit-time resume failure can roll back with intact capsules.
+        for &(slot, target_idx, clients, _) in &passed {
+            let target = &tx.targets[target_idx];
+            if let Err(err) = backend.resume(target.server_id.as_str()) {
                 return self.abort_and_rollback(
                     tx.tx_id,
-                    server_id,
+                    target.server_id.clone(),
                     HotswapFailure::BackendError(err),
                     attempted_order,
                     journal,
+                    &journal_slots,
                     0,
                     backend,
                 );
             }
-            if let Some(node) = self.servers.get_mut(&server_id) {
-                node.generation = generation;
-                node.binary_digest = digest;
-                node.active_clients = clients;
-                node.state_payload = payload;
-                node.quiesced = false;
-            }
+            let node = &mut self.nodes[slot];
+            node.generation = target.target_generation;
+            node.binary_digest = target.target_binary_digest;
+            node.active_clients = clients;
+            node.quiesced = false;
+        }
+
+        // Infallible commit point: move capsule payloads without cloning.
+        for (slot, _, _, journal_idx) in passed {
+            self.nodes[slot].state_payload =
+                core::mem::take(&mut journal.entries[journal_idx].prior_capsule.payload);
         }
 
         Ok(TransactionOutcome::Committed {
             tx_id: tx.tx_id,
-            execution_order,
+            execution_order: attempted_order,
             telemetry,
             total_quiesce_us,
             max_server_quiesce_us,
@@ -1209,18 +1318,18 @@ impl HotswapCoordinator {
     fn resume_and_abort<B: HotswapBackend>(
         &mut self,
         tx_id: u64,
+        slot: usize,
         server_id: String,
         failure: HotswapFailure,
         attempted_order: Vec<String>,
         journal: RollbackJournal,
+        journal_slots: &[usize],
         total_dropped_clients: u32,
         backend: &mut B,
     ) -> Result<TransactionOutcome, CoordinatorError> {
         let resume_res = backend.resume(&server_id);
         if resume_res.is_ok() {
-            if let Some(node) = self.servers.get_mut(&server_id) {
-                node.quiesced = false;
-            }
+            self.nodes[slot].quiesced = false;
         }
         let outcome = self.abort_and_rollback(
             tx_id,
@@ -1228,6 +1337,7 @@ impl HotswapCoordinator {
             failure,
             attempted_order,
             journal,
+            journal_slots,
             total_dropped_clients,
             backend,
         )?;
@@ -1245,38 +1355,33 @@ impl HotswapCoordinator {
         failure: HotswapFailure,
         attempted_order: Vec<String>,
         journal: RollbackJournal,
+        journal_slots: &[usize],
         total_dropped_clients: u32,
         backend: &mut B,
     ) -> Result<TransactionOutcome, CoordinatorError> {
         let mut rollback_order: Vec<String> = Vec::with_capacity(journal.len());
 
-        for entry in journal.reverse_iter() {
+        for (entry, &slot) in journal.reverse_iter().zip(journal_slots.iter().rev()) {
             let failed = |reason| CoordinatorError::RollbackFailed {
                 server_id: entry.server_id.clone(),
                 reason,
             };
             // A server that already resumed (only possible when a later resume
             // failed at commit) is quiesced again before its state is restored.
-            if let Some(node) = self.servers.get(&entry.server_id) {
-                if !node.quiesced {
-                    let node = node.clone();
-                    backend.quiesce(&node).map_err(&failed)?;
-                    if let Some(n) = self.servers.get_mut(&entry.server_id) {
-                        n.quiesced = true;
-                    }
-                }
+            if !self.nodes[slot].quiesced {
+                backend.quiesce(&self.nodes[slot]).map_err(&failed)?;
+                self.nodes[slot].quiesced = true;
             }
             backend.rollback_server(entry).map_err(&failed)?;
-            if let Some(node) = self.servers.get_mut(&entry.server_id) {
+            {
+                let node = &mut self.nodes[slot];
                 node.generation = entry.prior_generation;
                 node.binary_digest = entry.prior_binary_digest;
                 node.active_clients = entry.prior_capsule.active_clients;
                 node.state_payload = entry.prior_capsule.payload.clone();
             }
             backend.resume(&entry.server_id).map_err(&failed)?;
-            if let Some(node) = self.servers.get_mut(&entry.server_id) {
-                node.quiesced = false;
-            }
+            self.nodes[slot].quiesced = false;
 
             rollback_order.push(entry.server_id.clone());
         }
