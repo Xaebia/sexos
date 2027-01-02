@@ -14,7 +14,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::mel_spectrogram::{exp_f64, ln_f64, sqrt_f32};
+use crate::mel_spectrogram::{exp_f32_neg, exp_f64, ln_f64, sqrt_f32};
 
 /// End-of-transcript special token (Whisper multilingual/English convention).
 pub const TOKEN_EOT: u32 = 50_257;
@@ -207,15 +207,7 @@ struct Hypothesis {
 
 impl Hypothesis {
     fn normalized_score(&self, length_penalty: f32) -> f32 {
-        let len = self.gen_tokens.len().max(1) as f64;
-        let denom = if (length_penalty - 1.0).abs() < 1.0e-6 {
-            len
-        } else if length_penalty <= 0.0 {
-            1.0
-        } else {
-            exp_f64((length_penalty as f64) * ln_f64(len))
-        };
-        (self.sum_logprob as f64 / denom) as f32
+        normalized_score_for(self.sum_logprob, self.gen_tokens.len(), length_penalty)
     }
 }
 
@@ -327,63 +319,243 @@ impl PendingChild {
 #[inline]
 fn normalized_score_for(sum_logprob: f32, gen_len: usize, length_penalty: f32) -> f32 {
     let len = gen_len.max(1) as f64;
-    let denom = if (length_penalty - 1.0).abs() < 1.0e-6 {
-        len
-    } else if length_penalty <= 0.0 {
+    let denom = if !length_penalty.is_finite() || length_penalty <= 0.0 {
         1.0
+    } else if (length_penalty - 1.0).abs() < 1.0e-6 {
+        len
     } else {
         exp_f64((length_penalty as f64) * ln_f64(len))
     };
     (sum_logprob as f64 / denom) as f32
 }
 
-/// Numerically stable log-softmax into a caller-owned scratch buffer.
-///
-/// Stores raw finite `(tok, logit, orig_idx)` entries without a third rewrite pass over
-/// the whole vocab; callers compute `lp = (logit as f64 - log_z) as f32` and
-/// `prob = exp_f64(lp)` only for the small top-K prefix actually inspected.
-/// Returns `Some((log_z, top_raw_tok, first_max_idx))`.
-fn sparse_log_softmax_into(
+#[cold]
+#[inline(never)]
+fn insert_top_k(top_k: &mut Vec<ScoredCand>, cand: ScoredCand, k_cap: usize, max_rejected: &mut f32) {
+    if top_k.len() < k_cap {
+        let mut pos = top_k.len();
+        while pos > 0 && cmp_scored_desc(&cand, &top_k[pos - 1]) == core::cmp::Ordering::Less {
+            pos -= 1;
+        }
+        top_k.insert(pos, cand);
+    } else {
+        let last = top_k[k_cap - 1];
+        if cand.lp > last.lp {
+            if last.lp > *max_rejected {
+                *max_rejected = last.lp;
+            }
+            let mut pos = k_cap - 1;
+            while pos > 0 && cmp_scored_desc(&cand, &top_k[pos - 1]) == core::cmp::Ordering::Less {
+                top_k[pos] = top_k[pos - 1];
+                pos -= 1;
+            }
+            top_k[pos] = cand;
+        } else if cand.lp > *max_rejected {
+            *max_rejected = cand.lp;
+        }
+    }
+}
+
+/// Dedicated zero-spill SIMD leaf kernel extracting 256 logits into a contiguous buffer,
+/// finding the block maximum across 4 independent lanes (breaking serial FP latency), and
+/// checking finiteness via associative bitwise OR.
+#[inline(never)]
+fn extract_block256(chunk: &[(u32, f32)], vals: &mut [f32; 256]) -> (f32, u32) {
+    for (dst, &(_, l)) in vals.iter_mut().zip(chunk.iter()) {
+        *dst = l;
+    }
+    let mut m0 = f32::NEG_INFINITY;
+    let mut m1 = f32::NEG_INFINITY;
+    let mut m2 = f32::NEG_INFINITY;
+    let mut m3 = f32::NEG_INFINITY;
+    let mut nf0 = 0u32;
+    let mut nf1 = 0u32;
+    let mut nf2 = 0u32;
+    let mut nf3 = 0u32;
+    for w in vals.chunks_exact(4) {
+        let a = w[0];
+        let b = w[1];
+        let c = w[2];
+        let d = w[3];
+        if a > m0 { m0 = a; }
+        if b > m1 { m1 = b; }
+        if c > m2 { m2 = c; }
+        if d > m3 { m3 = d; }
+        nf0 |= ((a.to_bits() & 0x7f80_0000) == 0x7f80_0000) as u32;
+        nf1 |= ((b.to_bits() & 0x7f80_0000) == 0x7f80_0000) as u32;
+        nf2 |= ((c.to_bits() & 0x7f80_0000) == 0x7f80_0000) as u32;
+        nf3 |= ((d.to_bits() & 0x7f80_0000) == 0x7f80_0000) as u32;
+    }
+    let m01 = if m0 > m1 { m0 } else { m1 };
+    let m23 = if m2 > m3 { m2 } else { m3 };
+    let bmax = if m01 > m23 { m01 } else { m23 };
+    (bmax, nf0 | nf1 | nf2 | nf3)
+}
+
+/// Dedicated zero-spill SIMD leaf kernel summing `exp(v - max_val)` over 256 finite logits.
+/// Kept out-of-line with a pure in-place map pass followed by a 4-lane horizontal sum so
+/// LLVM auto-vectorizes 4-wide and hoists all polynomial constants into vector registers.
+#[inline(never)]
+fn sum_exp_block256(vals: &mut [f32; 256], max_val: f32) -> f64 {
+    for v in vals.iter_mut() {
+        *v = exp_f32_neg(*v - max_val);
+    }
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    let mut s3 = 0.0_f32;
+    for w in vals.chunks_exact(4) {
+        s0 += w[0];
+        s1 += w[1];
+        s2 += w[2];
+        s3 += w[3];
+    }
+    ((s0 + s1) + (s2 + s3)) as f64
+}
+
+/// Summary returned by single-pass fused online softmax + top-K scan.
+struct OnlineSoftmaxTopK {
+    log_z: f64,
+    top_raw_tok: u32,
+    n_finite: usize,
+    max_rejected_logit: f32,
+}
+
+/// Single-pass read-only fused online block softmax (4-wide SIMD `exp_f32_neg`) + top-K
+/// candidate extractor. Avoids copying the full vocabulary into a scratch buffer on the
+/// fast path while tracking the exact `max_rejected_logit` bound so callers can prove
+/// whether any outside candidate could possibly enter or tie the top `beam_size`.
+fn single_pass_online_softmax_topk(
     logits: &[(u32, f32)],
-    out: &mut Vec<ScoredCand>,
-) -> Option<(f64, u32, usize)> {
-    out.clear();
+    k_cap: usize,
+    top_k: &mut Vec<ScoredCand>,
+) -> Option<OnlineSoftmaxTopK> {
+    top_k.clear();
     if logits.is_empty() {
         return None;
     }
 
-    out.reserve(logits.len());
-    let mut max_logit = f32::NEG_INFINITY;
-    let mut first_max_idx = 0usize;
+    let mut running_max = f32::NEG_INFINITY;
+    let mut running_sum = 0.0_f64;
     let mut top_raw_tok = 0u32;
+    let mut max_rejected = f32::NEG_INFINITY;
+    let mut orig_idx = 0usize;
+    let mut vals = [0.0_f32; 256];
+
+    let mut chunks = logits.chunks_exact(256);
+    for chunk in &mut chunks {
+        let (bmax, non_finite) = extract_block256(chunk, &mut vals);
+
+        if non_finite == 0 {
+            let prev_max = running_max;
+            if bmax > running_max {
+                if running_sum > 0.0 {
+                    running_sum *= exp_f64(running_max as f64 - bmax as f64);
+                }
+                running_max = bmax;
+            }
+
+            let need_scan = top_k.len() < k_cap
+                || bmax >= prev_max
+                || bmax > top_k[k_cap - 1].lp;
+
+            if need_scan {
+                let mut seen_max = prev_max;
+                for (i, &(tok, l)) in chunk.iter().enumerate() {
+                    let oi = orig_idx + i;
+                    if l > seen_max {
+                        seen_max = l;
+                        top_raw_tok = tok;
+                    } else if l == seen_max {
+                        top_raw_tok = tok;
+                    }
+                    if top_k.len() < k_cap || l > top_k[k_cap - 1].lp {
+                        insert_top_k(
+                            top_k,
+                            ScoredCand { tok, lp: l, orig_idx: oi },
+                            k_cap,
+                            &mut max_rejected,
+                        );
+                    } else if l > max_rejected {
+                        max_rejected = l;
+                    }
+                }
+            } else if bmax > max_rejected {
+                max_rejected = bmax;
+            }
+
+            // Skip negligible blocks (256 * exp(-42) < f64::EPSILON).
+            if bmax - running_max >= -42.0 {
+                running_sum += sum_exp_block256(&mut vals, running_max);
+            }
+            orig_idx += 256;
+        } else {
+            // Scalar fallback for chunks containing NaN or +-Inf.
+            for &(tok, l) in chunk {
+                if !l.is_finite() {
+                    continue;
+                }
+                if l > running_max {
+                    if running_sum > 0.0 {
+                        running_sum *= exp_f64(running_max as f64 - l as f64);
+                    }
+                    running_max = l;
+                    top_raw_tok = tok;
+                } else if l == running_max {
+                    top_raw_tok = tok;
+                }
+                running_sum += exp_f32_neg(l - running_max) as f64;
+                insert_top_k(top_k, ScoredCand { tok, lp: l, orig_idx }, k_cap, &mut max_rejected);
+                orig_idx += 1;
+            }
+        }
+    }
+
+    for &(tok, l) in chunks.remainder() {
+        if !l.is_finite() {
+            continue;
+        }
+        if l > running_max {
+            if running_sum > 0.0 {
+                running_sum *= exp_f64(running_max as f64 - l as f64);
+            }
+            running_max = l;
+            top_raw_tok = tok;
+        } else if l == running_max {
+            top_raw_tok = tok;
+        }
+        running_sum += exp_f32_neg(l - running_max) as f64;
+        insert_top_k(top_k, ScoredCand { tok, lp: l, orig_idx }, k_cap, &mut max_rejected);
+        orig_idx += 1;
+    }
+
+    if orig_idx == 0 || !running_max.is_finite() {
+        top_k.clear();
+        return None;
+    }
+
+    let log_z = running_max as f64 + ln_f64(running_sum.max(1.0e-30));
+    Some(OnlineSoftmaxTopK {
+        log_z,
+        top_raw_tok,
+        n_finite: orig_idx,
+        max_rejected_logit: max_rejected,
+    })
+}
+
+/// Populates full finite `ScoredCand` slice for the rare fallback path when the top-K
+/// prefix cannot mathematically rule out lower-logit candidates (e.g. heavy suppression
+/// or cross-boundary rounded-f32 ties).
+fn collect_finite_logits_into(logits: &[(u32, f32)], out: &mut Vec<ScoredCand>) {
+    out.clear();
+    out.reserve(logits.len());
     let mut orig_idx = 0usize;
     for &(tok, l) in logits {
         if l.is_finite() {
-            if l > max_logit {
-                max_logit = l;
-                first_max_idx = orig_idx;
-                top_raw_tok = tok;
-            } else if l == max_logit {
-                // Match Iterator::max_by last-element tie behavior.
-                top_raw_tok = tok;
-            }
             out.push(ScoredCand { tok, lp: l, orig_idx });
             orig_idx += 1;
         }
     }
-    if out.is_empty() || !max_logit.is_finite() {
-        out.clear();
-        return None;
-    }
-
-    let mut sum_exp = 0.0_f64;
-    let max_d = max_logit as f64;
-    for c in out.iter() {
-        sum_exp += exp_f64(c.lp as f64 - max_d);
-    }
-    let log_z = max_d + ln_f64(sum_exp.max(1.0e-30));
-
-    Some((log_z, top_raw_tok, first_max_idx))
 }
 
 #[inline]
@@ -426,6 +598,12 @@ impl BeamDecoder {
         let mut cfg = config;
         if cfg.beam_size == 0 {
             cfg.beam_size = 1;
+        }
+        if !cfg.length_penalty.is_finite() || cfg.length_penalty < 0.0 {
+            cfg.length_penalty = 0.0;
+        }
+        if !cfg.repetition_penalty.is_finite() || cfg.repetition_penalty < 0.0 {
+            cfg.repetition_penalty = 0.0;
         }
         Self { config: cfg }
     }
@@ -483,6 +661,8 @@ impl BeamDecoder {
         }];
 
         // Reused scratch buffers across all beam steps.
+        let k_cap = (beam_size * 4).max(16);
+        let mut top_k: Vec<ScoredCand> = Vec::with_capacity(k_cap);
         let mut scored: Vec<ScoredCand> = Vec::new();
         let mut accepted: Vec<AcceptedCand> = Vec::with_capacity(beam_size);
         let mut pending: Vec<PendingChild> = Vec::with_capacity(beam_size * beam_size);
@@ -508,9 +688,7 @@ impl BeamDecoder {
                 }
 
                 let raw = next_logits(&hyp.full_tokens);
-                let Some((log_z, top_raw_tok, first_max_idx)) =
-                    sparse_log_softmax_into(&raw, &mut scored)
-                else {
+                let Some(summary) = single_pass_online_softmax_topk(&raw, k_cap, &mut top_k) else {
                     pending.push(PendingChild::Keep {
                         parent_idx,
                         norm_score: hyp.normalized_score(lp_exp),
@@ -519,6 +697,8 @@ impl BeamDecoder {
                     });
                     continue;
                 };
+                let log_z = summary.log_z;
+                let top_raw_tok = summary.top_raw_tok;
 
                 // Check whether the model's unpenalized top-1 choice triggers hard suppression,
                 // preserving exact telemetry even if a tie fills the beam earlier.
@@ -538,58 +718,88 @@ impl BeamDecoder {
 
                 accepted.clear();
 
-                // Fast path for greedy decoding: evaluate only the single highest-raw-lp token first.
-                let mut greedy_done = false;
-                if beam_size == 1 {
-                    let cand = scored[first_max_idx];
-                    let cand_lp = (cand.lp as f64 - log_z) as f32;
-                    if let Some(ts_ms) = timestamp_token_to_ms(cand.tok) {
-                        if hyp.last_timestamp_ms.map_or(true, |prev| ts_ms >= prev) {
-                            accepted.push(AcceptedCand {
-                                tok: cand.tok,
-                                adj_lp: cand_lp,
-                                raw_lp: cand_lp,
+                // Fast path: evaluate the <= k_cap candidates already extracted in a single pass.
+                for c in top_k.iter_mut() {
+                    c.lp = (c.lp as f64 - log_z) as f32;
+                }
+                top_k.sort_unstable_by(cmp_scored_desc);
+
+                for &cand in &top_k {
+                    if accepted.len() == beam_size && cand.lp < accepted[beam_size - 1].adj_lp {
+                        break;
+                    }
+                    let tok = cand.tok;
+                    if let Some(ts_ms) = timestamp_token_to_ms(tok) {
+                        if let Some(prev_ms) = hyp.last_timestamp_ms {
+                            if ts_ms < prev_ms {
+                                continue;
+                            }
+                        }
+                        insert_accepted(
+                            &mut accepted,
+                            AcceptedCand {
+                                tok,
+                                adj_lp: cand.lp,
+                                raw_lp: cand.lp,
                                 orig_idx: cand.orig_idx,
                                 penalized: false,
-                            });
-                            greedy_done = true;
-                        }
-                    } else if cand.tok == TOKEN_EOT
-                        || cand.tok == TOKEN_SOT
-                        || cand.tok == TOKEN_NO_TIMESTAMPS
+                            },
+                            beam_size,
+                        );
+                    } else if tok == TOKEN_EOT
+                        || tok == TOKEN_SOT
+                        || tok == TOKEN_NO_TIMESTAMPS
                         || !suppress_reps
                     {
-                        accepted.push(AcceptedCand {
-                            tok: cand.tok,
-                            adj_lp: cand_lp,
-                            raw_lp: cand_lp,
-                            orig_idx: cand.orig_idx,
-                            penalized: false,
-                        });
-                        greedy_done = true;
-                    } else {
-                        let reps = projected_ngram_repeats(&hyp.text_tokens, cand.tok, rep_window);
-                        if reps < 2 {
-                            accepted.push(AcceptedCand {
-                                tok: cand.tok,
-                                adj_lp: cand_lp,
-                                raw_lp: cand_lp,
+                        insert_accepted(
+                            &mut accepted,
+                            AcceptedCand {
+                                tok,
+                                adj_lp: cand.lp,
+                                raw_lp: cand.lp,
                                 orig_idx: cand.orig_idx,
                                 penalized: false,
-                            });
-                            greedy_done = true;
+                            },
+                            beam_size,
+                        );
+                    } else {
+                        let reps = projected_ngram_repeats(&hyp.text_tokens, tok, rep_window);
+                        if reps > max_ngram_repeat {
+                            continue;
                         }
+                        let (adj_lp, penalized) = if reps >= 2 {
+                            (cand.lp - rep_penalty * (reps - 1) as f32, true)
+                        } else {
+                            (cand.lp, false)
+                        };
+                        insert_accepted(
+                            &mut accepted,
+                            AcceptedCand {
+                                tok,
+                                adj_lp,
+                                raw_lp: cand.lp,
+                                orig_idx: cand.orig_idx,
+                                penalized,
+                            },
+                            beam_size,
+                        );
                     }
                 }
 
-                if !greedy_done {
-                    // Chunked partial selection in descending raw logit order (monotonic with
-                    // log-probability). Compute `lp = (logit - log_z) as f32` only for the
-                    // inspected prefix, and stop once raw_lp drops below the beam_size-th
-                    // adjusted score.
+                // Exact mathematical completeness check: if any finite candidate outside `top_k`
+                // could match or beat `accepted[beam_size - 1].adj_lp` (including f32-rounded ties),
+                // fall back to full chunked selection over all finite logits.
+                let outside_possible = top_k.len() < summary.n_finite
+                    && (accepted.len() < beam_size
+                        || ((summary.max_rejected_logit as f64 - log_z) as f32)
+                            >= accepted[beam_size - 1].adj_lp);
+
+                if outside_possible {
+                    accepted.clear();
+                    collect_finite_logits_into(&raw, &mut scored);
                     let total = scored.len();
                     let mut pos = 0usize;
-                    let mut window = (beam_size * 4).max(16);
+                    let mut window = k_cap;
 
                     'scan: while pos < total {
                         let rem = total - pos;
@@ -604,11 +814,10 @@ impl BeamDecoder {
                         chunk.sort_unstable_by(cmp_scored_desc);
 
                         for &cand in chunk.iter() {
-                            if accepted.len() == beam_size {
-                                let kth = accepted[beam_size - 1];
-                                if cand.lp < kth.adj_lp {
-                                    break 'scan;
-                                }
+                            if accepted.len() == beam_size
+                                && cand.lp < accepted[beam_size - 1].adj_lp
+                            {
+                                break 'scan;
                             }
 
                             let tok = cand.tok;
@@ -845,7 +1054,11 @@ pub fn parse_timestamped_segments(
         let mut sum_lp = 0.0_f64;
 
         for (&tok, &prob) in seg_tokens.iter().zip(seg_probs.iter()) {
-            let p = prob.clamp(1.0e-7, 1.0);
+            let p = if prob.is_finite() {
+                prob.clamp(1.0e-7, 1.0)
+            } else {
+                1.0e-7
+            };
             sum_lp += ln_f64(p as f64);
             if let Some(piece) = vocab.token_text(tok) {
                 text.push_str(piece);
@@ -907,7 +1120,8 @@ pub fn parse_timestamped_segments(
     // Flush any trailing unclosed segment.
     if let Some(start_ms) = cur_start {
         if !cur_tokens.is_empty() {
-            let est_end = start_ms.saturating_add((cur_tokens.len() as u32) * 160);
+            let tok_count = cur_tokens.len().min(u32::MAX as usize) as u32;
+            let est_end = start_ms.saturating_add(tok_count.saturating_mul(160));
             flush_segment(start_ms, est_end, &cur_tokens, &cur_probs, &mut segments);
         }
     }
@@ -922,7 +1136,12 @@ fn build_word_timings(pieces: &[(&str, f32)], seg_start_ms: u32, seg_end_ms: u32
     let mut words_acc: Vec<(String, f64, usize)> = Vec::new();
 
     for &(piece, prob) in pieces {
-        let lp = ln_f64(prob.clamp(1.0e-7, 1.0) as f64);
+        let p = if prob.is_finite() {
+            prob.clamp(1.0e-7, 1.0)
+        } else {
+            1.0e-7
+        };
+        let lp = ln_f64(p as f64);
         let starts_with_ws = piece.starts_with(char::is_whitespace);
         let trimmed = piece.trim();
         if trimmed.is_empty() {
@@ -955,9 +1174,11 @@ fn build_word_timings(pieces: &[(&str, f32)], seg_start_ms: u32, seg_end_ms: u32
 
     for (word, sum_lp, count) in words_acc {
         let w_chars = word.chars().count().max(1);
-        let w_start = seg_start_ms + ((span_ms * cursor_chars as f64) / total_chars as f64) as u32;
+        let w_start = seg_start_ms
+            .saturating_add(((span_ms * cursor_chars as f64) / total_chars as f64) as u32);
         cursor_chars += w_chars;
-        let w_end = seg_start_ms + ((span_ms * cursor_chars as f64) / total_chars as f64) as u32;
+        let w_end = seg_start_ms
+            .saturating_add(((span_ms * cursor_chars as f64) / total_chars as f64) as u32);
         let confidence = exp_f64(sum_lp / count.max(1) as f64).clamp(0.0, 1.0) as f32;
         out.push(WordTiming {
             word,
@@ -974,39 +1195,198 @@ fn build_word_timings(pieces: &[(&str, f32)], seg_start_ms: u32, seg_end_ms: u32
 // Online Cosine-Distance Speaker Diarizer
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn dot_f32_unrolled(a: &[f32], b: &[f32]) -> f32 {
+    let mut d0 = 0.0_f32;
+    let mut d1 = 0.0_f32;
+    let mut d2 = 0.0_f32;
+    let mut d3 = 0.0_f32;
+    let mut ac = a.chunks_exact(4);
+    let mut bc = b.chunks_exact(4);
+    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
+        d0 += x[0] * y[0];
+        d1 += x[1] * y[1];
+        d2 += x[2] * y[2];
+        d3 += x[3] * y[3];
+    }
+    let mut sum = (d0 + d1) + (d2 + d3);
+    for (&x, &y) in ac.remainder().iter().zip(bc.remainder().iter()) {
+        sum += x * y;
+    }
+    sum
+}
+
 /// Computes cosine distance `1.0 - cos(a, b)` in `[0.0, 2.0]`.
 ///
-/// Returns `1.0` if either vector is empty, mismatched in length, or zero-norm.
+/// Returns `1.0` if either vector is empty, mismatched in length, zero-norm, or non-finite.
+/// Uses a 4-way unrolled `f32` fast path and automatically falls back to scaled `f64` for
+/// extreme magnitudes (`1e-30` or `1e30`) so overflow/underflow never yields `NaN`.
 pub fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
     if a.is_empty() || a.len() != b.len() {
         return 1.0;
     }
-    let mut dot = 0.0_f32;
-    let mut na = 0.0_f32;
-    let mut nb = 0.0_f32;
-    for i in 0..a.len() {
-        dot += a[i] * b[i];
-        na += a[i] * a[i];
-        nb += b[i] * b[i];
+    let mut dot0 = 0.0_f32;
+    let mut dot1 = 0.0_f32;
+    let mut dot2 = 0.0_f32;
+    let mut dot3 = 0.0_f32;
+    let mut na0 = 0.0_f32;
+    let mut na1 = 0.0_f32;
+    let mut na2 = 0.0_f32;
+    let mut na3 = 0.0_f32;
+    let mut nb0 = 0.0_f32;
+    let mut nb1 = 0.0_f32;
+    let mut nb2 = 0.0_f32;
+    let mut nb3 = 0.0_f32;
+
+    let mut ac = a.chunks_exact(4);
+    let mut bc = b.chunks_exact(4);
+    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
+        dot0 += x[0] * y[0];
+        dot1 += x[1] * y[1];
+        dot2 += x[2] * y[2];
+        dot3 += x[3] * y[3];
+        na0 += x[0] * x[0];
+        na1 += x[1] * x[1];
+        na2 += x[2] * x[2];
+        na3 += x[3] * x[3];
+        nb0 += y[0] * y[0];
+        nb1 += y[1] * y[1];
+        nb2 += y[2] * y[2];
+        nb3 += y[3] * y[3];
     }
-    let denom = sqrt_f32(na) * sqrt_f32(nb);
-    if denom <= 1.0e-12 {
+    let mut dot = (dot0 + dot1) + (dot2 + dot3);
+    let mut na = (na0 + na1) + (na2 + na3);
+    let mut nb = (nb0 + nb1) + (nb2 + nb3);
+    for (&x, &y) in ac.remainder().iter().zip(bc.remainder().iter()) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+
+    if dot.is_finite() && na.is_finite() && nb.is_finite() && na > 1.0e-24 && nb > 1.0e-24 {
+        let denom = sqrt_f32(na) * sqrt_f32(nb);
+        if denom > 1.0e-12 && denom.is_finite() {
+            return (1.0 - (dot / denom).clamp(-1.0, 1.0)).clamp(0.0, 2.0);
+        }
+    }
+
+    // Safe f64 fallback for non-finite inputs, subnormal norms, or extreme magnitudes.
+    let mut max_a = 0.0_f64;
+    let mut max_b = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if !x.is_finite() || !y.is_finite() {
+            return 1.0;
+        }
+        let ax = (x as f64).abs();
+        let ay = (y as f64).abs();
+        if ax > max_a { max_a = ax; }
+        if ay > max_b { max_b = ay; }
+    }
+    if max_a == 0.0 || max_b == 0.0 {
         return 1.0;
     }
-    (1.0 - (dot / denom).clamp(-1.0, 1.0)).clamp(0.0, 2.0)
+    let inv_a = 1.0 / max_a;
+    let inv_b = 1.0 / max_b;
+    let mut d64 = 0.0_f64;
+    let mut na64 = 0.0_f64;
+    let mut nb64 = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let sx = (x as f64) * inv_a;
+        let sy = (y as f64) * inv_b;
+        d64 += sx * sy;
+        na64 += sx * sx;
+        nb64 += sy * sy;
+    }
+    let denom = (sqrt_f32(na64 as f32) as f64) * (sqrt_f32(nb64 as f32) as f64);
+    if denom <= 1.0e-12 || !denom.is_finite() {
+        return 1.0;
+    }
+    (1.0 - (d64 / denom).clamp(-1.0, 1.0)).clamp(0.0, 2.0) as f32
 }
 
-fn l2_normalize(v: &[f32]) -> Vec<f32> {
+/// Normalizes `src` into `dst` (reusing allocation), returning `true` when non-zero unit length.
+fn l2_normalize_into(src: &[f32], dst: &mut Vec<f32>) -> bool {
+    dst.clear();
+    dst.reserve(src.len());
     let mut norm_sq = 0.0_f32;
-    for &x in v {
+    for &x in src {
         norm_sq += x * x;
     }
-    let norm = sqrt_f32(norm_sq);
-    if norm <= 1.0e-12 {
-        return vec![0.0; v.len()];
+    if norm_sq.is_finite() && norm_sq > 1.0e-24 {
+        let inv = 1.0 / sqrt_f32(norm_sq);
+        if inv.is_finite() {
+            for &x in src {
+                dst.push(x * inv);
+            }
+            return true;
+        }
     }
-    let inv = 1.0 / norm;
-    v.iter().map(|&x| x * inv).collect()
+    // Safe fallback for non-finite / tiny / huge embeddings.
+    let mut max_abs = 0.0_f64;
+    for &x in src {
+        if x.is_finite() {
+            let ax = (x as f64).abs();
+            if ax > max_abs { max_abs = ax; }
+        }
+    }
+    if max_abs <= 1.0e-30 {
+        dst.resize(src.len(), 0.0);
+        return false;
+    }
+    let inv_max = 1.0 / max_abs;
+    let mut sq64 = 0.0_f64;
+    for &x in src {
+        let s = if x.is_finite() { (x as f64) * inv_max } else { 0.0 };
+        sq64 += s * s;
+    }
+    let inv_norm = 1.0 / (sqrt_f32(sq64 as f32) as f64);
+    for &x in src {
+        let s = if x.is_finite() { (x as f64) * inv_max } else { 0.0 };
+        dst.push((s * inv_norm) as f32);
+    }
+    true
+}
+
+/// Normalizes `v` in place with zero heap allocation, returning `true` when non-zero unit length.
+fn l2_normalize_in_place(v: &mut [f32]) -> bool {
+    let mut norm_sq = 0.0_f32;
+    for &x in v.iter() {
+        norm_sq += x * x;
+    }
+    if norm_sq.is_finite() && norm_sq > 1.0e-24 {
+        let inv = 1.0 / sqrt_f32(norm_sq);
+        if inv.is_finite() {
+            for x in v.iter_mut() {
+                *x *= inv;
+            }
+            return true;
+        }
+    }
+    let mut max_abs = 0.0_f64;
+    for &x in v.iter() {
+        if x.is_finite() {
+            let ax = (x as f64).abs();
+            if ax > max_abs { max_abs = ax; }
+        }
+    }
+    if max_abs <= 1.0e-30 {
+        for x in v.iter_mut() {
+            *x = 0.0;
+        }
+        return false;
+    }
+    let inv_max = 1.0 / max_abs;
+    let mut sq64 = 0.0_f64;
+    for &x in v.iter() {
+        let s = if x.is_finite() { (x as f64) * inv_max } else { 0.0 };
+        sq64 += s * s;
+    }
+    let inv_norm = 1.0 / (sqrt_f32(sq64 as f32) as f64);
+    for x in v.iter_mut() {
+        let s = if x.is_finite() { (*x as f64) * inv_max } else { 0.0 };
+        *x = (s * inv_norm) as f32;
+    }
+    true
 }
 
 /// Configuration for [`SpeakerDiarizer`].
@@ -1050,6 +1430,7 @@ impl DiarizedTurn {
 struct SpeakerCluster {
     id: SpeakerId,
     centroid: Vec<f32>,
+    is_unit: bool,
     count: u32,
 }
 
@@ -1058,6 +1439,7 @@ struct SpeakerCluster {
 pub struct SpeakerDiarizer {
     config: DiarizerConfig,
     clusters: Vec<SpeakerCluster>,
+    unit_scratch: Vec<f32>,
 }
 
 impl SpeakerDiarizer {
@@ -1066,9 +1448,15 @@ impl SpeakerDiarizer {
         if cfg.max_speakers == 0 {
             cfg.max_speakers = 1;
         }
+        if !cfg.max_cosine_distance.is_finite() {
+            cfg.max_cosine_distance = DiarizerConfig::default().max_cosine_distance;
+        } else {
+            cfg.max_cosine_distance = cfg.max_cosine_distance.clamp(0.0, 2.0);
+        }
         Self {
             config: cfg,
             clusters: Vec::new(),
+            unit_scratch: Vec::new(),
         }
     }
 
@@ -1087,14 +1475,27 @@ impl SpeakerDiarizer {
     }
 
     /// Assigns a voice-embedding vector covering `[start_ms, end_ms]` to an existing or
-    /// newly allocated `SpeakerId(0..N)`, updating the matched speaker's L2-normalized centroid.
+    /// newly allocated `SpeakerId(0..N)`, updating the matched speaker's L2-normalized centroid
+    /// in place with zero per-call heap allocations once clusters are established.
     pub fn assign(&mut self, embedding: &[f32], start_ms: u32, end_ms: u32) -> DiarizedTurn {
-        let unit = l2_normalize(embedding);
+        let unit_valid = l2_normalize_into(embedding, &mut self.unit_scratch);
 
         let mut best_idx: Option<usize> = None;
         let mut best_dist = f32::INFINITY;
         for (i, cluster) in self.clusters.iter().enumerate() {
-            let d = cosine_distance(&unit, &cluster.centroid);
+            let d = if unit_valid
+                && cluster.is_unit
+                && self.unit_scratch.len() == cluster.centroid.len()
+            {
+                let dot = dot_f32_unrolled(&self.unit_scratch, &cluster.centroid);
+                if dot.is_finite() {
+                    (1.0 - dot.clamp(-1.0, 1.0)).clamp(0.0, 2.0)
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
             if d < best_dist {
                 best_dist = d;
                 best_idx = Some(i);
@@ -1113,7 +1514,8 @@ impl SpeakerDiarizer {
             let id = SpeakerId(self.clusters.len() as u32);
             self.clusters.push(SpeakerCluster {
                 id,
-                centroid: unit,
+                centroid: self.unit_scratch.clone(),
+                is_unit: unit_valid,
                 count: 1,
             });
             DiarizedTurn {
@@ -1125,12 +1527,14 @@ impl SpeakerDiarizer {
         } else {
             let idx = best_idx.unwrap();
             let cluster = &mut self.clusters[idx];
-            let n = cluster.count as f32;
-            let inv = 1.0 / (n + 1.0);
-            for (c, &u) in cluster.centroid.iter_mut().zip(unit.iter()) {
-                *c = (*c * n + u) * inv;
+            if cluster.centroid.len() == self.unit_scratch.len() {
+                let n = cluster.count as f32;
+                let inv = 1.0 / (n + 1.0);
+                for (c, &u) in cluster.centroid.iter_mut().zip(self.unit_scratch.iter()) {
+                    *c = (*c * n + u) * inv;
+                }
+                cluster.is_unit = l2_normalize_in_place(&mut cluster.centroid);
             }
-            cluster.centroid = l2_normalize(&cluster.centroid);
             cluster.count = cluster.count.saturating_add(1);
             DiarizedTurn {
                 speaker: cluster.id,
@@ -1145,7 +1549,7 @@ impl SpeakerDiarizer {
     /// 1. Merges adjacent turns belonging to the same speaker.
     /// 2. Reassigns any turn shorter than `min_segment_ms` to its surrounding speaker
     ///    (when sandwiched between identical speakers) or to the longer adjacent turn.
-    /// 3. Re-merges adjacent turns of the same speaker.
+    /// 3. Re-merges adjacent turns of the same speaker (in place, zero extra allocations).
     pub fn smooth_turns(&self, turns: &[DiarizedTurn]) -> Vec<DiarizedTurn> {
         if turns.is_empty() {
             return Vec::new();
@@ -1187,7 +1591,7 @@ impl SpeakerDiarizer {
             if !changed {
                 break;
             }
-            merged = merge_adjacent_turns(&merged);
+            merge_adjacent_turns_in_place(&mut merged);
             if merged.len() <= 1 {
                 break;
             }
@@ -1235,6 +1639,24 @@ fn merge_adjacent_turns(turns: &[DiarizedTurn]) -> Vec<DiarizedTurn> {
         out.push(t);
     }
     out
+}
+
+fn merge_adjacent_turns_in_place(turns: &mut Vec<DiarizedTurn>) {
+    if turns.len() <= 1 {
+        return;
+    }
+    let mut write = 0usize;
+    for read in 1..turns.len() {
+        let t = turns[read];
+        if turns[write].speaker == t.speaker {
+            turns[write].end_ms = turns[write].end_ms.max(t.end_ms);
+            turns[write].distance = 0.5 * (turns[write].distance + t.distance);
+        } else {
+            write += 1;
+            turns[write] = t;
+        }
+    }
+    turns.truncate(write + 1);
 }
 
 #[cfg(test)]
