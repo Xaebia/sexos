@@ -1,31 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! HTML Session History, SPA Router, W3C Navigation API & Back-Forward Cache (BFCache)
+//! HTML Session History, SPA Router, W3C Navigation API, URLPattern & Back-Forward Cache (BFCache)
 //! (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`) for Kaleidoscope.
 //!
 //! Provides:
 //! - **URL & Origin Parser** ([`ParsedUrl`], [`Origin`]): strict same-origin enforcement
 //!   (`scheme`, ASCII-lowercased `host`, normalized default `port`), relative URL resolution
 //!   with RFC 3986 dot-segment normalization, and same-document fragment-change detection.
+//! - **ReDoS-Proof URLPattern & Indexed SPA Router** ([`UrlPattern`], [`UrlPatternRouter`]):
+//!   pre-compiled linear-time O(N+M) wildcard/param route matching and first-segment/static
+//!   indexed dispatch with zero-allocation match fast paths.
 //! - **HTML Session History Stack** ([`SessionHistory`], [`HistoryEntry`],
 //!   [`ScrollRestoration`], [`PopStateEvent`], [`HashChangeEvent`]): `push_state`/`replace_state`
 //!   with strict same-origin checks (`NavError::SecurityError` on cross-origin), forward-stack
-//!   truncation, `back()`/`forward()`/`go(delta)`, `can_go_back()`/`can_go_forward()`, per-entry
-//!   scroll coordinates, and `popstate`/`hashchange` events.
+//!   truncation, `back()`/`forward()`/`go(delta)`, `can_go_back()`/`can_go_forward()`, O(1)/O(log N)
+//!   entry lookup by key, per-entry scroll coordinates, and `popstate`/`hashchange` events.
 //! - **W3C Navigation API** ([`NavigationController`], [`NavigateEvent`], [`NavigationType`]):
 //!   cancelable `NavigateEvent` with `intercept()` (same-origin SPA soft navigation without full
 //!   document reload) and `prevent_default()`, tracking `current_entry` key/id/index and scroll.
 //! - **Back-Forward Cache** ([`BfCache`], [`BfCacheEligibility`], [`BfCacheSignals`]):
 //!   eligibility evaluation (blocks `Cache-Control: no-store`, active `WebSocket`/`WebRTC`, or
-//!   `unload` listeners), bounded snapshots (`MAX_BFCACHE_ENTRIES`), restore without reloading, and
-//!   LRU eviction on capacity or memory pressure.
+//!   `unload` listeners), bounded O(1)-LRU snapshots (`MAX_BFCACHE_ENTRIES`), restore without
+//!   reloading, and wraparound-free LRU eviction on capacity or memory pressure.
 
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -35,6 +38,70 @@ pub const MAX_BFCACHE_ENTRIES: usize = 6;
 
 /// Default maximum memory budget (in bytes) for BFCache snapshots (64 MiB).
 pub const DEFAULT_BFCACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+// ===========================================================================
+// Zero-Alloc Formatting & ASCII Helpers
+// ===========================================================================
+
+#[inline]
+fn push_u16(out: &mut String, mut val: u16) {
+    let mut buf = [0u8; 5];
+    let mut i = 5;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn ascii_lowercase_string(s: &str) -> String {
+    if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return String::from(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        out.push(b.to_ascii_lowercase() as char);
+    }
+    out
+}
+
+#[inline]
+fn has_control_byte(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+#[inline]
+fn has_disallowed_authority_byte(s: &str) -> bool {
+    s.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
+}
+
+#[inline]
+fn split_query_fragment(s: &str) -> (&str, Option<&str>, Option<&str>) {
+    let bytes = s.as_bytes();
+    let mut q_pos: Option<usize> = None;
+    let mut f_pos: Option<usize> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'?' && q_pos.is_none() {
+            q_pos = Some(i);
+        } else if b == b'#' {
+            f_pos = Some(i);
+            break;
+        }
+    }
+    match (q_pos, f_pos) {
+        (Some(q), Some(f)) => (&s[..q], Some(&s[q + 1..f]), Some(&s[f + 1..])),
+        (Some(q), None) => (&s[..q], Some(&s[q + 1..]), None),
+        (None, Some(f)) => (&s[..f], None, Some(&s[f + 1..])),
+        (None, None) => (s, None, None),
+    }
+}
 
 // ===========================================================================
 // Errors
@@ -93,17 +160,19 @@ pub enum Origin {
 
 impl Origin {
     /// Returns `true` iff both origins are identical tuple origins.
+    #[inline]
     pub fn is_same_origin(&self, other: &Origin) -> bool {
         match (self, other) {
             (
                 Origin::Tuple { scheme: s1, host: h1, port: p1 },
                 Origin::Tuple { scheme: s2, host: h2, port: p2 },
-            ) => s1 == s2 && h1 == h2 && p1 == p2,
+            ) => p1 == p2 && s1 == s2 && h1 == h2,
             _ => false,
         }
     }
 
     /// Returns `true` if this origin uses `http` or `https`.
+    #[inline]
     pub fn is_http_or_https(&self) -> bool {
         matches!(self, Origin::Tuple { scheme, .. } if scheme == "http" || scheme == "https")
     }
@@ -112,16 +181,29 @@ impl Origin {
     pub fn serialize(&self) -> String {
         match self {
             Origin::Opaque => String::from("null"),
-            Origin::Tuple { scheme, host, port } => match (*port, default_port_for_scheme(scheme)) {
-                (Some(p), Some(dp)) if p == dp => format!("{}://{}", scheme, host),
-                (Some(p), _) => format!("{}://{}:{}", scheme, host, p),
-                (None, _) => format!("{}://{}", scheme, host),
-            },
+            Origin::Tuple { scheme, host, port } => {
+                let include_port = match (*port, default_port_for_scheme(scheme)) {
+                    (Some(p), Some(dp)) if p == dp => None,
+                    (Some(p), _) => Some(p),
+                    (None, _) => None,
+                };
+                let cap = scheme.len() + 3 + host.len() + if include_port.is_some() { 6 } else { 0 };
+                let mut out = String::with_capacity(cap);
+                out.push_str(scheme);
+                out.push_str("://");
+                out.push_str(host);
+                if let Some(p) = include_port {
+                    out.push(':');
+                    push_u16(&mut out, p);
+                }
+                out
+            }
         }
     }
 }
 
 /// Returns the default port for well-known web schemes.
+#[inline]
 pub fn default_port_for_scheme(scheme: &str) -> Option<u16> {
     match scheme {
         "http" | "ws" => Some(80),
@@ -146,6 +228,9 @@ pub struct ParsedUrl {
 impl ParsedUrl {
     /// Parses an absolute URL (must include a scheme such as `https://...` or `about:blank`).
     pub fn parse_absolute(input: &str) -> Result<Self, NavError> {
+        if has_control_byte(input) {
+            return Err(NavError::SyntaxError(String::from("control character in URL")));
+        }
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return Err(NavError::SyntaxError(String::from("empty URL")));
@@ -157,17 +242,15 @@ impl ParsedUrl {
         if !is_valid_scheme(raw_scheme) {
             return Err(NavError::SyntaxError(format!("invalid scheme '{}'", raw_scheme)));
         }
-        let scheme = raw_scheme.to_ascii_lowercase();
+        let scheme = ascii_lowercase_string(raw_scheme);
         let after_colon = &trimmed[colon_pos + 1..];
+        Self::parse_after_scheme(scheme, after_colon, trimmed)
+    }
 
-        let (before_frag, fragment) = match after_colon.find('#') {
-            Some(i) => (&after_colon[..i], Some(String::from(&after_colon[i + 1..]))),
-            None => (after_colon, None),
-        };
-        let (before_query, query) = match before_frag.find('?') {
-            Some(i) => (&before_frag[..i], Some(String::from(&before_frag[i + 1..]))),
-            None => (before_frag, None),
-        };
+    fn parse_after_scheme(scheme: String, after_colon: &str, raw_for_err: &str) -> Result<Self, NavError> {
+        let (before_query, query_opt, frag_opt) = split_query_fragment(after_colon);
+        let query = query_opt.map(String::from);
+        let fragment = frag_opt.map(String::from);
 
         if let Some(rest) = before_query.strip_prefix("//") {
             let (authority, raw_path) = match rest.find('/') {
@@ -175,9 +258,9 @@ impl ParsedUrl {
                 None => (rest, "/"),
             };
             if authority.is_empty() && scheme != "file" {
-                return Err(NavError::SyntaxError(format!("missing host in URL '{}'", trimmed)));
+                return Err(NavError::SyntaxError(format!("missing host in URL '{}'", raw_for_err)));
             }
-            let (host, explicit_port) = parse_authority(authority)?;
+            let (host, explicit_port) = parse_authority(authority, scheme == "file")?;
             let effective_port = explicit_port.or_else(|| default_port_for_scheme(&scheme));
             let origin = if scheme == "file" {
                 Origin::Opaque
@@ -208,6 +291,9 @@ impl ParsedUrl {
 
     /// Resolves a relative or absolute URL reference against `self` as the base URL.
     pub fn resolve(&self, reference: &str) -> Result<Self, NavError> {
+        if has_control_byte(reference) {
+            return Err(NavError::SyntaxError(String::from("control character in URL reference")));
+        }
         let trimmed = reference.trim();
         if trimmed.is_empty() {
             return Ok(self.clone());
@@ -216,53 +302,70 @@ impl ParsedUrl {
             return Self::parse_absolute(trimmed);
         }
         if trimmed.starts_with("//") {
-            return Self::parse_absolute(&format!("{}:{}", self.scheme, trimmed));
+            return Self::parse_after_scheme(self.scheme.clone(), trimmed, trimmed);
         }
         if let Some(frag) = trimmed.strip_prefix('#') {
-            let mut out = self.clone();
-            out.fragment = Some(String::from(frag));
-            return Ok(out);
+            return Ok(ParsedUrl {
+                scheme: self.scheme.clone(),
+                host: self.host.clone(),
+                explicit_port: self.explicit_port,
+                origin: self.origin.clone(),
+                path: self.path.clone(),
+                query: self.query.clone(),
+                fragment: Some(String::from(frag)),
+            });
         }
 
-        let (before_frag, fragment) = match trimmed.find('#') {
-            Some(i) => (&trimmed[..i], Some(String::from(&trimmed[i + 1..]))),
-            None => (trimmed, None),
-        };
-        let (rel_path, query) = match before_frag.find('?') {
-            Some(i) => (&before_frag[..i], Some(String::from(&before_frag[i + 1..]))),
-            None => (before_frag, None),
-        };
+        let (rel_path, query_opt, frag_opt) = split_query_fragment(trimmed);
+        let query = query_opt.map(String::from);
+        let fragment = frag_opt.map(String::from);
 
-        let mut out = self.clone();
-        out.fragment = fragment;
-        out.query = query;
-        if rel_path.is_empty() {
-            return Ok(out);
-        }
-        if rel_path.starts_with('/') {
-            out.path = normalize_path(rel_path);
+        let path = if rel_path.is_empty() {
+            self.path.clone()
+        } else if rel_path.starts_with('/') {
+            normalize_path(rel_path)
         } else {
             let base_dir = match self.path.rfind('/') {
                 Some(i) => &self.path[..=i],
                 None => "/",
             };
-            out.path = normalize_path(&format!("{}{}", base_dir, rel_path));
-        }
-        Ok(out)
+            normalize_joined_path(base_dir, rel_path)
+        };
+
+        Ok(ParsedUrl {
+            scheme: self.scheme.clone(),
+            host: self.host.clone(),
+            explicit_port: self.explicit_port,
+            origin: self.origin.clone(),
+            path,
+            query,
+            fragment,
+        })
     }
 
     /// Returns the canonical serialized URL string.
     pub fn serialize(&self) -> String {
-        let mut out = String::new();
+        let has_authority = matches!(self.origin, Origin::Tuple { .. }) || self.scheme == "file";
+        let emit_port = if has_authority {
+            self.explicit_port
+                .filter(|&p| default_port_for_scheme(&self.scheme) != Some(p))
+        } else {
+            None
+        };
+        let cap = self.scheme.len()
+            + if has_authority { 3 + self.host.len() } else { 1 }
+            + if emit_port.is_some() { 6 } else { 0 }
+            + self.path.len()
+            + self.query.as_ref().map_or(0, |q| 1 + q.len())
+            + self.fragment.as_ref().map_or(0, |f| 1 + f.len());
+        let mut out = String::with_capacity(cap);
         out.push_str(&self.scheme);
-        if matches!(self.origin, Origin::Tuple { .. }) || self.scheme == "file" {
+        if has_authority {
             out.push_str("://");
             out.push_str(&self.host);
-            if let Some(p) = self.explicit_port {
-                if default_port_for_scheme(&self.scheme) != Some(p) {
-                    out.push(':');
-                    out.push_str(&p.to_string());
-                }
+            if let Some(p) = emit_port {
+                out.push(':');
+                push_u16(&mut out, p);
             }
         } else {
             out.push(':');
@@ -282,12 +385,18 @@ impl ParsedUrl {
     /// Returns the hash string formatted like `location.hash` (`"#foo"` or `""`).
     pub fn hash_string(&self) -> String {
         match &self.fragment {
-            Some(f) if !f.is_empty() => format!("#{}", f),
+            Some(f) if !f.is_empty() => {
+                let mut out = String::with_capacity(1 + f.len());
+                out.push('#');
+                out.push_str(f);
+                out
+            }
             _ => String::new(),
         }
     }
 
     /// Returns `true` if `self` and `other` differ only in their fragment (`#...`).
+    #[inline]
     pub fn is_hash_only_change(&self, other: &ParsedUrl) -> bool {
         self.origin.is_same_origin(&other.origin)
             && self.path == other.path
@@ -304,7 +413,8 @@ fn is_valid_scheme(s: &str) -> bool {
 }
 
 fn has_scheme_prefix(s: &str) -> bool {
-    for (i, b) in s.bytes().enumerate() {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
         if b == b':' {
             return i > 0 && is_valid_scheme(&s[..i]);
         }
@@ -315,19 +425,33 @@ fn has_scheme_prefix(s: &str) -> bool {
     false
 }
 
-fn parse_authority(authority: &str) -> Result<(String, Option<u16>), NavError> {
+fn parse_authority(authority: &str, allow_empty_host: bool) -> Result<(String, Option<u16>), NavError> {
+    if has_disallowed_authority_byte(authority) {
+        return Err(NavError::SyntaxError(format!("invalid character in authority '{}'", authority)));
+    }
     let hostport = match authority.rfind('@') {
         Some(i) => &authority[i + 1..],
         None => authority,
     };
     if hostport.is_empty() {
-        return Ok((String::new(), None));
+        if allow_empty_host {
+            return Ok((String::new(), None));
+        }
+        return Err(NavError::SyntaxError(format!("empty host in authority '{}'", authority)));
     }
     if hostport.starts_with('[') {
         let close = hostport
             .find(']')
             .ok_or_else(|| NavError::SyntaxError(format!("unclosed IPv6 host '{}'", hostport)))?;
-        let host = hostport[..=close].to_ascii_lowercase();
+        let inner = &hostport[1..close];
+        if inner.is_empty()
+            || !inner
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return Err(NavError::SyntaxError(format!("invalid IPv6 host '{}'", hostport)));
+        }
+        let host = ascii_lowercase_string(&hostport[..=close]);
         let rest = &hostport[close + 1..];
         if rest.is_empty() {
             return Ok((host, None));
@@ -335,21 +459,28 @@ fn parse_authority(authority: &str) -> Result<(String, Option<u16>), NavError> {
         let port_str = rest
             .strip_prefix(':')
             .ok_or_else(|| NavError::SyntaxError(format!("invalid authority '{}'", hostport)))?;
+        if port_str.is_empty() {
+            return Ok((host, None));
+        }
         return Ok((host, Some(parse_port(port_str)?)));
+    }
+    if hostport.contains('[') || hostport.contains(']') {
+        return Err(NavError::SyntaxError(format!("invalid brackets in host '{}'", hostport)));
     }
     match hostport.rfind(':') {
         Some(i) => {
-            let host = hostport[..i].to_ascii_lowercase();
+            let raw_host = &hostport[..i];
             let port_str = &hostport[i + 1..];
-            if host.is_empty() {
-                return Err(NavError::SyntaxError(format!("empty host in '{}'", hostport)));
+            if raw_host.is_empty() || raw_host.contains(':') {
+                return Err(NavError::SyntaxError(format!("invalid host in '{}'", hostport)));
             }
+            let host = ascii_lowercase_string(raw_host);
             if port_str.is_empty() {
                 return Ok((host, None));
             }
             Ok((host, Some(parse_port(port_str)?)))
         }
-        None => Ok((hostport.to_ascii_lowercase(), None)),
+        None => Ok((ascii_lowercase_string(hostport), None)),
     }
 }
 
@@ -362,26 +493,81 @@ fn parse_port(port_str: &str) -> Result<u16, NavError> {
         .map_err(|_| NavError::SyntaxError(format!("port out of range '{}'", port_str)))
 }
 
-fn normalize_path(raw: &str) -> String {
-    if raw.is_empty() {
-        return String::from("/");
+#[inline]
+fn is_path_already_normalized(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes[0] != b'/' {
+        return false;
     }
-    let trailing_slash = raw.ends_with('/') || raw.ends_with("/.") || raw.ends_with("/..");
-    let mut stack: Vec<&str> = Vec::new();
-    for seg in raw.split('/') {
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        if bytes[i] == b'/' {
+            if i + 1 < len {
+                let next = bytes[i + 1];
+                if next == b'/' {
+                    return false;
+                }
+                if next == b'.' {
+                    if i + 2 == len || bytes[i + 2] == b'/' {
+                        return false;
+                    }
+                    if bytes[i + 2] == b'.' && (i + 3 == len || bytes[i + 3] == b'/') {
+                        return false;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+fn normalize_segments<'a, I>(segments: I, trailing_slash: bool, cap_hint: usize) -> String
+where
+    I: Iterator<Item = &'a str>,
+{
+    const INLINE_CAP: usize = 32;
+    let mut inline: [&'a str; INLINE_CAP] = [""; INLINE_CAP];
+    let mut inline_len = 0usize;
+    let mut heap_stack: Option<Vec<&'a str>> = None;
+
+    for seg in segments {
         match seg {
             "" | "." => {}
             ".." => {
-                let _ = stack.pop();
+                if let Some(ref mut v) = heap_stack {
+                    let _ = v.pop();
+                } else if inline_len > 0 {
+                    inline_len -= 1;
+                }
             }
-            other => stack.push(other),
+            other => {
+                if let Some(ref mut v) = heap_stack {
+                    v.push(other);
+                } else if inline_len < INLINE_CAP {
+                    inline[inline_len] = other;
+                    inline_len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(INLINE_CAP * 2);
+                    v.extend_from_slice(&inline);
+                    v.push(other);
+                    heap_stack = Some(v);
+                }
+            }
         }
     }
-    if stack.is_empty() {
+
+    let slice: &[&str] = match heap_stack {
+        Some(ref v) => v.as_slice(),
+        None => &inline[..inline_len],
+    };
+
+    if slice.is_empty() {
         return String::from("/");
     }
-    let mut out = String::new();
-    for seg in &stack {
+    let mut out = String::with_capacity(cap_hint.max(2));
+    for seg in slice {
         out.push('/');
         out.push_str(seg);
     }
@@ -389,6 +575,509 @@ fn normalize_path(raw: &str) -> String {
         out.push('/');
     }
     out
+}
+
+fn normalize_path(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::from("/");
+    }
+    if is_path_already_normalized(raw) {
+        return String::from(raw);
+    }
+    let trailing_slash = raw.ends_with('/') || raw.ends_with("/.") || raw.ends_with("/..");
+    normalize_segments(raw.split('/'), trailing_slash, raw.len() + 1)
+}
+
+fn normalize_joined_path(base_dir: &str, rel_path: &str) -> String {
+    // Fast path: base_dir is normalized ending with '/', and rel_path has no dot segments or '//'
+    if base_dir.ends_with('/')
+        && is_path_already_normalized(base_dir)
+        && !rel_path.is_empty()
+        && !rel_path.starts_with('.')
+        && !rel_path.contains("//")
+        && !rel_path.contains("/.")
+    {
+        let mut out = String::with_capacity(base_dir.len() + rel_path.len());
+        out.push_str(base_dir);
+        out.push_str(rel_path);
+        return out;
+    }
+    let trailing_slash = rel_path.ends_with('/')
+        || rel_path == "."
+        || rel_path == ".."
+        || rel_path.ends_with("/.")
+        || rel_path.ends_with("/..");
+    normalize_segments(
+        base_dir.split('/').chain(rel_path.split('/')),
+        trailing_slash,
+        base_dir.len() + rel_path.len() + 1,
+    )
+}
+
+// ===========================================================================
+// ReDoS-Proof URLPattern & Indexed SPA Route Table
+// ===========================================================================
+
+/// Compiled origin filter for a [`UrlPattern`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PatternOrigin {
+    /// Matches any origin (used for path-only patterns such as `"/users/:id"`).
+    Any,
+    /// Exact scheme/host/effective-port match.
+    Exact {
+        scheme: String,
+        host: String,
+        port: Option<u16>,
+    },
+    /// Subdomain wildcard match (e.g., `https://*.example.com`).
+    SubdomainWildcard {
+        scheme: String,
+        suffix: String,
+        port: Option<u16>,
+    },
+}
+
+/// Compiled pathname segment matcher inside a [`UrlPattern`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PathSegment {
+    Literal(String),
+    Param { name: String, optional: bool },
+    WildcardSingle,
+    WildcardMulti,
+    Glob(String),
+}
+
+/// Pre-compiled, zero-allocation, ReDoS-proof W3C-inspired URL pattern.
+///
+/// Supports optional origin matching (`https://app.example.com/...`, `https://*.example.com/...`)
+/// and pathname segments with literals, named parameters (`:id`), optional parameters (`:id?`),
+/// single-segment wildcards (`*`), multi-segment catch-alls (`**`), and inline globs (`chunk-*.js`).
+/// All matching runs in guaranteed bounded O(N * M) time with zero recursive backtracking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UrlPattern {
+    origin: PatternOrigin,
+    segments: Vec<PathSegment>,
+    is_exact_static_path: bool,
+    static_path: Option<String>,
+    first_static_segment: Option<String>,
+}
+
+impl UrlPattern {
+    /// Compiles a URL pattern (absolute `scheme://host/path` or path-only `/path`).
+    pub fn compile(pattern: &str) -> Result<Self, NavError> {
+        let trimmed = pattern.trim();
+        if trimmed.is_empty() {
+            return Err(NavError::SyntaxError(String::from("empty URLPattern")));
+        }
+
+        let (origin, raw_path) = if let Some(scheme_sep) = trimmed.find("://") {
+            let raw_scheme = &trimmed[..scheme_sep];
+            if !is_valid_scheme(raw_scheme) {
+                return Err(NavError::SyntaxError(format!("invalid pattern scheme '{}'", raw_scheme)));
+            }
+            let scheme = ascii_lowercase_string(raw_scheme);
+            let rest = &trimmed[scheme_sep + 3..];
+            let (authority, path_part) = match rest.find('/') {
+                Some(i) => (&rest[..i], &rest[i..]),
+                None => (rest, "/"),
+            };
+            if authority.is_empty() || has_disallowed_authority_byte(authority) {
+                return Err(NavError::SyntaxError(format!("invalid pattern authority '{}'", authority)));
+            }
+            let origin = if let Some(sub_rest) = authority.strip_prefix("*.") {
+                let (host, port) = parse_authority(sub_rest, false)?;
+                let eff_port = port.or_else(|| default_port_for_scheme(&scheme));
+                let mut suffix = String::with_capacity(1 + host.len());
+                suffix.push('.');
+                suffix.push_str(&host);
+                PatternOrigin::SubdomainWildcard { scheme, suffix, port: eff_port }
+            } else {
+                let (host, port) = parse_authority(authority, false)?;
+                let eff_port = port.or_else(|| default_port_for_scheme(&scheme));
+                PatternOrigin::Exact { scheme, host, port: eff_port }
+            };
+            (origin, path_part)
+        } else {
+            if !trimmed.starts_with('/') {
+                return Err(NavError::SyntaxError(format!(
+                    "path-only URLPattern must start with '/': '{}'",
+                    trimmed
+                )));
+            }
+            (PatternOrigin::Any, trimmed)
+        };
+
+        // Strip fragment (`#...`), and strip a query string (`?k=v`) without stripping
+        // optional-parameter suffixes (`:name?` followed by `/` or end-of-pattern).
+        let without_frag = match raw_path.find('#') {
+            Some(i) => &raw_path[..i],
+            None => raw_path,
+        };
+        let path_only = strip_pattern_query(without_frag);
+
+        let mut segments = Vec::new();
+        let mut all_literal = true;
+        for seg in path_only.split('/') {
+            if seg.is_empty() {
+                continue;
+            }
+            if seg == "**" {
+                all_literal = false;
+                if !matches!(segments.last(), Some(PathSegment::WildcardMulti)) {
+                    segments.push(PathSegment::WildcardMulti);
+                }
+            } else if seg == "*" {
+                all_literal = false;
+                segments.push(PathSegment::WildcardSingle);
+            } else if let Some(param_raw) = seg.strip_prefix(':') {
+                let (name, optional) = match param_raw.strip_suffix('?') {
+                    Some(n) => (n, true),
+                    None => (param_raw, false),
+                };
+                if name.is_empty() {
+                    return Err(NavError::SyntaxError(String::from("empty parameter name in URLPattern")));
+                }
+                all_literal = false;
+                segments.push(PathSegment::Param { name: String::from(name), optional });
+            } else if seg.contains('*') {
+                all_literal = false;
+                segments.push(PathSegment::Glob(String::from(seg)));
+            } else {
+                segments.push(PathSegment::Literal(String::from(seg)));
+            }
+        }
+
+        let first_static_segment = match segments.first() {
+            Some(PathSegment::Literal(lit)) => Some(lit.clone()),
+            _ => None,
+        };
+        let is_exact_static_path = all_literal && matches!(origin, PatternOrigin::Any);
+        let static_path = if is_exact_static_path {
+            let mut norm = normalize_path(path_only);
+            if norm.len() > 1 && norm.ends_with('/') {
+                norm.pop();
+            }
+            Some(norm)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            origin,
+            segments,
+            is_exact_static_path,
+            static_path,
+            first_static_segment,
+        })
+    }
+
+    /// Returns `true` if `url` matches this pattern (zero heap allocations).
+    pub fn matches_url(&self, url: &ParsedUrl) -> bool {
+        if !self.matches_origin(&url.origin) {
+            return false;
+        }
+        self.matches_path(&url.path)
+    }
+
+    /// Returns `true` if `path` matches the pathname component of this pattern (zero heap allocations).
+    pub fn matches_path(&self, path: &str) -> bool {
+        if let Some(ref exact) = self.static_path {
+            let trimmed = if path.len() > 1 && path.ends_with('/') {
+                &path[..path.len() - 1]
+            } else {
+                path
+            };
+            return trimmed == exact.as_str();
+        }
+        match_segments_linear(&self.segments, path, None)
+    }
+
+    /// Matches `url` and extracts borrowed `(param_name, value)` pairs without allocating Strings.
+    pub fn exec_url<'a>(&'a self, url: &'a ParsedUrl) -> Option<Vec<(&'a str, &'a str)>> {
+        if !self.matches_origin(&url.origin) {
+            return None;
+        }
+        self.exec_path(&url.path)
+    }
+
+    /// Matches `path` and extracts borrowed `(param_name, value)` pairs without allocating Strings.
+    pub fn exec_path<'a>(&'a self, path: &'a str) -> Option<Vec<(&'a str, &'a str)>> {
+        let mut captures = Vec::new();
+        if match_segments_linear(&self.segments, path, Some(&mut captures)) {
+            Some(captures)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn matches_origin(&self, origin: &Origin) -> bool {
+        match (&self.origin, origin) {
+            (PatternOrigin::Any, _) => true,
+            (
+                PatternOrigin::Exact { scheme: ps, host: ph, port: pp },
+                Origin::Tuple { scheme: os, host: oh, port: op },
+            ) => pp == op && ps == os && ph == oh,
+            (
+                PatternOrigin::SubdomainWildcard { scheme: ps, suffix, port: pp },
+                Origin::Tuple { scheme: os, host: oh, port: op },
+            ) => pp == op && ps == os && oh.len() > suffix.len() && oh.ends_with(suffix.as_str()),
+            _ => false,
+        }
+    }
+}
+
+/// Linear-time two-pointer glob matcher (`*` matches 0+ bytes). Immune to ReDoS.
+#[inline]
+fn glob_match_linear(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < text.len() {
+        if pi < pattern.len() && pattern[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < pattern.len() && pattern[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+/// Extracts path segments into an inline stack array (zero heap alloc for <= 32 segments).
+fn match_segments_linear<'a>(
+    pat: &'a [PathSegment],
+    path: &'a str,
+    mut captures: Option<&mut Vec<(&'a str, &'a str)>>,
+) -> bool {
+    const INLINE_SEGS: usize = 32;
+    let mut inline: [&'a str; INLINE_SEGS] = [""; INLINE_SEGS];
+    let mut seg_len = 0usize;
+    let mut heap_segs: Option<Vec<&'a str>> = None;
+
+    for seg in path.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if let Some(ref mut v) = heap_segs {
+            v.push(seg);
+        } else if seg_len < INLINE_SEGS {
+            inline[seg_len] = seg;
+            seg_len += 1;
+        } else {
+            let mut v = Vec::with_capacity(INLINE_SEGS * 2);
+            v.extend_from_slice(&inline);
+            v.push(seg);
+            heap_segs = Some(v);
+        }
+    }
+
+    let segs: &[&'a str] = match heap_segs {
+        Some(ref v) => v.as_slice(),
+        None => &inline[..seg_len],
+    };
+
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut multi_pi: Option<usize> = None;
+    let mut multi_si = 0usize;
+    let mut multi_cap_len = 0usize;
+
+    while si < segs.len() {
+        if pi < pat.len() {
+            match &pat[pi] {
+                PathSegment::WildcardMulti => {
+                    multi_pi = Some(pi);
+                    pi += 1;
+                    multi_si = si;
+                    multi_cap_len = captures.as_ref().map_or(0, |c| c.len());
+                    continue;
+                }
+                PathSegment::Literal(lit) if lit.as_str() == segs[si] => {
+                    pi += 1;
+                    si += 1;
+                    continue;
+                }
+                PathSegment::WildcardSingle => {
+                    pi += 1;
+                    si += 1;
+                    continue;
+                }
+                PathSegment::Param { name, optional } => {
+                    if *optional {
+                        let req_after = pat[pi + 1..]
+                            .iter()
+                            .filter(|s| !matches!(s, PathSegment::WildcardMulti | PathSegment::Param { optional: true, .. }))
+                            .count();
+                        if segs.len() - si <= req_after {
+                            pi += 1;
+                            continue;
+                        }
+                    }
+                    if let Some(ref mut c) = captures {
+                        c.push((name.as_str(), segs[si]));
+                    }
+                    pi += 1;
+                    si += 1;
+                    continue;
+                }
+                PathSegment::Glob(g) if glob_match_linear(g.as_bytes(), segs[si].as_bytes()) => {
+                    pi += 1;
+                    si += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(mp) = multi_pi {
+            pi = mp + 1;
+            multi_si += 1;
+            si = multi_si;
+            if let Some(ref mut c) = captures {
+                c.truncate(multi_cap_len);
+            }
+        } else {
+            return false;
+        }
+    }
+
+    while pi < pat.len() {
+        match &pat[pi] {
+            PathSegment::WildcardMulti | PathSegment::Param { optional: true, .. } => pi += 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Pre-indexed SPA route table preserving exact registration-order match priority.
+#[derive(Clone, Debug)]
+pub struct UrlPatternRouter<T> {
+    routes: Vec<(UrlPattern, T)>,
+    static_routes: BTreeMap<String, usize>,
+    by_first_segment: BTreeMap<String, Vec<usize>>,
+    fallback_routes: Vec<usize>,
+}
+
+impl<T> UrlPatternRouter<T> {
+    pub fn new() -> Self {
+        Self {
+            routes: Vec::new(),
+            static_routes: BTreeMap::new(),
+            by_first_segment: BTreeMap::new(),
+            fallback_routes: Vec::new(),
+        }
+    }
+
+    /// Compiles and registers a route pattern with associated handler metadata `value`.
+    pub fn add(&mut self, pattern: &str, value: T) -> Result<usize, NavError> {
+        let compiled = UrlPattern::compile(pattern)?;
+        Ok(self.add_compiled(compiled, value))
+    }
+
+    /// Registers a pre-compiled [`UrlPattern`].
+    pub fn add_compiled(&mut self, pattern: UrlPattern, value: T) -> usize {
+        let idx = self.routes.len();
+        if let Some(ref exact) = pattern.static_path {
+            self.static_routes.entry(exact.clone()).or_insert(idx);
+        } else if let Some(ref first) = pattern.first_static_segment {
+            self.by_first_segment.entry(first.clone()).or_default().push(idx);
+        } else {
+            self.fallback_routes.push(idx);
+        }
+        self.routes.push((pattern, value));
+        idx
+    }
+
+    /// Matches a [`ParsedUrl`] against the indexed route table with zero heap allocations.
+    pub fn match_url(&self, url: &ParsedUrl) -> Option<&T> {
+        let mut best: Option<usize> = None;
+
+        // 1. Exact static path lookup: O(log R)
+        let trimmed_path = if url.path.len() > 1 && url.path.ends_with('/') {
+            &url.path[..url.path.len() - 1]
+        } else {
+            url.path.as_str()
+        };
+        if let Some(&idx) = self.static_routes.get(trimmed_path) {
+            best = Some(idx);
+        }
+
+        // 2. First-literal-segment bucket: only probe routes with higher priority (< best)
+        if let Some(first_seg) = first_path_segment(&url.path) {
+            if let Some(bucket) = self.by_first_segment.get(first_seg) {
+                for &idx in bucket {
+                    if best.is_some_and(|b| idx >= b) {
+                        break;
+                    }
+                    if self.routes[idx].0.matches_url(url) {
+                        best = Some(idx);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback routes (leading param / wildcard / glob) with higher priority (< best)
+        for &idx in &self.fallback_routes {
+            if best.is_some_and(|b| idx >= b) {
+                break;
+            }
+            if self.routes[idx].0.matches_url(url) {
+                best = Some(idx);
+                break;
+            }
+        }
+
+        best.map(|idx| &self.routes[idx].1)
+    }
+
+    pub fn len(&self) -> usize {
+        self.routes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.routes.is_empty()
+    }
+}
+
+impl<T> Default for UrlPatternRouter<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+fn first_path_segment(path: &str) -> Option<&str> {
+    path.split('/').find(|s| !s.is_empty())
+}
+
+fn strip_pattern_query(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    let mut seg_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'/' {
+            seg_start = i + 1;
+        } else if b == b'?' {
+            let is_optional_param =
+                seg_start < i && bytes[seg_start] == b':' && (i + 1 == bytes.len() || bytes[i + 1] == b'/');
+            if !is_optional_param {
+                return &path[..i];
+            }
+        }
+    }
+    path
 }
 
 // ===========================================================================
@@ -499,6 +1188,7 @@ pub struct SessionHistory {
     next_key: u64,
     next_id: u64,
     next_document_id: u64,
+    keys_monotonic: bool,
     event_queue: VecDeque<HistoryEvent>,
 }
 
@@ -528,31 +1218,55 @@ impl SessionHistory {
             next_key: 2,
             next_id: 2,
             next_document_id: 2,
+            keys_monotonic: true,
             event_queue: VecDeque::new(),
         })
     }
 
+    #[inline]
     pub fn current(&self) -> &HistoryEntry {
         &self.entries[self.current_index]
     }
+    #[inline]
     pub fn current_index(&self) -> usize {
         self.current_index
     }
+    #[inline]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+    #[inline]
     pub fn entries(&self) -> &[HistoryEntry] {
         &self.entries
     }
+    #[inline]
     pub fn entry_at(&self, index: usize) -> Option<&HistoryEntry> {
         self.entries.get(index)
     }
+
+    /// O(1) fast-path / O(log N) binary-search lookup of an entry index by its slot `key`.
+    #[inline]
     pub fn index_of_key(&self, key: u64) -> Option<usize> {
-        self.entries.iter().position(|e| e.key == key)
+        let first = self.entries.first()?;
+        if self.keys_monotonic {
+            if key >= first.key {
+                let guess = (key - first.key) as usize;
+                if let Some(e) = self.entries.get(guess) {
+                    if e.key == key {
+                        return Some(guess);
+                    }
+                }
+            }
+            self.entries.binary_search_by_key(&key, |e| e.key).ok()
+        } else {
+            self.entries.iter().position(|e| e.key == key)
+        }
     }
+
     pub fn scroll_restoration(&self) -> ScrollRestoration {
         self.scroll_restoration
     }
@@ -582,30 +1296,59 @@ impl SessionHistory {
         state: HistoryState,
         url: Option<&str>,
     ) -> Result<&HistoryEntry, NavError> {
-        let current = &self.entries[self.current_index];
-        let target = match url {
-            Some(u) if !u.trim().is_empty() => current.parsed_url.resolve(u)?,
-            _ => current.parsed_url.clone(),
+        let (target, target_url) = {
+            let current = &self.entries[self.current_index];
+            match url {
+                Some(u) if !u.trim().is_empty() => {
+                    let parsed = current.parsed_url.resolve(u)?;
+                    enforce_same_origin(&current.parsed_url.origin, &parsed.origin)?;
+                    let serialized = parsed.serialize();
+                    (parsed, serialized)
+                }
+                _ => (current.parsed_url.clone(), current.url.clone()),
+            }
         };
-        enforce_same_origin(&current.parsed_url.origin, &target.origin)?;
+        Ok(self.push_state_parsed_unchecked(state, target, target_url))
+    }
 
-        let doc_id = current.document_id;
+    pub(crate) fn push_state_parsed(
+        &mut self,
+        state: HistoryState,
+        target: ParsedUrl,
+        target_url: String,
+    ) -> Result<&HistoryEntry, NavError> {
+        enforce_same_origin(&self.entries[self.current_index].parsed_url.origin, &target.origin)?;
+        Ok(self.push_state_parsed_unchecked(state, target, target_url))
+    }
+
+    fn push_state_parsed_unchecked(
+        &mut self,
+        state: HistoryState,
+        target: ParsedUrl,
+        target_url: String,
+    ) -> &HistoryEntry {
+        let doc_id = self.entries[self.current_index].document_id;
         self.entries.truncate(self.current_index + 1);
         let key = self.alloc_key();
+        if let Some(last) = self.entries.last() {
+            if key <= last.key {
+                self.keys_monotonic = false;
+            }
+        }
         let id = self.alloc_id();
         let new_index = self.entries.len();
         self.entries.push(HistoryEntry {
             key,
             id,
             index: new_index,
-            url: target.serialize(),
+            url: target_url,
             parsed_url: target,
             state,
             scroll_position: ScrollPosition::ZERO,
             document_id: doc_id,
         });
         self.current_index = new_index;
-        Ok(&self.entries[self.current_index])
+        &self.entries[self.current_index]
     }
 
     /// HTML `history.replaceState(state, "", url)` with strict same-origin enforcement.
@@ -615,27 +1358,66 @@ impl SessionHistory {
         state: HistoryState,
         url: Option<&str>,
     ) -> Result<&HistoryEntry, NavError> {
-        let current = &self.entries[self.current_index];
-        let target = match url {
-            Some(u) if !u.trim().is_empty() => current.parsed_url.resolve(u)?,
-            _ => current.parsed_url.clone(),
+        let (target, target_url) = {
+            let current = &self.entries[self.current_index];
+            match url {
+                Some(u) if !u.trim().is_empty() => {
+                    let parsed = current.parsed_url.resolve(u)?;
+                    enforce_same_origin(&current.parsed_url.origin, &parsed.origin)?;
+                    let serialized = parsed.serialize();
+                    (parsed, serialized)
+                }
+                _ => (current.parsed_url.clone(), current.url.clone()),
+            }
         };
-        enforce_same_origin(&current.parsed_url.origin, &target.origin)?;
+        Ok(self.replace_state_parsed_unchecked(state, target, target_url))
+    }
 
+    pub(crate) fn replace_state_parsed(
+        &mut self,
+        state: HistoryState,
+        target: ParsedUrl,
+        target_url: String,
+    ) -> Result<&HistoryEntry, NavError> {
+        enforce_same_origin(&self.entries[self.current_index].parsed_url.origin, &target.origin)?;
+        Ok(self.replace_state_parsed_unchecked(state, target, target_url))
+    }
+
+    fn replace_state_parsed_unchecked(
+        &mut self,
+        state: HistoryState,
+        target: ParsedUrl,
+        target_url: String,
+    ) -> &HistoryEntry {
         let id = self.alloc_id();
         let entry = &mut self.entries[self.current_index];
         entry.id = id;
-        entry.url = target.serialize();
+        entry.url = target_url;
         entry.parsed_url = target;
         entry.state = state;
-        Ok(&self.entries[self.current_index])
+        &self.entries[self.current_index]
     }
 
     /// Pushes a new full-document navigation entry (truncates forward stack, new `document_id`).
     pub fn push_document(&mut self, url: &str, state: HistoryState) -> Result<&HistoryEntry, NavError> {
         let target = self.entries[self.current_index].parsed_url.resolve(url)?;
+        let target_url = target.serialize();
+        Ok(self.push_document_parsed(target, target_url, state))
+    }
+
+    pub(crate) fn push_document_parsed(
+        &mut self,
+        target: ParsedUrl,
+        target_url: String,
+        state: HistoryState,
+    ) -> &HistoryEntry {
         self.entries.truncate(self.current_index + 1);
         let key = self.alloc_key();
+        if let Some(last) = self.entries.last() {
+            if key <= last.key {
+                self.keys_monotonic = false;
+            }
+        }
         let id = self.alloc_id();
         let doc_id = self.alloc_document_id();
         let new_index = self.entries.len();
@@ -643,14 +1425,14 @@ impl SessionHistory {
             key,
             id,
             index: new_index,
-            url: target.serialize(),
+            url: target_url,
             parsed_url: target,
             state,
             scroll_position: ScrollPosition::ZERO,
             document_id: doc_id,
         });
         self.current_index = new_index;
-        Ok(&self.entries[self.current_index])
+        &self.entries[self.current_index]
     }
 
     /// Replaces the current entry with a new full-document navigation (preserves `key`).
@@ -660,16 +1442,26 @@ impl SessionHistory {
         state: HistoryState,
     ) -> Result<&HistoryEntry, NavError> {
         let target = self.entries[self.current_index].parsed_url.resolve(url)?;
+        let target_url = target.serialize();
+        Ok(self.replace_document_parsed(target, target_url, state))
+    }
+
+    pub(crate) fn replace_document_parsed(
+        &mut self,
+        target: ParsedUrl,
+        target_url: String,
+        state: HistoryState,
+    ) -> &HistoryEntry {
         let id = self.alloc_id();
         let doc_id = self.alloc_document_id();
         let entry = &mut self.entries[self.current_index];
         entry.id = id;
-        entry.url = target.serialize();
+        entry.url = target_url;
         entry.parsed_url = target;
         entry.state = state;
         entry.scroll_position = ScrollPosition::ZERO;
         entry.document_id = doc_id;
-        Ok(&self.entries[self.current_index])
+        &self.entries[self.current_index]
     }
 
     pub fn back(&mut self) -> Option<TraversalOutcome> {
@@ -686,41 +1478,45 @@ impl SessionHistory {
         }
         let target_index = self.compute_target_index(delta)?;
         let from_index = self.current_index;
-        let old_entry = self.entries[from_index].clone();
         self.current_index = target_index;
-        let new_entry = self.entries[target_index].clone();
 
-        let same_document = old_entry.document_id == new_entry.document_id;
-        let restored_scroll = match self.scroll_restoration {
-            ScrollRestoration::Auto => Some(new_entry.scroll_position),
-            ScrollRestoration::Manual => None,
+        let (same_document, restored_scroll, popstate, hashchange, new_entry) = {
+            let old = &self.entries[from_index];
+            let new = &self.entries[target_index];
+            let same_document = old.document_id == new.document_id;
+            let restored_scroll = match self.scroll_restoration {
+                ScrollRestoration::Auto => Some(new.scroll_position),
+                ScrollRestoration::Manual => None,
+            };
+            let popstate = if same_document {
+                Some(PopStateEvent {
+                    state: new.state.clone(),
+                    url: new.url.clone(),
+                    entry_index: target_index,
+                    has_ua_visual_transition: false,
+                })
+            } else {
+                None
+            };
+            let hashchange = if same_document && old.parsed_url.is_hash_only_change(&new.parsed_url) {
+                Some(HashChangeEvent {
+                    old_url: old.url.clone(),
+                    new_url: new.url.clone(),
+                    old_hash: old.parsed_url.hash_string(),
+                    new_hash: new.parsed_url.hash_string(),
+                })
+            } else {
+                None
+            };
+            (same_document, restored_scroll, popstate, hashchange, new.clone())
         };
 
-        let popstate = if same_document {
-            let ev = PopStateEvent {
-                state: new_entry.state.clone(),
-                url: new_entry.url.clone(),
-                entry_index: target_index,
-                has_ua_visual_transition: false,
-            };
+        if let Some(ref ev) = popstate {
             self.event_queue.push_back(HistoryEvent::PopState(ev.clone()));
-            Some(ev)
-        } else {
-            None
-        };
-
-        let hashchange = if same_document && old_entry.parsed_url.is_hash_only_change(&new_entry.parsed_url) {
-            let ev = HashChangeEvent {
-                old_url: old_entry.url,
-                new_url: new_entry.url.clone(),
-                old_hash: old_entry.parsed_url.hash_string(),
-                new_hash: new_entry.parsed_url.hash_string(),
-            };
+        }
+        if let Some(ref ev) = hashchange {
             self.event_queue.push_back(HistoryEvent::HashChange(ev.clone()));
-            Some(ev)
-        } else {
-            None
-        };
+        }
 
         Some(TraversalOutcome {
             from_index,
@@ -737,7 +1533,7 @@ impl SessionHistory {
         self.event_queue.push_back(HistoryEvent::HashChange(ev));
     }
 
-    fn compute_target_index(&self, delta: isize) -> Option<usize> {
+    pub(crate) fn compute_target_index(&self, delta: isize) -> Option<usize> {
         let target = (self.current_index as isize).checked_add(delta)?;
         if target < 0 || (target as usize) >= self.entries.len() {
             None
@@ -748,17 +1544,17 @@ impl SessionHistory {
 
     fn alloc_key(&mut self) -> u64 {
         let k = self.next_key;
-        self.next_key += 1;
+        self.next_key = self.next_key.wrapping_add(1);
         k
     }
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.wrapping_add(1);
         id
     }
     fn alloc_document_id(&mut self) -> u64 {
         let d = self.next_document_id;
-        self.next_document_id += 1;
+        self.next_document_id = self.next_document_id.wrapping_add(1);
         d
     }
 }
@@ -831,12 +1627,46 @@ impl BfCacheSignals {
         }
     }
 
-    /// Returns `true` if `header_value` contains the `no-store` directive (RFC 9111).
+    /// Returns `true` if `header_value` contains the `no-store` directive (RFC 9111),
+    /// ignoring commas inside quoted parameter values.
     pub fn header_has_no_store(header_value: &str) -> bool {
-        header_value.split(',').any(|directive| {
-            let token = directive.trim().split('=').next().unwrap_or("").trim();
-            token.eq_ignore_ascii_case("no-store")
-        })
+        let bytes = header_value.as_bytes();
+        let len = bytes.len();
+        let mut i = 0;
+        while i < len {
+            // Skip leading whitespace and commas
+            while i < len && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
+                i += 1;
+            }
+            let start = i;
+            let mut eq_pos = None;
+            let mut in_quotes = false;
+            while i < len {
+                let b = bytes[i];
+                if in_quotes {
+                    if b == b'\\' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_quotes = false;
+                    }
+                } else if b == b'"' {
+                    in_quotes = true;
+                } else if b == b',' {
+                    break;
+                } else if b == b'=' && eq_pos.is_none() {
+                    eq_pos = Some(i);
+                }
+                i += 1;
+            }
+            let token_end = eq_pos.unwrap_or(i);
+            let token = header_value[start..token_end].trim();
+            if token.eq_ignore_ascii_case("no-store") {
+                return true;
+            }
+        }
+        false
     }
 
     /// Builds signals from a `Cache-Control` header value (clean defaults otherwise).
@@ -883,9 +1713,10 @@ impl BfCacheSnapshot {
 }
 
 #[derive(Clone, Debug)]
-struct CachedPageRecord {
+struct BfCacheNode {
     snapshot: BfCacheSnapshot,
-    last_used_tick: u64,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
 /// Diagnostic counters for [`BfCache`].
@@ -897,14 +1728,20 @@ pub struct BfCacheStats {
     pub blocked_stores: u64,
 }
 
-/// Bounded LRU Back-Forward Cache for Back/Forward page restores without reloading.
+/// Bounded O(1)-LRU Back-Forward Cache for Back/Forward page restores without reloading.
+///
+/// Uses an intrusive slab doubly-linked list (head = LRU, tail = MRU) indexed by `entry_id`
+/// for wraparound-free O(1) LRU eviction and O(log N) lookup.
 #[derive(Clone, Debug)]
 pub struct BfCache {
-    records: Vec<CachedPageRecord>,
+    slots: Vec<Option<BfCacheNode>>,
+    free_slots: Vec<usize>,
+    index: BTreeMap<u64, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
     max_entries: usize,
     max_bytes: usize,
     total_bytes: usize,
-    clock: u64,
     stats: BfCacheStats,
 }
 
@@ -917,11 +1754,14 @@ impl BfCache {
     }
     pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            records: Vec::new(),
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            index: BTreeMap::new(),
+            head: None,
+            tail: None,
             max_entries,
             max_bytes,
             total_bytes: 0,
-            clock: 0,
             stats: BfCacheStats::default(),
         }
     }
@@ -965,13 +1805,14 @@ impl BfCache {
         if self.max_entries == 0 || snapshot.estimated_bytes > self.max_bytes {
             return Ok(Vec::new());
         }
-        if let Some(pos) = self.records.iter().position(|r| r.snapshot.entry_id == snapshot.entry_id) {
-            let old = self.records.remove(pos);
-            self.total_bytes = self.total_bytes.saturating_sub(old.snapshot.estimated_bytes);
+        if let Some(slot_idx) = self.index.remove(&snapshot.entry_id) {
+            if let Some(old) = self.unlink_and_take(slot_idx) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.estimated_bytes);
+            }
         }
 
         let mut evicted = Vec::new();
-        while self.records.len() >= self.max_entries
+        while self.index.len() >= self.max_entries
             || self.total_bytes.saturating_add(snapshot.estimated_bytes) > self.max_bytes
         {
             match self.evict_lru() {
@@ -980,19 +1821,23 @@ impl BfCache {
             }
         }
 
-        self.clock += 1;
+        let entry_id = snapshot.entry_id;
         self.total_bytes = self.total_bytes.saturating_add(snapshot.estimated_bytes);
-        self.records.push(CachedPageRecord { snapshot, last_used_tick: self.clock });
+        let slot_idx = self.push_back_node(snapshot);
+        self.index.insert(entry_id, slot_idx);
         Ok(evicted)
     }
 
     /// Removes and returns the cached snapshot for `entry_id` (0 ms instant restore).
     pub fn restore(&mut self, entry_id: u64) -> Option<BfCacheSnapshot> {
-        if let Some(pos) = self.records.iter().position(|r| r.snapshot.entry_id == entry_id) {
-            let rec = self.records.remove(pos);
-            self.total_bytes = self.total_bytes.saturating_sub(rec.snapshot.estimated_bytes);
+        let Some(slot_idx) = self.index.remove(&entry_id) else {
+            self.stats.misses += 1;
+            return None;
+        };
+        if let Some(snap) = self.unlink_and_take(slot_idx) {
+            self.total_bytes = self.total_bytes.saturating_sub(snap.estimated_bytes);
             self.stats.hits += 1;
-            Some(rec.snapshot)
+            Some(snap)
         } else {
             self.stats.misses += 1;
             None
@@ -1001,33 +1846,23 @@ impl BfCache {
 
     /// Marks `entry_id` as most-recently-used and borrows its snapshot.
     pub fn peek_mut_touch(&mut self, entry_id: u64) -> Option<&BfCacheSnapshot> {
-        let pos = self.records.iter().position(|r| r.snapshot.entry_id == entry_id)?;
-        self.clock += 1;
-        self.records[pos].last_used_tick = self.clock;
-        Some(&self.records[pos].snapshot)
+        let &slot_idx = self.index.get(&entry_id)?;
+        self.move_to_tail(slot_idx);
+        self.slots.get(slot_idx).and_then(|s| s.as_ref()).map(|n| &n.snapshot)
     }
 
     pub fn contains(&self, entry_id: u64) -> bool {
-        self.records.iter().any(|r| r.snapshot.entry_id == entry_id)
+        self.index.contains_key(&entry_id)
     }
 
-    /// Evicts the least-recently-used snapshot.
+    /// Evicts the least-recently-used snapshot in O(1) list time.
     pub fn evict_lru(&mut self) -> Option<BfCacheSnapshot> {
-        if self.records.is_empty() {
-            return None;
-        }
-        let mut lru_idx = 0usize;
-        let mut min_tick = self.records[0].last_used_tick;
-        for (i, rec) in self.records.iter().enumerate().skip(1) {
-            if rec.last_used_tick < min_tick {
-                min_tick = rec.last_used_tick;
-                lru_idx = i;
-            }
-        }
-        let rec = self.records.remove(lru_idx);
-        self.total_bytes = self.total_bytes.saturating_sub(rec.snapshot.estimated_bytes);
+        let lru_idx = self.head?;
+        let snap = self.unlink_and_take(lru_idx)?;
+        self.index.remove(&snap.entry_id);
+        self.total_bytes = self.total_bytes.saturating_sub(snap.estimated_bytes);
         self.stats.evictions += 1;
-        Some(rec.snapshot)
+        Some(snap)
     }
 
     /// Evicts LRU snapshots under memory pressure until `total_bytes <= target_bytes`.
@@ -1043,14 +1878,18 @@ impl BfCache {
     }
 
     pub fn clear(&mut self) {
-        self.records.clear();
+        self.slots.clear();
+        self.free_slots.clear();
+        self.index.clear();
+        self.head = None;
+        self.tail = None;
         self.total_bytes = 0;
     }
     pub fn len(&self) -> usize {
-        self.records.len()
+        self.index.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.index.is_empty()
     }
     pub fn total_bytes(&self) -> usize {
         self.total_bytes
@@ -1060,6 +1899,88 @@ impl BfCache {
     }
     pub fn stats(&self) -> BfCacheStats {
         self.stats
+    }
+
+    fn push_back_node(&mut self, snapshot: BfCacheSnapshot) -> usize {
+        let prev_tail = self.tail;
+        let node = BfCacheNode { snapshot, prev: prev_tail, next: None };
+        let idx = if let Some(free) = self.free_slots.pop() {
+            self.slots[free] = Some(node);
+            free
+        } else {
+            let i = self.slots.len();
+            self.slots.push(Some(node));
+            i
+        };
+        if let Some(t) = prev_tail {
+            if let Some(tail_node) = self.slots.get_mut(t).and_then(|s| s.as_mut()) {
+                tail_node.next = Some(idx);
+            }
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+        idx
+    }
+
+    fn unlink_and_take(&mut self, idx: usize) -> Option<BfCacheSnapshot> {
+        let node = self.slots.get_mut(idx)?.take()?;
+        match node.prev {
+            Some(p) => {
+                if let Some(pn) = self.slots.get_mut(p).and_then(|s| s.as_mut()) {
+                    pn.next = node.next;
+                }
+            }
+            None => self.head = node.next,
+        }
+        match node.next {
+            Some(n) => {
+                if let Some(nn) = self.slots.get_mut(n).and_then(|s| s.as_mut()) {
+                    nn.prev = node.prev;
+                }
+            }
+            None => self.tail = node.prev,
+        }
+        self.free_slots.push(idx);
+        Some(node.snapshot)
+    }
+
+    fn move_to_tail(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        let Some((prev, next)) = self.slots.get(idx).and_then(|s| s.as_ref()).map(|n| (n.prev, n.next)) else {
+            return;
+        };
+        match prev {
+            Some(p) => {
+                if let Some(pn) = self.slots.get_mut(p).and_then(|s| s.as_mut()) {
+                    pn.next = next;
+                }
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => {
+                if let Some(nn) = self.slots.get_mut(n).and_then(|s| s.as_mut()) {
+                    nn.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
+        let old_tail = self.tail;
+        if let Some(t) = old_tail {
+            if let Some(tn) = self.slots.get_mut(t).and_then(|s| s.as_mut()) {
+                tn.next = Some(idx);
+            }
+        } else {
+            self.head = Some(idx);
+        }
+        if let Some(node) = self.slots.get_mut(idx).and_then(|s| s.as_mut()) {
+            node.prev = old_tail;
+            node.next = None;
+        }
+        self.tail = Some(idx);
     }
 }
 
@@ -1299,20 +2220,36 @@ impl NavigationController {
     where
         F: FnOnce(&mut NavigateEvent),
     {
-        let current = self.history.current().clone();
-        let target = current.parsed_url.resolve(url)?;
-        let target_url = target.serialize();
+        let (target, target_url, nav_type, can_intercept, hash_change, current_origin, old_hash_info) = {
+            let current = self.history.current();
+            let target = current.parsed_url.resolve(url)?;
+            let target_url = target.serialize();
 
-        let nav_type = match options.history {
-            HistoryBehavior::Push => NavigationType::Push,
-            HistoryBehavior::Replace => NavigationType::Replace,
-            HistoryBehavior::Auto => {
-                if target_url == current.url { NavigationType::Replace } else { NavigationType::Push }
-            }
+            let nav_type = match options.history {
+                HistoryBehavior::Push => NavigationType::Push,
+                HistoryBehavior::Replace => NavigationType::Replace,
+                HistoryBehavior::Auto => {
+                    if target_url == current.url { NavigationType::Replace } else { NavigationType::Push }
+                }
+            };
+
+            let can_intercept = current.parsed_url.origin.is_same_origin(&target.origin);
+            let hash_change = current.parsed_url.is_hash_only_change(&target);
+            let old_hash_info = if hash_change {
+                Some((current.url.clone(), current.parsed_url.hash_string()))
+            } else {
+                None
+            };
+            (
+                target,
+                target_url,
+                nav_type,
+                can_intercept,
+                hash_change,
+                current.parsed_url.origin.clone(),
+                old_hash_info,
+            )
         };
-
-        let can_intercept = current.parsed_url.origin.is_same_origin(&target.origin);
-        let hash_change = current.parsed_url.is_hash_only_change(&target);
 
         let mut event = NavigateEvent {
             navigation_type: nav_type,
@@ -1329,7 +2266,7 @@ impl NavigationController {
             hash_change,
             cancelable: true,
             info: options.info,
-            current_origin: current.parsed_url.origin.clone(),
+            current_origin,
             target_origin: target.origin.clone(),
             intercepted: false,
             default_prevented: false,
@@ -1343,14 +2280,16 @@ impl NavigationController {
 
         if event.is_intercepted() || hash_change {
             let entry = match nav_type {
-                NavigationType::Replace => self.history.replace_state(options.state, Some(&target_url))?.clone(),
-                _ => self.history.push_state(options.state, Some(&target_url))?.clone(),
+                NavigationType::Replace => {
+                    self.history.replace_state_parsed(options.state, target, target_url)?.clone()
+                }
+                _ => self.history.push_state_parsed(options.state, target, target_url)?.clone(),
             };
-            let hashchange = if hash_change {
+            let hashchange = if let Some((old_url, old_hash)) = old_hash_info {
                 let ev = HashChangeEvent {
-                    old_url: current.url,
+                    old_url,
                     new_url: entry.url.clone(),
-                    old_hash: current.parsed_url.hash_string(),
+                    old_hash,
                     new_hash: entry.parsed_url.hash_string(),
                 };
                 self.history.enqueue_hashchange(ev.clone());
@@ -1367,8 +2306,10 @@ impl NavigationController {
             })
         } else {
             let entry = match nav_type {
-                NavigationType::Replace => self.history.replace_document(&target_url, options.state)?.clone(),
-                _ => self.history.push_document(&target_url, options.state)?.clone(),
+                NavigationType::Replace => {
+                    self.history.replace_document_parsed(target, target_url, options.state).clone()
+                }
+                _ => self.history.push_document_parsed(target, target_url, options.state).clone(),
             };
             Ok(NavigationOutcome::FullDocumentNavigation {
                 entry,
@@ -1389,14 +2330,23 @@ impl NavigationController {
     where
         F: FnOnce(&mut NavigateEvent),
     {
-        let current = self.history.current().clone();
+        let (url, key, id, index, origin) = {
+            let current = self.history.current();
+            (
+                current.url.clone(),
+                current.key,
+                current.id,
+                current.index,
+                current.parsed_url.origin.clone(),
+            )
+        };
         let mut event = NavigateEvent {
             navigation_type: NavigationType::Reload,
             destination: NavigationDestination {
-                url: current.url.clone(),
-                key: Some(current.key),
-                id: Some(current.id),
-                index: Some(current.index),
+                url: url.clone(),
+                key: Some(key),
+                id: Some(id),
+                index: Some(index),
                 state: options.state.clone(),
                 same_document: false,
             },
@@ -1405,8 +2355,8 @@ impl NavigationController {
             hash_change: false,
             cancelable: true,
             info: options.info,
-            current_origin: current.parsed_url.origin.clone(),
-            target_origin: current.parsed_url.origin.clone(),
+            current_origin: origin.clone(),
+            target_origin: origin,
             intercepted: false,
             default_prevented: false,
             intercept_options: None,
@@ -1417,8 +2367,9 @@ impl NavigationController {
             return Ok(NavigationOutcome::Cancelled);
         }
 
+        let parsed = self.history.current().parsed_url.clone();
         if event.is_intercepted() {
-            let entry = self.history.replace_state(options.state, Some(&current.url))?.clone();
+            let entry = self.history.replace_state_parsed(options.state, parsed, url)?.clone();
             Ok(NavigationOutcome::SoftNavigation {
                 entry,
                 navigation_type: NavigationType::Reload,
@@ -1427,7 +2378,7 @@ impl NavigationController {
                 hashchange: None,
             })
         } else {
-            let entry = self.history.replace_document(&current.url, options.state)?.clone();
+            let entry = self.history.replace_document_parsed(parsed, url, options.state).clone();
             Ok(NavigationOutcome::FullDocumentNavigation {
                 entry,
                 navigation_type: NavigationType::Reload,
@@ -1476,36 +2427,39 @@ impl NavigationController {
     where
         F: FnOnce(&mut NavigateEvent),
     {
-        if delta == 0 || !self.history.can_go(delta) {
+        if delta == 0 {
             return Ok(None);
         }
-        let target_idx = ((self.history.current_index() as isize) + delta) as usize;
-        let current = self.history.current().clone();
-        let target = self.history.entries()[target_idx].clone();
-        let same_document = current.document_id == target.document_id;
-        let can_intercept = current.parsed_url.origin.is_same_origin(&target.parsed_url.origin);
-        let hash_change = same_document && current.parsed_url.is_hash_only_change(&target.parsed_url);
-
-        let mut event = NavigateEvent {
-            navigation_type: NavigationType::Traverse,
-            destination: NavigationDestination {
-                url: target.url.clone(),
-                key: Some(target.key),
-                id: Some(target.id),
-                index: Some(target.index),
-                state: target.state.clone(),
-                same_document,
-            },
-            can_intercept,
-            user_initiated: false,
-            hash_change,
-            cancelable: true,
-            info: None,
-            current_origin: current.parsed_url.origin.clone(),
-            target_origin: target.parsed_url.origin.clone(),
-            intercepted: false,
-            default_prevented: false,
-            intercept_options: None,
+        let Some(target_idx) = self.history.compute_target_index(delta) else {
+            return Ok(None);
+        };
+        let mut event = {
+            let current = self.history.current();
+            let target = &self.history.entries()[target_idx];
+            let same_document = current.document_id == target.document_id;
+            let can_intercept = current.parsed_url.origin.is_same_origin(&target.parsed_url.origin);
+            let hash_change = same_document && current.parsed_url.is_hash_only_change(&target.parsed_url);
+            NavigateEvent {
+                navigation_type: NavigationType::Traverse,
+                destination: NavigationDestination {
+                    url: target.url.clone(),
+                    key: Some(target.key),
+                    id: Some(target.id),
+                    index: Some(target.index),
+                    state: target.state.clone(),
+                    same_document,
+                },
+                can_intercept,
+                user_initiated: false,
+                hash_change,
+                cancelable: true,
+                info: None,
+                current_origin: current.parsed_url.origin.clone(),
+                target_origin: target.parsed_url.origin.clone(),
+                intercepted: false,
+                default_prevented: false,
+                intercept_options: None,
+            }
         };
 
         on_navigate(&mut event);
