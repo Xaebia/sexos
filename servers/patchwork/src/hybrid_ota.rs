@@ -14,16 +14,18 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use sex_crypt::hybrid::{
     blake3_hash, sha384, HybridError, HybridSignKey, HybridSignature, HybridVerifyKey,
-    RootSignKey, RootSignature, RootVerifyKey,
+    RootSignKey, RootSignature, RootVerifyKey, HYBRID_VK_LEN,
 };
+use sha2::{Digest as _, Sha384};
 
 use crate::ota_delta_server::OtaChannel;
+use crate::str_map::{constant_time_eq_32, constant_time_eq_48, FlatStrMap, FlatStrSet};
 
 pub const HYBRID_ROOT_DELEGATION_DOMAIN: &[u8] = b"patchwork.ota.root_delegation.v2";
 pub const HYBRID_MANIFEST_SIG_DOMAIN: &[u8] = b"patchwork.ota.manifest.v2";
@@ -71,17 +73,63 @@ impl RootDelegation {
         not_after_epoch: u64,
         release_vk: &HybridVerifyKey,
     ) -> Vec<u8> {
-        let vk_bytes = release_vk.to_bytes();
-        let mut out = Vec::with_capacity(32 + key_id.len() + vk_bytes.len());
+        let mut vk_bytes = [0u8; HYBRID_VK_LEN];
+        release_vk.write_bytes(&mut vk_bytes);
+        let mut out = Vec::with_capacity(34 + key_id.len() + HYBRID_VK_LEN);
         out.extend_from_slice(b"SXOTA\x02DEL");
         out.extend_from_slice(&(key_id.len() as u32).to_be_bytes());
         out.extend_from_slice(key_id.as_bytes());
         out.push(channel.tag_byte());
         out.extend_from_slice(&not_before_epoch.to_be_bytes());
         out.extend_from_slice(&not_after_epoch.to_be_bytes());
-        out.extend_from_slice(&(vk_bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(HYBRID_VK_LEN as u32).to_be_bytes());
         out.extend_from_slice(&vk_bytes);
         out
+    }
+
+    fn with_canonical_payload<R>(
+        key_id: &str,
+        channel: OtaChannel,
+        not_before_epoch: u64,
+        not_after_epoch: u64,
+        release_vk: &HybridVerifyKey,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> R {
+        const FIXED_HDR: usize = 9 + 4 + 1 + 8 + 8 + 4;
+        const STACK_CAP: usize = FIXED_HDR + 158 + HYBRID_VK_LEN;
+        let total = FIXED_HDR.saturating_add(key_id.len()).saturating_add(HYBRID_VK_LEN);
+        if total <= STACK_CAP {
+            let mut buf = [0u8; STACK_CAP];
+            let mut pos = 0usize;
+            buf[pos..pos + 9].copy_from_slice(b"SXOTA\x02DEL");
+            pos += 9;
+            buf[pos..pos + 4].copy_from_slice(&(key_id.len() as u32).to_be_bytes());
+            pos += 4;
+            buf[pos..pos + key_id.len()].copy_from_slice(key_id.as_bytes());
+            pos += key_id.len();
+            buf[pos] = channel.tag_byte();
+            pos += 1;
+            buf[pos..pos + 8].copy_from_slice(&not_before_epoch.to_be_bytes());
+            pos += 8;
+            buf[pos..pos + 8].copy_from_slice(&not_after_epoch.to_be_bytes());
+            pos += 8;
+            buf[pos..pos + 4].copy_from_slice(&(HYBRID_VK_LEN as u32).to_be_bytes());
+            pos += 4;
+            let vk_slot: &mut [u8; HYBRID_VK_LEN] =
+                (&mut buf[pos..pos + HYBRID_VK_LEN]).try_into().unwrap();
+            release_vk.write_bytes(vk_slot);
+            pos += HYBRID_VK_LEN;
+            f(&buf[..pos])
+        } else {
+            let payload = Self::canonical_payload(
+                key_id,
+                channel,
+                not_before_epoch,
+                not_after_epoch,
+                release_vk,
+            );
+            f(&payload)
+        }
     }
 
     pub fn issue(
@@ -93,14 +141,14 @@ impl RootDelegation {
         release_vk: HybridVerifyKey,
     ) -> Result<Self, HybridOtaError> {
         let key_id = key_id.into();
-        let payload = Self::canonical_payload(
+        let root_signature = Self::with_canonical_payload(
             &key_id,
             channel,
             not_before_epoch,
             not_after_epoch,
             &release_vk,
-        );
-        let root_signature = root_sk.sign(HYBRID_ROOT_DELEGATION_DOMAIN, &payload)?;
+            |payload| root_sk.sign(HYBRID_ROOT_DELEGATION_DOMAIN, payload),
+        )?;
         Ok(Self {
             key_id,
             channel,
@@ -112,16 +160,18 @@ impl RootDelegation {
     }
 
     pub fn verify(&self, pinned_root: &RootVerifyKey) -> Result<(), HybridOtaError> {
-        let payload = Self::canonical_payload(
+        Self::with_canonical_payload(
             &self.key_id,
             self.channel,
             self.not_before_epoch,
             self.not_after_epoch,
             &self.release_vk,
-        );
-        pinned_root
-            .verify(HYBRID_ROOT_DELEGATION_DOMAIN, &payload, &self.root_signature)
-            .map_err(|_| HybridOtaError::InvalidRootSignature)
+            |payload| {
+                pinned_root
+                    .verify(HYBRID_ROOT_DELEGATION_DOMAIN, payload, &self.root_signature)
+                    .map_err(|_| HybridOtaError::InvalidRootSignature)
+            },
+        )
     }
 }
 
@@ -165,7 +215,7 @@ impl HybridOtaManifest {
 
     /// Canonical length-prefixed unsigned manifest bytes.
     pub fn canonical_body(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(128 + self.release_id.len());
+        let mut out = Vec::with_capacity(109 + self.release_id.len());
         out.extend_from_slice(b"SXOTA\x02MF");
         out.push(self.channel.tag_byte());
         out.extend_from_slice(&(self.release_id.len() as u32).to_be_bytes());
@@ -177,9 +227,55 @@ impl HybridOtaManifest {
         out
     }
 
-    /// `SHA-384` digest of the canonical manifest body.
+    fn with_canonical_body<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        const FIXED_LEN: usize = 8 + 1 + 4 + 8 + 8 + 48 + 32;
+        const STACK_CAP: usize = 256;
+        let total = FIXED_LEN.saturating_add(self.release_id.len());
+        if total <= STACK_CAP {
+            let mut buf = [0u8; STACK_CAP];
+            let mut pos = 0usize;
+            buf[pos..pos + 8].copy_from_slice(b"SXOTA\x02MF");
+            pos += 8;
+            buf[pos] = self.channel.tag_byte();
+            pos += 1;
+            buf[pos..pos + 4].copy_from_slice(&(self.release_id.len() as u32).to_be_bytes());
+            pos += 4;
+            let id = self.release_id.as_bytes();
+            buf[pos..pos + id.len()].copy_from_slice(id);
+            pos += id.len();
+            buf[pos..pos + 8].copy_from_slice(&self.security_epoch.to_be_bytes());
+            pos += 8;
+            buf[pos..pos + 8].copy_from_slice(&self.target_image_bytes.to_be_bytes());
+            pos += 8;
+            buf[pos..pos + 48].copy_from_slice(&self.target_image_sha384);
+            pos += 48;
+            buf[pos..pos + 32].copy_from_slice(&self.target_image_blake3);
+            pos += 32;
+            f(&buf[..pos])
+        } else {
+            let body = self.canonical_body();
+            f(&body)
+        }
+    }
+
+    /// `SHA-384` digest of the canonical manifest body (zero-allocation streaming).
     pub fn manifest_sha384(&self) -> [u8; 48] {
-        sha384(&self.canonical_body())
+        let mut hdr = [0u8; 13];
+        hdr[0..8].copy_from_slice(b"SXOTA\x02MF");
+        hdr[8] = self.channel.tag_byte();
+        hdr[9..13].copy_from_slice(&(self.release_id.len() as u32).to_be_bytes());
+
+        let mut tail = [0u8; 96];
+        tail[0..8].copy_from_slice(&self.security_epoch.to_be_bytes());
+        tail[8..16].copy_from_slice(&self.target_image_bytes.to_be_bytes());
+        tail[16..64].copy_from_slice(&self.target_image_sha384);
+        tail[64..96].copy_from_slice(&self.target_image_blake3);
+
+        let mut hasher = Sha384::new();
+        hasher.update(hdr);
+        hasher.update(self.release_id.as_bytes());
+        hasher.update(tail);
+        hasher.finalize().into()
     }
 
     /// Sign the manifest with a delegated `Ed25519 + ML-DSA-87` release key.
@@ -188,8 +284,9 @@ impl HybridOtaManifest {
         key_id: impl Into<String>,
         release_sk: &HybridSignKey,
     ) -> Result<(), HybridOtaError> {
-        let body = self.canonical_body();
-        let signature = release_sk.sign(HYBRID_MANIFEST_SIG_DOMAIN, &body)?;
+        let signature = self.with_canonical_body(|body| {
+            release_sk.sign(HYBRID_MANIFEST_SIG_DOMAIN, body)
+        })?;
         self.signatures.push(ManifestSignatureEntry {
             key_id: key_id.into(),
             signature,
@@ -205,8 +302,8 @@ pub struct HybridOtaVerifier {
     channel: OtaChannel,
     threshold: usize,
     latched_epoch: u64,
-    delegations: BTreeMap<String, RootDelegation>,
-    revoked_keys: BTreeSet<String>,
+    delegations: FlatStrMap<RootDelegation>,
+    revoked_keys: FlatStrSet,
 }
 
 impl HybridOtaVerifier {
@@ -216,13 +313,15 @@ impl HybridOtaVerifier {
         threshold: usize,
         initial_epoch: u64,
     ) -> Self {
+        let root_bytes = pinned_root.to_bytes();
+        let seed = u64::from_le_bytes(root_bytes[..8].try_into().unwrap()) ^ 0x517C_C1B7_2722_0A95;
         Self {
             pinned_root,
             channel,
             threshold: threshold.max(1),
             latched_epoch: initial_epoch,
-            delegations: BTreeMap::new(),
-            revoked_keys: BTreeSet::new(),
+            delegations: FlatStrMap::with_seed(seed),
+            revoked_keys: FlatStrSet::with_seed(seed ^ 0x9E37_79B9_7F4A_7C15),
         }
     }
 
@@ -253,50 +352,70 @@ impl HybridOtaVerifier {
         if manifest.security_epoch <= self.latched_epoch {
             return Err(HybridOtaError::RollbackRejected);
         }
-
-        let body = manifest.canonical_body();
-        let mut seen = BTreeSet::new();
-        let mut valid_signers = 0usize;
-
-        for entry in &manifest.signatures {
-            if !seen.insert(entry.key_id.as_str()) {
-                return Err(HybridOtaError::DuplicateSigner);
-            }
-            if self.revoked_keys.contains(&entry.key_id) {
-                return Err(HybridOtaError::RevokedReleaseKey);
-            }
-            let del = self
-                .delegations
-                .get(&entry.key_id)
-                .ok_or(HybridOtaError::UnknownReleaseKey)?;
-            if manifest.security_epoch < del.not_before_epoch
-                || manifest.security_epoch > del.not_after_epoch
-            {
-                return Err(HybridOtaError::DelegationEpochExpired);
-            }
-            del.release_vk
-                .verify(HYBRID_MANIFEST_SIG_DOMAIN, &body, &entry.signature)
-                .map_err(|_| HybridOtaError::InvalidManifestSignature)?;
-            valid_signers += 1;
-        }
-
-        if valid_signers < self.threshold {
+        if manifest.signatures.is_empty() {
             return Err(HybridOtaError::ThresholdNotMet);
         }
-        Ok(())
+
+        manifest.with_canonical_body(|body| {
+            let mut large_seen = if manifest.signatures.len() > 16 {
+                Some(BTreeSet::<&str>::new())
+            } else {
+                None
+            };
+            let mut valid_signers = 0usize;
+
+            for (idx, entry) in manifest.signatures.iter().enumerate() {
+                let is_dup = match large_seen.as_mut() {
+                    Some(set) => !set.insert(entry.key_id.as_str()),
+                    None => manifest.signatures[..idx]
+                        .iter()
+                        .any(|prev| prev.key_id == entry.key_id),
+                };
+                if is_dup {
+                    return Err(HybridOtaError::DuplicateSigner);
+                }
+                if self.revoked_keys.contains(&entry.key_id) {
+                    return Err(HybridOtaError::RevokedReleaseKey);
+                }
+                let del = self
+                    .delegations
+                    .get(&entry.key_id)
+                    .ok_or(HybridOtaError::UnknownReleaseKey)?;
+                if manifest.security_epoch < del.not_before_epoch
+                    || manifest.security_epoch > del.not_after_epoch
+                {
+                    return Err(HybridOtaError::DelegationEpochExpired);
+                }
+                del.release_vk
+                    .verify(HYBRID_MANIFEST_SIG_DOMAIN, body, &entry.signature)
+                    .map_err(|_| HybridOtaError::InvalidManifestSignature)?;
+                valid_signers += 1;
+            }
+
+            if valid_signers < self.threshold {
+                return Err(HybridOtaError::ThresholdNotMet);
+            }
+            Ok(())
+        })
     }
 
-    /// Verify both the manifest and the reconstructed standby image (`SHA-384` + `BLAKE3`).
+    /// Verify both the manifest and the reconstructed standby image (`BLAKE3` + `SHA-384`).
     pub fn verify_manifest_and_image(
         &self,
         manifest: &HybridOtaManifest,
         reconstructed_image: &[u8],
     ) -> Result<(), HybridOtaError> {
         self.verify_manifest(manifest)?;
-        if reconstructed_image.len() as u64 != manifest.target_image_bytes
-            || sha384(reconstructed_image) != manifest.target_image_sha384
-            || blake3_hash(reconstructed_image) != manifest.target_image_blake3
-        {
+        if reconstructed_image.len() as u64 != manifest.target_image_bytes {
+            return Err(HybridOtaError::ImageDigestMismatch);
+        }
+        // Check fast BLAKE3 first (constant-time), then CNSA 2.0 SHA-384 (constant-time).
+        let actual_blake3 = blake3_hash(reconstructed_image);
+        if !constant_time_eq_32(&actual_blake3, &manifest.target_image_blake3) {
+            return Err(HybridOtaError::ImageDigestMismatch);
+        }
+        let actual_sha384 = sha384(reconstructed_image);
+        if !constant_time_eq_48(&actual_sha384, &manifest.target_image_sha384) {
             return Err(HybridOtaError::ImageDigestMismatch);
         }
         Ok(())

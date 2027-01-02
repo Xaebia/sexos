@@ -8,3 +8,4 @@ extern crate alloc;
 
 pub mod hybrid_ota;
 pub mod ota_delta_server;
+pub(crate) mod str_map;
