@@ -111,11 +111,13 @@ pub struct Pin {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Mapping {
-    caller: u32,
+struct MapNode {
     start: u64,
     end: u64,
     object: u64,
+    caller: u32,
+    left: u16,
+    right: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,11 +143,13 @@ const EMPTY_PIN: Pin = Pin {
     address: 0,
 };
 
-const EMPTY_MAPPING: Mapping = Mapping {
-    caller: 0,
+const EMPTY_MAP_NODE: MapNode = MapNode {
     start: 0,
     end: 0,
     object: 0,
+    caller: 0,
+    left: 0,
+    right: 0,
 };
 
 const EMPTY_SPARSE: SparseRange = SparseRange {
@@ -154,21 +158,25 @@ const EMPTY_SPARSE: SparseRange = SparseRange {
     end: 0,
 };
 
+const RB_RED: u16 = 0x8000;
+const RB_PARENT_MASK: u16 = 0x7fff;
+
+const _: () = assert!(MAX_MAPPINGS < RB_PARENT_MASK as usize);
+
 #[inline]
 fn pin_bucket(object: u64) -> usize {
     (object.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize & PIN_HASH_MASK
 }
 
 struct MappedRunCursor<'a> {
-    mappings: &'a [Mapping],
-    idx: usize,
+    table: &'a PinTable,
+    cur: u16,
 }
 
 impl<'a> MappedRunCursor<'a> {
     #[inline]
-    fn new(mappings: &'a [Mapping], va: u64) -> Self {
-        let idx = mappings.partition_point(|m| m.end <= va);
-        Self { mappings, idx }
+    fn new(table: &'a PinTable, va: u64) -> Self {
+        Self { table, cur: table.rb_first_end_gt(va) }
     }
 
     #[inline]
@@ -176,26 +184,47 @@ impl<'a> MappedRunCursor<'a> {
         if va >= end {
             return None;
         }
-        while self.idx < self.mappings.len() && self.mappings[self.idx].end <= va {
-            self.idx += 1;
+        while self.cur != 0 && self.table.map_node(self.cur).end <= va {
+            self.cur = self.table.rb_next(self.cur);
         }
-        if self.idx >= self.mappings.len() {
+        if self.cur == 0 {
             return Some((va, end, false));
         }
-        let m = self.mappings[self.idx];
+        let m = self.table.map_node(self.cur);
         if m.start <= va {
             let mut run_end = m.end;
-            while run_end < end
-                && self.idx + 1 < self.mappings.len()
-                && self.mappings[self.idx + 1].start == run_end
-            {
-                self.idx += 1;
-                run_end = self.mappings[self.idx].end;
+            while run_end < end {
+                let next = self.table.rb_next(self.cur);
+                if next == 0 || self.table.map_node(next).start != run_end {
+                    break;
+                }
+                self.cur = next;
+                run_end = self.table.map_node(next).end;
             }
             Some((va, run_end.min(end), true))
         } else {
             Some((va, m.start.min(end), false))
         }
+    }
+}
+
+struct MappedRanges<'a> {
+    table: &'a PinTable,
+    cur: u16,
+}
+
+impl<'a> Iterator for MappedRanges<'a> {
+    type Item = (u64, u64);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cur == 0 {
+            return None;
+        }
+        let m = self.table.map_node(self.cur);
+        let pair = (m.start, m.end);
+        self.cur = self.table.rb_next(self.cur);
+        Some(pair)
     }
 }
 
@@ -243,9 +272,12 @@ impl<'a> SparseRunCursor<'a> {
 pub struct PinTable {
     /// Dense prefix `pins[..pin_len]` of active pins; indexed by `pin_hash`.
     pins: [Pin; MAX_PINS],
-    /// Dense prefix `mappings[..mapping_len]`, strictly sorted by VA with
-    /// disjoint non-empty `[start, end)` intervals.
-    mappings: [Mapping; MAX_MAPPINGS],
+    /// Intrusive Red-Black tree pool of disjoint non-empty `[start, end)` mappings.
+    /// Node IDs are 1-based (`0` = NIL).
+    map_nodes: [MapNode; MAX_MAPPINGS],
+    /// Packed `(is_red << 15) | parent_id` per mapping node; kept out of `MapNode`
+    /// so lookups and in-order scans stay at 32 bytes/node.
+    map_parent_color: [u16; MAX_MAPPINGS],
     /// Dense prefix `sparse[..sparse_len]`, sorted by `start`.
     sparse: [SparseRange; MAX_SPARSE],
     /// Open-addressed hash index (`slot_idx + 1`, `0` = empty) for O(1) pin
@@ -255,15 +287,22 @@ pub struct PinTable {
     mapping_len: usize,
     sparse_len: usize,
     next_object: u64,
-    /// Where [`PinTable::covers`] found its last answer; push buffers share a few objects.
-    last_hit: usize,
+    /// 1-based node ID where [`PinTable::covers`] or [`PinTable::record_bind`] last hit (`0` = none).
+    last_hit: u16,
+    /// 1-based root of the mapping Red-Black tree (`0` = empty).
+    map_root: u16,
+    /// 1-based head of the intrusive free list (chained via `MapNode::left`, `0` = empty).
+    map_free: u16,
+    /// High-water mark of never-allocated slots in `map_nodes` (`0..=MAX_MAPPINGS`).
+    map_bump: u16,
 }
 
 impl PinTable {
     pub const fn new() -> Self {
         Self {
             pins: [EMPTY_PIN; MAX_PINS],
-            mappings: [EMPTY_MAPPING; MAX_MAPPINGS],
+            map_nodes: [EMPTY_MAP_NODE; MAX_MAPPINGS],
+            map_parent_color: [0; MAX_MAPPINGS],
             sparse: [EMPTY_SPARSE; MAX_SPARSE],
             pin_hash: [0; PIN_HASH_SLOTS],
             pin_len: 0,
@@ -271,6 +310,9 @@ impl PinTable {
             sparse_len: 0,
             next_object: 1,
             last_hit: 0,
+            map_root: 0,
+            map_free: 0,
+            map_bump: 0,
         }
     }
 
@@ -407,6 +449,403 @@ impl PinTable {
             || (!pin.is_vram && pin.address != 0 && pin.address.checked_add(offset) == Some(va))
     }
 
+    #[inline]
+    fn map_node(&self, id: u16) -> &MapNode {
+        &self.map_nodes[(id - 1) as usize]
+    }
+
+    #[inline]
+    fn map_node_mut(&mut self, id: u16) -> &mut MapNode {
+        &mut self.map_nodes[(id - 1) as usize]
+    }
+
+    #[inline]
+    fn rb_parent(&self, id: u16) -> u16 {
+        if id == 0 {
+            0
+        } else {
+            self.map_parent_color[(id - 1) as usize] & RB_PARENT_MASK
+        }
+    }
+
+    #[inline]
+    fn rb_is_red(&self, id: u16) -> bool {
+        id != 0 && (self.map_parent_color[(id - 1) as usize] & RB_RED) != 0
+    }
+
+    #[inline]
+    fn rb_set_parent(&mut self, id: u16, parent: u16) {
+        let slot = &mut self.map_parent_color[(id - 1) as usize];
+        *slot = (*slot & RB_RED) | parent;
+    }
+
+    #[inline]
+    fn rb_set_color(&mut self, id: u16, red: bool) {
+        if id != 0 {
+            let slot = &mut self.map_parent_color[(id - 1) as usize];
+            *slot = (*slot & RB_PARENT_MASK) | if red { RB_RED } else { 0 };
+        }
+    }
+
+    #[inline]
+    fn rb_set_parent_color(&mut self, id: u16, parent: u16, red: bool) {
+        self.map_parent_color[(id - 1) as usize] = parent | if red { RB_RED } else { 0 };
+    }
+
+    #[inline]
+    fn alloc_map_node(&mut self, caller: u32, start: u64, end: u64, object: u64) -> u16 {
+        let id = if self.map_free != 0 {
+            let id = self.map_free;
+            self.map_free = self.map_node(id).left;
+            id
+        } else {
+            self.map_bump += 1;
+            self.map_bump
+        };
+        let slot = &mut self.map_nodes[(id - 1) as usize];
+        slot.start = start;
+        slot.end = end;
+        slot.object = object;
+        slot.caller = caller;
+        slot.left = 0;
+        slot.right = 0;
+        self.map_parent_color[(id - 1) as usize] = RB_RED;
+        self.mapping_len += 1;
+        id
+    }
+
+    #[inline]
+    fn free_map_node(&mut self, id: u16) {
+        if self.last_hit == id {
+            self.last_hit = 0;
+        }
+        let slot = &mut self.map_nodes[(id - 1) as usize];
+        slot.left = self.map_free;
+        slot.right = 0;
+        self.map_parent_color[(id - 1) as usize] = 0;
+        self.map_free = id;
+        self.mapping_len -= 1;
+    }
+
+    #[inline]
+    fn rb_min(&self, mut id: u16) -> u16 {
+        if id == 0 {
+            return 0;
+        }
+        loop {
+            let left = self.map_node(id).left;
+            if left == 0 {
+                return id;
+            }
+            id = left;
+        }
+    }
+
+    #[inline]
+    fn rb_max(&self, mut id: u16) -> u16 {
+        if id == 0 {
+            return 0;
+        }
+        loop {
+            let right = self.map_node(id).right;
+            if right == 0 {
+                return id;
+            }
+            id = right;
+        }
+    }
+
+    #[inline]
+    fn rb_next(&self, mut id: u16) -> u16 {
+        let right = self.map_node(id).right;
+        if right != 0 {
+            return self.rb_min(right);
+        }
+        let mut parent = self.rb_parent(id);
+        while parent != 0 && id == self.map_node(parent).right {
+            id = parent;
+            parent = self.rb_parent(parent);
+        }
+        parent
+    }
+
+    #[inline]
+    fn rb_prev(&self, mut id: u16) -> u16 {
+        let left = self.map_node(id).left;
+        if left != 0 {
+            return self.rb_max(left);
+        }
+        let mut parent = self.rb_parent(id);
+        while parent != 0 && id == self.map_node(parent).left {
+            id = parent;
+            parent = self.rb_parent(parent);
+        }
+        parent
+    }
+
+    #[inline]
+    fn rb_first_end_gt(&self, va: u64) -> u16 {
+        let mut cur = self.map_root;
+        let mut best = 0u16;
+        while cur != 0 {
+            let n = self.map_node(cur);
+            if n.end > va {
+                best = cur;
+                cur = n.left;
+            } else {
+                cur = n.right;
+            }
+        }
+        best
+    }
+
+    fn rb_rotate_left(&mut self, x: u16) {
+        let y = self.map_node(x).right;
+        let y_left = self.map_node(y).left;
+        self.map_node_mut(x).right = y_left;
+        if y_left != 0 {
+            self.rb_set_parent(y_left, x);
+        }
+        let x_parent = self.rb_parent(x);
+        self.rb_set_parent(y, x_parent);
+        if x_parent == 0 {
+            self.map_root = y;
+        } else if x == self.map_node(x_parent).left {
+            self.map_node_mut(x_parent).left = y;
+        } else {
+            self.map_node_mut(x_parent).right = y;
+        }
+        self.map_node_mut(y).left = x;
+        self.rb_set_parent(x, y);
+    }
+
+    fn rb_rotate_right(&mut self, x: u16) {
+        let y = self.map_node(x).left;
+        let y_right = self.map_node(y).right;
+        self.map_node_mut(x).left = y_right;
+        if y_right != 0 {
+            self.rb_set_parent(y_right, x);
+        }
+        let x_parent = self.rb_parent(x);
+        self.rb_set_parent(y, x_parent);
+        if x_parent == 0 {
+            self.map_root = y;
+        } else if x == self.map_node(x_parent).right {
+            self.map_node_mut(x_parent).right = y;
+        } else {
+            self.map_node_mut(x_parent).left = y;
+        }
+        self.map_node_mut(y).right = x;
+        self.rb_set_parent(x, y);
+    }
+
+    #[inline]
+    fn rb_transplant(&mut self, u: u16, v: u16) {
+        let u_parent = self.rb_parent(u);
+        if u_parent == 0 {
+            self.map_root = v;
+        } else if u == self.map_node(u_parent).left {
+            self.map_node_mut(u_parent).left = v;
+        } else {
+            self.map_node_mut(u_parent).right = v;
+        }
+        if v != 0 {
+            self.rb_set_parent(v, u_parent);
+        }
+    }
+
+    fn rb_insert_node(&mut self, caller: u32, start: u64, end: u64, object: u64) -> u16 {
+        let z = self.alloc_map_node(caller, start, end, object);
+        let mut y = 0u16;
+        let mut x = self.map_root;
+        while x != 0 {
+            y = x;
+            let n = self.map_node(x);
+            if start < n.start {
+                x = n.left;
+            } else {
+                x = n.right;
+            }
+        }
+        self.rb_set_parent_color(z, y, true);
+        if y == 0 {
+            self.map_root = z;
+        } else if start < self.map_node(y).start {
+            self.map_node_mut(y).left = z;
+        } else {
+            self.map_node_mut(y).right = z;
+        }
+        self.rb_insert_fixup(z);
+        z
+    }
+
+    fn rb_insert_fixup(&mut self, mut z: u16) {
+        while {
+            let p = self.rb_parent(z);
+            self.rb_is_red(p)
+        } {
+            let p = self.rb_parent(z);
+            let gp = self.rb_parent(p);
+            if p == self.map_node(gp).left {
+                let uncle = self.map_node(gp).right;
+                if self.rb_is_red(uncle) {
+                    self.rb_set_color(p, false);
+                    self.rb_set_color(uncle, false);
+                    self.rb_set_color(gp, true);
+                    z = gp;
+                } else {
+                    let p = if z == self.map_node(p).right {
+                        z = p;
+                        self.rb_rotate_left(z);
+                        self.rb_parent(z)
+                    } else {
+                        p
+                    };
+                    self.rb_set_color(p, false);
+                    self.rb_set_color(gp, true);
+                    self.rb_rotate_right(gp);
+                }
+            } else {
+                let uncle = self.map_node(gp).left;
+                if self.rb_is_red(uncle) {
+                    self.rb_set_color(p, false);
+                    self.rb_set_color(uncle, false);
+                    self.rb_set_color(gp, true);
+                    z = gp;
+                } else {
+                    let p = if z == self.map_node(p).left {
+                        z = p;
+                        self.rb_rotate_right(z);
+                        self.rb_parent(z)
+                    } else {
+                        p
+                    };
+                    self.rb_set_color(p, false);
+                    self.rb_set_color(gp, true);
+                    self.rb_rotate_left(gp);
+                }
+            }
+        }
+        self.rb_set_color(self.map_root, false);
+    }
+
+    fn rb_delete_node(&mut self, z: u16) {
+        let mut y_orig_red = self.rb_is_red(z);
+        let z_left = self.map_node(z).left;
+        let z_right = self.map_node(z).right;
+        let (x, x_parent) = if z_left == 0 {
+            let p = self.rb_parent(z);
+            self.rb_transplant(z, z_right);
+            (z_right, p)
+        } else if z_right == 0 {
+            let p = self.rb_parent(z);
+            self.rb_transplant(z, z_left);
+            (z_left, p)
+        } else {
+            let y = self.rb_min(z_right);
+            y_orig_red = self.rb_is_red(y);
+            let x = self.map_node(y).right;
+            let x_parent = if self.rb_parent(y) == z {
+                y
+            } else {
+                let yp = self.rb_parent(y);
+                self.rb_transplant(y, x);
+                let zr = self.map_node(z).right;
+                self.map_node_mut(y).right = zr;
+                self.rb_set_parent(zr, y);
+                yp
+            };
+            self.rb_transplant(z, y);
+            let zl = self.map_node(z).left;
+            self.map_node_mut(y).left = zl;
+            self.rb_set_parent(zl, y);
+            self.rb_set_color(y, self.rb_is_red(z));
+            (x, x_parent)
+        };
+        self.free_map_node(z);
+        if !y_orig_red {
+            self.rb_delete_fixup(x, x_parent);
+        }
+    }
+
+    fn rb_delete_fixup(&mut self, mut x: u16, mut x_parent: u16) {
+        while x != self.map_root && !self.rb_is_red(x) {
+            if x_parent == 0 {
+                break;
+            }
+            if x == self.map_node(x_parent).left {
+                let mut w = self.map_node(x_parent).right;
+                if self.rb_is_red(w) {
+                    self.rb_set_color(w, false);
+                    self.rb_set_color(x_parent, true);
+                    self.rb_rotate_left(x_parent);
+                    w = self.map_node(x_parent).right;
+                }
+                if w == 0 {
+                    break;
+                }
+                let wl = self.map_node(w).left;
+                let wr = self.map_node(w).right;
+                if !self.rb_is_red(wl) && !self.rb_is_red(wr) {
+                    self.rb_set_color(w, true);
+                    x = x_parent;
+                    x_parent = self.rb_parent(x);
+                } else {
+                    if !self.rb_is_red(wr) {
+                        self.rb_set_color(wl, false);
+                        self.rb_set_color(w, true);
+                        self.rb_rotate_right(w);
+                        w = self.map_node(x_parent).right;
+                    }
+                    let p_red = self.rb_is_red(x_parent);
+                    self.rb_set_color(w, p_red);
+                    self.rb_set_color(x_parent, false);
+                    if w != 0 {
+                        let wr2 = self.map_node(w).right;
+                        self.rb_set_color(wr2, false);
+                    }
+                    self.rb_rotate_left(x_parent);
+                    x = self.map_root;
+                }
+            } else {
+                let mut w = self.map_node(x_parent).left;
+                if self.rb_is_red(w) {
+                    self.rb_set_color(w, false);
+                    self.rb_set_color(x_parent, true);
+                    self.rb_rotate_right(x_parent);
+                    w = self.map_node(x_parent).left;
+                }
+                if w == 0 {
+                    break;
+                }
+                let wl = self.map_node(w).left;
+                let wr = self.map_node(w).right;
+                if !self.rb_is_red(wr) && !self.rb_is_red(wl) {
+                    self.rb_set_color(w, true);
+                    x = x_parent;
+                    x_parent = self.rb_parent(x);
+                } else {
+                    if !self.rb_is_red(wl) {
+                        self.rb_set_color(wr, false);
+                        self.rb_set_color(w, true);
+                        self.rb_rotate_left(w);
+                        w = self.map_node(x_parent).left;
+                    }
+                    let p_red = self.rb_is_red(x_parent);
+                    self.rb_set_color(w, p_red);
+                    self.rb_set_color(x_parent, false);
+                    if w != 0 {
+                        let wl2 = self.map_node(w).left;
+                        self.rb_set_color(wl2, false);
+                    }
+                    self.rb_rotate_right(x_parent);
+                    x = self.map_root;
+                }
+            }
+        }
+        self.rb_set_color(x, false);
+    }
+
     /// Whether a frame may be put at `[va, va + bytes)`: Mesa's usable range, nothing bound
     /// or sparse there.
     pub fn free_for_frame(&self, va: u64, bytes: u64) -> Result<(), &'static str> {
@@ -414,9 +853,8 @@ impl PinTable {
             return Err("range");
         }
         let end = va + bytes;
-        let maps = &self.mappings[..self.mapping_len];
-        let idx = maps.partition_point(|m| m.end <= va);
-        if idx < maps.len() && maps[idx].start < end {
+        let hit = self.rb_first_end_gt(va);
+        if hit != 0 && self.map_node(hit).start < end {
             return Err("address_in_use");
         }
         for s in &self.sparse[..self.sparse_len] {
@@ -494,16 +932,15 @@ impl PinTable {
     /// True if `page` (4 KiB-aligned) is currently backed by a pinned object.
     #[inline]
     pub fn is_mapped(&self, page: u64) -> bool {
-        let maps = &self.mappings[..self.mapping_len];
-        let idx = maps.partition_point(|m| m.end <= page);
-        idx < maps.len() && maps[idx].start <= page
+        let hit = self.rb_first_end_gt(page);
+        hit != 0 && self.map_node(hit).start <= page
     }
 
     /// Return the maximal contiguous prefix `[va, run_end)` inside `[va, end)` that is
     /// uniformly mapped (`true`) or unmapped (`false`), or `None` if `va >= end`.
     #[inline]
     pub fn next_mapped_or_gap(&self, va: u64, end: u64) -> Option<(u64, u64, bool)> {
-        let mut cursor = MappedRunCursor::new(&self.mappings[..self.mapping_len], va);
+        let mut cursor = MappedRunCursor::new(self, va);
         cursor.next_run(va, end)
     }
 
@@ -517,7 +954,7 @@ impl PinTable {
 
     #[inline]
     fn mapped_run_cursor(&self, va: u64) -> MappedRunCursor<'_> {
-        MappedRunCursor::new(&self.mappings[..self.mapping_len], va)
+        MappedRunCursor::new(self, va)
     }
 
     #[inline]
@@ -531,38 +968,40 @@ impl PinTable {
         if va == end {
             return true;
         }
-        let maps = &self.mappings[..self.mapping_len];
-        if maps.is_empty() {
+        if self.map_root == 0 {
             return false;
         }
-        let mut idx = self.last_hit;
-        if !(idx < maps.len()
-            && maps[idx].caller == caller
-            && maps[idx].start <= va
-            && va < maps[idx].end)
-        {
-            idx = maps.partition_point(|m| m.end <= va);
-            if idx >= maps.len() {
+        let mut id = self.last_hit;
+        let mut at = if id != 0 && {
+            let m = self.map_node(id);
+            m.caller == caller && m.start <= va && va < m.end
+        } {
+            self.map_node(id).end
+        } else {
+            id = self.rb_first_end_gt(va);
+            if id == 0 {
                 return false;
             }
-            let hit = maps[idx];
-            if hit.caller != caller || hit.start > va {
+            let m = self.map_node(id);
+            if m.caller != caller || m.start > va {
                 return false;
             }
-            self.last_hit = idx;
-        }
-        let mut at = maps[idx].end;
+            let first_end = m.end;
+            self.last_hit = id;
+            first_end
+        };
         while at < end {
-            idx += 1;
-            if idx >= maps.len() {
+            id = self.rb_next(id);
+            if id == 0 {
                 return false;
             }
-            let next = maps[idx];
+            let next = self.map_node(id);
             if next.caller != caller || next.start != at {
                 return false;
             }
-            self.last_hit = idx;
-            at = next.end;
+            let next_end = next.end;
+            self.last_hit = id;
+            at = next_end;
         }
         true
     }
@@ -589,38 +1028,37 @@ impl PinTable {
     /// `only_caller`), splitting any mapping that strictly straddles `[va, end)`
     /// and decrementing affected pin counts.
     fn carve_mappings(&mut self, va: u64, end: u64, only_caller: Option<u32>) -> Result<(), ()> {
-        let len = self.mapping_len;
-        let lo = self.mappings[..len].partition_point(|m| m.end <= va);
-        let hi = lo + self.mappings[lo..len].partition_point(|m| m.start < end);
-        if lo == hi {
+        let mut cur = self.rb_first_end_gt(va);
+        if cur == 0 || self.map_node(cur).start >= end {
             return Ok(());
         }
 
         // Because mappings are disjoint, at most one entry can strictly straddle `[va, end)`,
-        // and if one does, it must be the unique entry in `lo..hi`.
-        if hi == lo + 1 && self.mappings[lo].start < va && self.mappings[lo].end > end {
-            let m = self.mappings[lo];
-            if only_caller.is_some_and(|c| m.caller != c) {
+        // and if one does, it must be the unique overlapping entry.
+        let first = *self.map_node(cur);
+        if first.start < va && first.end > end {
+            if only_caller.is_some_and(|c| first.caller != c) {
                 return Ok(());
             }
-            if len + 1 > MAX_MAPPINGS {
+            if self.mapping_len >= MAX_MAPPINGS {
                 return Err(());
             }
             let ov_pages = (end - va) / PAGE;
-            self.adjust_bound(m.object, -(ov_pages as i64));
-            self.mappings.copy_within(lo + 1..len, lo + 2);
-            self.mappings[lo] = Mapping { caller: m.caller, start: m.start, end: va, object: m.object };
-            self.mappings[lo + 1] = Mapping { caller: m.caller, start: end, end: m.end, object: m.object };
-            self.mapping_len = len + 1;
+            self.adjust_bound(first.object, -(ov_pages as i64));
+            // Shrinking `first.end` in place preserves BST order & disjointness.
+            self.map_node_mut(cur).end = va;
+            self.rb_insert_node(first.caller, end, first.end, first.object);
             return Ok(());
         }
 
-        let mut write = lo;
-        for read in lo..hi {
-            let m = self.mappings[read];
+        while cur != 0 {
+            let m = *self.map_node(cur);
+            if m.start >= end {
+                break;
+            }
+            let next = self.rb_next(cur);
             if only_caller.is_some_and(|c| m.caller != c) {
-                self.mappings[write] = m;
-                write += 1;
+                cur = next;
                 continue;
             }
             let ov_start = m.start.max(va);
@@ -628,113 +1066,224 @@ impl PinTable {
             let ov_pages = (ov_end - ov_start) / PAGE;
             self.adjust_bound(m.object, -(ov_pages as i64));
             if m.start < va {
-                self.mappings[write] = Mapping { caller: m.caller, start: m.start, end: va, object: m.object };
-                write += 1;
+                self.map_node_mut(cur).end = va;
             } else if m.end > end {
-                self.mappings[write] = Mapping { caller: m.caller, start: end, end: m.end, object: m.object };
-                write += 1;
+                self.map_node_mut(cur).start = end;
+            } else {
+                self.rb_delete_node(cur);
             }
-        }
-        if write != hi {
-            self.mappings.copy_within(hi..len, write);
-            self.mapping_len = len - (hi - write);
-            if self.last_hit >= self.mapping_len {
-                self.last_hit = 0;
-            }
+            cur = next;
         }
         Ok(())
     }
 
     /// Record a new binding `[va, va + bytes)` -> `object`.
     pub fn record_bind(&mut self, va: u64, bytes: u64, object: u64) -> Result<(), ()> {
-        let Some(pin) = self.get(object) else {
+        let Some((pin_idx, _)) = self.pin_find(object) else {
             return Err(());
         };
+        let caller = self.pins[pin_idx].caller;
         if !valid_va_range(va, bytes) {
             return Err(());
         }
-        let Some(end) = va.checked_add(bytes) else {
-            return Err(());
+        let end = va + bytes;
+        let first_id = self.rb_first_end_gt(va);
+        let has_overlap = first_id != 0 && self.map_node(first_id).start < end;
+
+        if !has_overlap {
+            let right_id = first_id;
+            let left_id = if right_id != 0 {
+                self.rb_prev(right_id)
+            } else {
+                self.rb_max(self.map_root)
+            };
+            let merge_left = left_id != 0 && {
+                let l = self.map_node(left_id);
+                l.caller == caller && l.object == object && l.end == va
+            };
+            let merge_right = right_id != 0 && {
+                let r = self.map_node(right_id);
+                r.caller == caller && r.object == object && r.start == end
+            };
+            let hit = if merge_left && merge_right {
+                let new_end = self.map_node(right_id).end;
+                self.rb_delete_node(right_id);
+                self.map_node_mut(left_id).end = new_end;
+                left_id
+            } else if merge_left {
+                self.map_node_mut(left_id).end = end;
+                left_id
+            } else if merge_right {
+                self.map_node_mut(right_id).start = va;
+                right_id
+            } else {
+                if self.mapping_len >= MAX_MAPPINGS {
+                    return Err(());
+                }
+                self.rb_insert_node(caller, va, end, object)
+            };
+            let pin = &mut self.pins[pin_idx];
+            pin.bound_pages = pin.bound_pages.saturating_add(bytes / PAGE);
+            self.last_hit = hit;
+            return Ok(());
+        }
+
+        // Fast path for the single-straddling split case (common when re-binding a sub-range).
+        let first = *self.map_node(first_id);
+        if first.start < va && first.end > end {
+            if first.caller == caller && first.object == object {
+                let ov_pages = bytes / PAGE;
+                let pin = &mut self.pins[pin_idx];
+                pin.bound_pages = pin
+                    .bound_pages
+                    .saturating_sub(ov_pages)
+                    .saturating_add(ov_pages);
+                self.last_hit = first_id;
+                return Ok(());
+            }
+            if self.mapping_len + 2 > MAX_MAPPINGS {
+                return Err(());
+            }
+            let ov_pages = bytes / PAGE;
+            self.adjust_bound(first.object, -(ov_pages as i64));
+            let pin = &mut self.pins[pin_idx];
+            pin.bound_pages = pin.bound_pages.saturating_add(ov_pages);
+            self.map_node_mut(first_id).end = va;
+            let mid_id = self.rb_insert_node(caller, va, end, object);
+            self.rb_insert_node(first.caller, end, first.end, first.object);
+            self.last_hit = mid_id;
+            return Ok(());
+        }
+
+        // General overlap pass (read-only first for atomic capacity check).
+        let mut last_id = first_id;
+        let mut ov_count = 0usize;
+        let mut cur = first_id;
+        while cur != 0 && self.map_node(cur).start < end {
+            last_id = cur;
+            ov_count += 1;
+            cur = self.rb_next(cur);
+        }
+        let last = *self.map_node(last_id);
+        let left_rem = first.start < va;
+        let right_rem = last.end > end;
+
+        let left_neighbor = if left_rem { 0 } else { self.rb_prev(first_id) };
+        let merge_left = if left_rem {
+            first.caller == caller && first.object == object
+        } else {
+            left_neighbor != 0 && {
+                let l = self.map_node(left_neighbor);
+                l.caller == caller && l.object == object && l.end == va
+            }
         };
 
-        let len = self.mapping_len;
-        let lo = self.mappings[..len].partition_point(|m| m.end <= va);
-        let hi = lo + self.mappings[lo..len].partition_point(|m| m.start < end);
-
-        let mut left_rem = (lo < hi && self.mappings[lo].start < va).then(|| {
-            let m = self.mappings[lo];
-            Mapping { caller: m.caller, start: m.start, end: va, object: m.object }
-        });
-        let mut right_rem = (lo < hi && self.mappings[hi - 1].end > end).then(|| {
-            let m = self.mappings[hi - 1];
-            Mapping { caller: m.caller, start: end, end: m.end, object: m.object }
-        });
-        let mut mid = Mapping { caller: pin.caller, start: va, end, object };
-        let mut replace_lo = lo;
-        let mut replace_hi = hi;
-
-        // Merge with immediate left neighbour of the same caller and object.
-        if let Some(lr) = left_rem {
-            if lr.caller == mid.caller && lr.object == mid.object {
-                mid.start = lr.start;
-                left_rem = None;
+        let right_neighbor = if right_rem { 0 } else { self.rb_next(last_id) };
+        let merge_right = if right_rem {
+            last.caller == caller && last.object == object
+        } else {
+            right_neighbor != 0 && {
+                let r = self.map_node(right_neighbor);
+                r.caller == caller && r.object == object && r.start == end
             }
-        } else if lo > 0 {
-            let prev = self.mappings[lo - 1];
-            if prev.caller == mid.caller && prev.object == mid.object && prev.end == mid.start {
-                mid.start = prev.start;
-                replace_lo = lo - 1;
-            }
-        }
+        };
 
-        // Merge with immediate right neighbour of the same caller and object.
-        if let Some(rr) = right_rem {
-            if rr.caller == mid.caller && rr.object == mid.object {
-                mid.end = rr.end;
-                right_rem = None;
-            }
-        } else if hi < len {
-            let next = self.mappings[hi];
-            if next.caller == mid.caller && next.object == mid.object && next.start == mid.end {
-                mid.end = next.end;
-                replace_hi = hi + 1;
-            }
-        }
-
-        let insert_count = 1 + usize::from(left_rem.is_some()) + usize::from(right_rem.is_some());
-        let removed_count = replace_hi - replace_lo;
-        let new_len = len - removed_count + insert_count;
+        let insert_count =
+            1 + usize::from(left_rem && !merge_left) + usize::from(right_rem && !merge_right);
+        let removed_count =
+            ov_count + usize::from(!left_rem && merge_left) + usize::from(!right_rem && merge_right);
+        let new_len = self.mapping_len - removed_count + insert_count;
         if new_len > MAX_MAPPINGS {
             return Err(());
         }
 
-        // All checks passed: update refcounts on actually overlapped entries, then splice.
-        for idx in lo..hi {
-            let m = self.mappings[idx];
+        // All checks passed: adjust refcounts for every overlapped node.
+        let mut self_ov_pages = 0u64;
+        let mut cur = first_id;
+        for _ in 0..ov_count {
+            let m = *self.map_node(cur);
             let ov_start = m.start.max(va);
             let ov_end = m.end.min(end);
             let ov_pages = (ov_end - ov_start) / PAGE;
-            self.adjust_bound(m.object, -(ov_pages as i64));
+            if m.object == object {
+                self_ov_pages += ov_pages;
+            } else {
+                self.adjust_bound(m.object, -(ov_pages as i64));
+            }
+            cur = self.rb_next(cur);
         }
-        self.adjust_bound(object, (bytes / PAGE) as i64);
+        let pin = &mut self.pins[pin_idx];
+        pin.bound_pages = pin
+            .bound_pages
+            .saturating_sub(self_ov_pages)
+            .saturating_add(bytes / PAGE);
 
-        let dst_tail = replace_lo + insert_count;
-        if dst_tail != replace_hi {
-            self.mappings.copy_within(replace_hi..len, dst_tail);
+        // Compute merged interval and mutate surviving nodes in place where possible.
+        let mid_start = if merge_left {
+            if left_rem {
+                first.start
+            } else {
+                self.map_node(left_neighbor).start
+            }
+        } else {
+            va
+        };
+        let mid_end = if merge_right {
+            if right_rem {
+                last.end
+            } else {
+                self.map_node(right_neighbor).end
+            }
+        } else {
+            end
+        };
+
+        let keep_first = left_rem && !merge_left;
+        let keep_last = right_rem && !merge_right && !(keep_first && last_id == first_id);
+        let reuse_id = if merge_left {
+            if left_rem {
+                first_id
+            } else {
+                left_neighbor
+            }
+        } else if merge_right {
+            if right_rem {
+                last_id
+            } else {
+                right_neighbor
+            }
+        } else {
+            0
+        };
+
+        // Delete every overlapped node that is neither kept-shrunk nor reused as `mid`.
+        let mut cur = first_id;
+        for _ in 0..ov_count {
+            let next = self.rb_next(cur);
+            if cur == first_id && keep_first {
+                self.map_node_mut(cur).end = va;
+            } else if cur == last_id && keep_last {
+                self.map_node_mut(cur).start = end;
+            } else if cur != reuse_id {
+                self.rb_delete_node(cur);
+            }
+            cur = next;
         }
-        let mut w = replace_lo;
-        if let Some(lr) = left_rem {
-            self.mappings[w] = lr;
-            w += 1;
+        if !right_rem && merge_right && right_neighbor != reuse_id {
+            self.rb_delete_node(right_neighbor);
         }
-        let mid_idx = w;
-        self.mappings[w] = mid;
-        w += 1;
-        if let Some(rr) = right_rem {
-            self.mappings[w] = rr;
-        }
-        self.mapping_len = new_len;
-        self.last_hit = mid_idx;
+
+        let hit = if reuse_id != 0 {
+            let n = self.map_node_mut(reuse_id);
+            n.start = mid_start;
+            n.end = mid_end;
+            n.caller = caller;
+            n.object = object;
+            reuse_id
+        } else {
+            self.rb_insert_node(caller, mid_start, mid_end, object)
+        };
+        self.last_hit = hit;
         Ok(())
     }
 
@@ -776,6 +1325,9 @@ impl PinTable {
         let mut splits = 0usize;
         let mut exact_freed = 0usize;
         for s in &self.sparse[..self.sparse_len] {
+            if s.start >= end {
+                break;
+            }
             if s.caller != caller {
                 continue;
             }
@@ -822,7 +1374,7 @@ impl PinTable {
 
     /// Iterate all currently mapped VA ranges `(start, end)` (for teardown).
     pub fn mapped_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.mappings[..self.mapping_len].iter().map(|m| (m.start, m.end))
+        MappedRanges { table: self, cur: self.rb_min(self.map_root) }
     }
 
     /// Iterate all currently sparse VA ranges `(start, end)` (for teardown).
@@ -835,6 +1387,9 @@ impl PinTable {
         self.mapping_len = 0;
         self.sparse_len = 0;
         self.last_hit = 0;
+        self.map_root = 0;
+        self.map_free = 0;
+        self.map_bump = 0;
         for pin in &mut self.pins[..self.pin_len] {
             pin.bound_pages = 0;
         }
@@ -844,12 +1399,10 @@ impl PinTable {
     /// stack buffers. Decrements the associated pin's `bound_pages` when popping
     /// a mapped extent.
     pub fn pop_any_extent(&mut self) -> Option<(u64, u64)> {
-        if self.mapping_len > 0 {
-            self.mapping_len -= 1;
-            let m = self.mappings[self.mapping_len];
-            if self.last_hit >= self.mapping_len {
-                self.last_hit = 0;
-            }
+        if self.map_root != 0 {
+            let id = self.map_root;
+            let m = *self.map_node(id);
+            self.rb_delete_node(id);
             let pages = (m.end - m.start) / PAGE;
             self.adjust_bound(m.object, -(pages as i64));
             return Some((m.start, m.end));
@@ -866,21 +1419,18 @@ impl PinTable {
     /// without disturbing other active clients. Decrements the associated pin's
     /// `bound_pages`.
     pub fn pop_caller_mapping(&mut self, caller: u32) -> Option<(u64, u64)> {
-        let idx = self.mappings[..self.mapping_len]
-            .iter()
-            .rposition(|m| m.caller == caller)?;
-        let m = self.mappings[idx];
-        let last = self.mapping_len - 1;
-        if idx != last {
-            self.mappings.copy_within(idx + 1..self.mapping_len, idx);
+        let mut cur = self.rb_max(self.map_root);
+        while cur != 0 {
+            let m = *self.map_node(cur);
+            if m.caller == caller {
+                self.rb_delete_node(cur);
+                let pages = (m.end - m.start) / PAGE;
+                self.adjust_bound(m.object, -(pages as i64));
+                return Some((m.start, m.end));
+            }
+            cur = self.rb_prev(cur);
         }
-        self.mapping_len = last;
-        if self.last_hit >= self.mapping_len {
-            self.last_hit = 0;
-        }
-        let pages = (m.end - m.start) / PAGE;
-        self.adjust_bound(m.object, -(pages as i64));
-        Some((m.start, m.end))
+        None
     }
 
     /// Pop one sparse VA range belonging to `caller` for per-client teardown
@@ -1025,6 +1575,9 @@ pub struct DynamicVas {
     pd1s: [Option<(u16, u64)>; MAX_DYNAMIC_PD1],
     /// Table pages out of use, cleared when taken again.
     spare: alloc::vec::Vec<u64>,
+    /// Compact sorted `(pd2_idx << 16) | pd1_idx` keys parallel to `pd0s`
+    /// so binary search scans 4-byte keys instead of 528-byte `Pd0Entry` structs.
+    pd0_keys: alloc::vec::Vec<u32>,
     pd0s: alloc::vec::Vec<Pd0Entry>,
     /// Grows with use: most programs need a few hundred of the most there can be.
     leaves: alloc::vec::Vec<LeafEntry>,
@@ -1077,6 +1630,7 @@ impl DynamicVas {
             core::ptr::addr_of_mut!((*dst).pool).write(pool);
             core::ptr::addr_of_mut!((*dst).pd1s).write([None; MAX_DYNAMIC_PD1]);
             core::ptr::addr_of_mut!((*dst).spare).write(alloc::vec::Vec::new());
+            core::ptr::addr_of_mut!((*dst).pd0_keys).write(alloc::vec::Vec::new());
             core::ptr::addr_of_mut!((*dst).pd0s).write(alloc::vec::Vec::new());
             core::ptr::addr_of_mut!((*dst).leaves).write(alloc::vec::Vec::new());
             core::ptr::addr_of_mut!((*dst).big_pages).write(alloc::vec::Vec::new());
@@ -1113,11 +1667,11 @@ impl DynamicVas {
         (at + 8 <= self.local.end).then(|| (at, self.local.clone()))
     }
 
+    #[inline]
     fn pd0(&self, va: u64) -> Option<usize> {
         let (pd2_idx, pd1_idx, _) = window_indices(va);
-        self.pd0s
-            .binary_search_by_key(&(pd2_idx, pd1_idx), |e| (e.pd2_idx, e.pd1_idx))
-            .ok()
+        let key = (u32::from(pd2_idx) << 16) | u32::from(pd1_idx);
+        self.pd0_keys.binary_search(&key).ok()
     }
 
     /// The entry of `va`'s window in `leaves`.
@@ -1126,6 +1680,7 @@ impl DynamicVas {
         usize::from(self.pd0s[self.pd0(va)?].leaf[window]).checked_sub(1)
     }
 
+    #[cfg(test)]
     fn lookup_leaf_entry(&self, va: u64) -> Option<(u64, Range<u64>)> {
         if let Some(hit) = self.legacy_leaf_entry(va) {
             return Some(hit);
@@ -1134,6 +1689,53 @@ impl DynamicVas {
         let pool_extent = self.pool.as_ref()?.pool_extent();
         let at = entry.phys + ((va % WINDOW) / PAGE) * 8;
         Some((at, pool_extent))
+    }
+
+    fn lookup_leaf_table(&self, va: u64) -> Option<(u64, Range<u64>, Option<usize>)> {
+        if (LEGACY_BIND_START..LEGACY_BIND_END).contains(&va) {
+            let table = self.local.start + (va / WINDOW) * PAGE;
+            return Some((table, self.local.clone(), None));
+        }
+        let idx = self.leaf_index(va)?;
+        let entry = &self.leaves[idx];
+        let pool_extent = self.pool.as_ref()?.pool_extent();
+        Some((entry.phys, pool_extent, Some(idx)))
+    }
+
+    /// Resolve the PTE address for `va` using a single-window cache so repeated
+    /// gaps inside the same 2 MiB window skip `pd0_keys` lookup and `pool_extent()`.
+    ///
+    /// # Safety
+    /// As [`Self::ensure_leaf_entry`] when `allocate` is true.
+    unsafe fn resolve_leaf_cached(
+        &mut self,
+        mmio: &mut impl Mmio,
+        va: u64,
+        allocate: bool,
+        cache: &mut Option<(u64, Option<(u64, Range<u64>)>)>,
+    ) -> Result<Option<(u64, Range<u64>)>, &'static str> {
+        let win_base = va & !(WINDOW - 1);
+        let page_off = ((va % WINDOW) / PAGE) * 8;
+        if let Some((c_base, ref hit)) = *cache {
+            if c_base == win_base {
+                return Ok(hit.as_ref().map(|(table, owned)| (table + page_off, owned.clone())));
+            }
+        }
+        if allocate {
+            let (at, owned, _) = unsafe { self.ensure_leaf_entry(mmio, va) }?;
+            let table = at - page_off;
+            *cache = Some((win_base, Some((table, owned.clone()))));
+            Ok(Some((at, owned)))
+        } else {
+            let resolved = self
+                .lookup_leaf_table(va)
+                .map(|(table, owned, _)| (table, owned));
+            let out = resolved
+                .as_ref()
+                .map(|(table, owned)| (table + page_off, owned.clone()));
+            *cache = Some((win_base, resolved));
+            Ok(out)
+        }
     }
 
     /// A zeroed page for a table.
@@ -1170,6 +1772,7 @@ impl DynamicVas {
         // The pages are free only once the GPU holds no directory entry that names them.
         unsafe { tlb::invalidate_new(mmio, clock, self.root, tlb::Aperture::LocalVram) }.map_err(|_| "tlb")?;
         self.spare.extend(self.pd1s.iter_mut().filter_map(Option::take).map(|(_, page)| page));
+        self.pd0_keys.clear();
         self.spare.extend(self.pd0s.drain(..).map(|entry| entry.phys));
         self.spare.extend(self.leaves.drain(..).map(|leaf| leaf.phys));
         self.spare.append(&mut self.big_pages);
@@ -1183,6 +1786,9 @@ impl DynamicVas {
     /// As [`Self::table_page`].
     unsafe fn big_table(&mut self, mmio: &mut impl Mmio) -> Result<u64, &'static str> {
         if self.big_pages.is_empty() || self.big_used == PAGE / BIG_TABLE {
+            if self.big_pages.try_reserve(1).is_err() {
+                return Err("big_table_full");
+            }
             let page = unsafe { self.table_page(mmio) }?;
             self.big_pages.push(page);
             self.big_used = 0;
@@ -1201,15 +1807,36 @@ impl DynamicVas {
     ///
     /// # Safety
     /// As [`Self::map_vram`], and the caller flushes the TLB afterwards.
-    unsafe fn large_pages(&mut self, mmio: &mut impl Mmio, va: u64, count: usize, run: Option<Run>) -> Result<(), &'static str> {
+    unsafe fn large_pages(
+        &mut self,
+        mmio: &mut impl Mmio,
+        va: u64,
+        count: usize,
+        run: Option<Run>,
+        leaf_hint: Option<usize>,
+    ) -> Result<(), &'static str> {
         let va_2m = va & !(WINDOW - 1);
-        if self.legacy_leaf_entry(va).is_some() {
+        let index = match leaf_hint {
+            Some(idx) => idx,
+            None => {
+                if self.legacy_leaf_entry(va).is_some() {
+                    return Ok(());
+                }
+                self.leaf_index(va).ok_or("no_leaf")?
+            }
+        };
+        let LeafEntry { phys: small, pd0_at, mut big, huge, .. } = self.leaves[index];
+        let first = ((va - va_2m) / PAGE) as usize;
+        let end_page = first + count;
+        let aligned_first = first.next_multiple_of(PAGES_PER_BIG);
+        let aligned_end = end_page & !(PAGES_PER_BIG - 1);
+        let has_big_run = run.is_some() && aligned_first < aligned_end;
+
+        // Fast path: no 2 MiB page, no existing 64 KiB table, and no aligned 64 KiB block to fill.
+        if !huge && big == 0 && !has_big_run {
             return Ok(());
         }
-        let index = self.leaf_index(va).ok_or("no_leaf")?;
-        let LeafEntry { phys: small, pd0_at, mut big, huge, .. } = self.leaves[index];
         let owned = self.pool.as_ref().ok_or("no_table_pool")?.pool_extent();
-        let first = ((va - va_2m) / PAGE) as usize;
 
         if let Some(run) = run.as_ref().filter(|run| count as u64 == PAGES_PER_WINDOW && run.phys % WINDOW == 0) {
             if let Some(leaf) = pte::program_leaf(Aperture::LocalVideo, run.owned.clone(), run.phys, run.access, run.kind) {
@@ -1223,18 +1850,20 @@ impl DynamicVas {
         }
 
         let mut entries = [0u64; BIG_ENTRIES];
-        let (from, to) = (first / PAGES_PER_BIG, (first + count).div_ceil(PAGES_PER_BIG));
-        if let Some(run) = &run {
-            for (b, entry) in entries.iter_mut().enumerate().take(to).skip(from) {
-                let page = b * PAGES_PER_BIG;
-                if page < first || page + PAGES_PER_BIG > first + count {
-                    continue;
+        let (from, to) = (first / PAGES_PER_BIG, end_page.div_ceil(PAGES_PER_BIG));
+        if has_big_run {
+            if let Some(run) = &run {
+                let mut page = aligned_first;
+                while page < aligned_end {
+                    let phys = run.phys + (page - first) as u64 * PAGE;
+                    entries[page / PAGES_PER_BIG] =
+                        pte::big_page_leaf(Aperture::LocalVideo, run.owned.clone(), phys, run.access, run.kind)
+                            .unwrap_or(0);
+                    page += PAGES_PER_BIG;
                 }
-                let phys = run.phys + (page - first) as u64 * PAGE;
-                *entry = pte::big_page_leaf(Aperture::LocalVideo, run.owned.clone(), phys, run.access, run.kind).unwrap_or(0);
             }
         }
-        let wanted = entries.iter().any(|&e| e != 0);
+        let wanted = entries[from..to].iter().any(|&e| e != 0);
         if big == 0 && wanted {
             // Out of tables: the small pages do the work.
             let Ok(table) = (unsafe { self.big_table(mmio) }) else { return Ok(()) };
@@ -1272,15 +1901,16 @@ impl DynamicVas {
         &mut self,
         mmio: &mut impl Mmio,
         va: u64,
-    ) -> Result<(u64, Range<u64>), &'static str> {
-        if let Some(hit) = self.legacy_leaf_entry(va) {
-            return Ok(hit);
+    ) -> Result<(u64, Range<u64>, Option<usize>), &'static str> {
+        if let Some((at, owned)) = self.legacy_leaf_entry(va) {
+            return Ok((at, owned, None));
         }
         if !valid_va_range(va, PAGE) {
             return Err("outside_range");
         }
-        if let Some(hit) = self.lookup_leaf_entry(va) {
-            return Ok(hit);
+        if let Some((table, pool_extent, leaf_idx)) = self.lookup_leaf_table(va) {
+            let at = table + ((va % WINDOW) / PAGE) * 8;
+            return Ok((at, pool_extent, leaf_idx));
         }
         let pool_extent = self
             .pool
@@ -1314,10 +1944,14 @@ impl DynamicVas {
         };
 
         // 2. Ensure PD0 exists for (pd2_idx, pd1_idx).
-        let pd0 = if let Some(pd0) = self.pd0(va) {
+        let pd0_key = (u32::from(pd2_idx) << 16) | u32::from(pd1_idx);
+        let pd0 = if let Ok(pd0) = self.pd0_keys.binary_search(&pd0_key) {
             pd0
         } else {
-            if self.pd0s.len() >= MAX_DYNAMIC_PD0 || self.pd0s.try_reserve(1).is_err() {
+            if self.pd0s.len() >= MAX_DYNAMIC_PD0
+                || self.pd0s.try_reserve(1).is_err()
+                || self.pd0_keys.try_reserve(1).is_err()
+            {
                 return Err("pd0_full");
             }
             let phys = unsafe { self.table_page(mmio) }?;
@@ -1326,9 +1960,8 @@ impl DynamicVas {
             let at = pd1_phys + u64::from(pd1_idx) * 8;
             unsafe { pramin::replace_entry(mmio, pd1_owned, at, ptr) }
                 .map_err(|_| "pramin_pd1")?;
-            let pos = self
-                .pd0s
-                .partition_point(|e| (e.pd2_idx, e.pd1_idx) < (pd2_idx, pd1_idx));
+            let pos = self.pd0_keys.partition_point(|&k| k < pd0_key);
+            self.pd0_keys.insert(pos, pd0_key);
             self.pd0s.insert(pos, Pd0Entry { pd2_idx, pd1_idx, phys, leaf: [0; PD0_WINDOWS] });
             pos
         };
@@ -1343,10 +1976,11 @@ impl DynamicVas {
         let pd0_at = self.pd0s[pd0].phys + window as u64 * 16;
         unsafe { pramin::replace_entry(mmio, pool_extent.clone(), pd0_at + 8, ptr) }
             .map_err(|_| "pramin_pd0")?;
+        let leaf_idx = self.leaves.len();
         self.leaves.push(LeafEntry { phys: leaf_phys, pd0_at, big: 0, huge: false });
-        self.pd0s[pd0].leaf[window] = self.leaves.len() as u16;
+        self.pd0s[pd0].leaf[window] = (leaf_idx + 1) as u16;
         let pte_at = leaf_phys + ((va % WINDOW) / PAGE) * 8;
-        Ok((pte_at, pool_extent))
+        Ok((pte_at, pool_extent, Some(leaf_idx)))
     }
 
     /// Map `pages` coherent host pages starting at `device_start` (within `owned_iova`)
@@ -1461,6 +2095,16 @@ impl DynamicVas {
         owned: Range<u64>,
         kind: u8,
     ) -> Result<(), &'static str> {
+        if pages == 0 {
+            return Ok(());
+        }
+        let bytes = pages.checked_mul(PAGE).ok_or("outside_range")?;
+        if !valid_va_range(va, bytes) {
+            return Err("outside_range");
+        }
+        if phys_start.checked_add(bytes).is_none() {
+            return Err("leaf");
+        }
         let mut batch = [0u64; PAGES_PER_WINDOW as usize];
         let mut written = 0u64;
         let mut res = Ok(());
@@ -1486,8 +2130,8 @@ impl DynamicVas {
             if res.is_err() {
                 break;
             }
-            let (base_at, owned_vram) = match unsafe { self.ensure_leaf_entry(mmio, chunk_va) } {
-                Ok(pair) => pair,
+            let (base_at, owned_vram, leaf_hint) = match unsafe { self.ensure_leaf_entry(mmio, chunk_va) } {
+                Ok(triple) => triple,
                 Err(e) => {
                     res = Err(e);
                     break;
@@ -1504,7 +2148,7 @@ impl DynamicVas {
             let run = (aperture == Aperture::LocalVideo).then(|| Run {
                 phys: phys_start + (written - count as u64) * PAGE, owned: owned.clone(), access, kind,
             });
-            if let Err(e) = unsafe { self.large_pages(mmio, chunk_va, count, run) } {
+            if let Err(e) = unsafe { self.large_pages(mmio, chunk_va, count, run, leaf_hint) } {
                 res = Err(e);
                 break;
             }
@@ -1514,11 +2158,12 @@ impl DynamicVas {
             while cleared < written {
                 let chunk_va = va + cleared * PAGE;
                 let count = window_batch_len(chunk_va, written - cleared);
-                if let Some((base_at, owned_vram)) = self.lookup_leaf_entry(chunk_va) {
+                if let Some((table, owned_vram, leaf_hint)) = self.lookup_leaf_table(chunk_va) {
+                    let base_at = table + ((chunk_va % WINDOW) / PAGE) * 8;
                     let _ = unsafe {
                         pramin::write_entries_batch(mmio, owned_vram, base_at, &ZERO_BATCH[..count])
                     };
-                    let _ = unsafe { self.large_pages(mmio, chunk_va, count, None) };
+                    let _ = unsafe { self.large_pages(mmio, chunk_va, count, None, leaf_hint) };
                 }
                 cleared += count as u64;
             }
@@ -1541,6 +2186,16 @@ impl DynamicVas {
         pages: u64,
         restore_sparse: impl Fn(u64) -> bool,
     ) -> Result<(), &'static str> {
+        if pages == 0 {
+            return Ok(());
+        }
+        if va % PAGE != 0 {
+            return Err("outside_range");
+        }
+        let bytes = pages.checked_mul(PAGE).ok_or("outside_range")?;
+        if va.checked_add(bytes).is_none() {
+            return Err("outside_range");
+        }
         let mut batch = [0u64; PAGES_PER_WINDOW as usize];
         let mut touched = false;
         let mut res = Ok(());
@@ -1560,16 +2215,17 @@ impl DynamicVas {
             }
             let target = if any_sparse {
                 match unsafe { self.ensure_leaf_entry(mmio, chunk_va) } {
-                    Ok(pair) => Some(pair),
+                    Ok(triple) => Some(triple),
                     Err(e) => {
                         res = Err(e);
                         break;
                     }
                 }
             } else {
-                self.lookup_leaf_entry(chunk_va)
+                self.lookup_leaf_table(chunk_va)
+                    .map(|(table, owned, hint)| (table + ((chunk_va % WINDOW) / PAGE) * 8, owned, hint))
             };
-            if let Some((base_at, owned_vram)) = target {
+            if let Some((base_at, owned_vram, leaf_hint)) = target {
                 if unsafe { pramin::write_entries_batch(mmio, owned_vram, base_at, &batch[..count]) }
                     .is_err()
                 {
@@ -1577,7 +2233,7 @@ impl DynamicVas {
                     break;
                 }
                 touched = true;
-                if let Err(e) = unsafe { self.large_pages(mmio, chunk_va, count, None) } {
+                if let Err(e) = unsafe { self.large_pages(mmio, chunk_va, count, None, leaf_hint) } {
                     res = Err(e);
                     break;
                 }
@@ -1654,16 +2310,17 @@ impl DynamicVas {
             };
             let target = if any_sparse {
                 match unsafe { self.ensure_leaf_entry(mmio, chunk_va) } {
-                    Ok(pair) => Some(pair),
+                    Ok(triple) => Some(triple),
                     Err(e) => {
                         res = Err(e);
                         break;
                     }
                 }
             } else {
-                self.lookup_leaf_entry(chunk_va)
+                self.lookup_leaf_table(chunk_va)
+                    .map(|(table, owned, hint)| (table + ((chunk_va % WINDOW) / PAGE) * 8, owned, hint))
             };
-            if let Some((base_at, owned_vram)) = target {
+            if let Some((base_at, owned_vram, leaf_hint)) = target {
                 if unsafe { pramin::write_entries_batch(mmio, owned_vram, base_at, entries) }
                     .is_err()
                 {
@@ -1671,7 +2328,7 @@ impl DynamicVas {
                     break;
                 }
                 touched = true;
-                if let Err(e) = unsafe { self.large_pages(mmio, chunk_va, count, None) } {
+                if let Err(e) = unsafe { self.large_pages(mmio, chunk_va, count, None, leaf_hint) } {
                     res = Err(e);
                     break;
                 }
@@ -1703,7 +2360,18 @@ impl DynamicVas {
         on: bool,
         is_mapped: impl Fn(u64) -> bool,
     ) -> Result<(), &'static str> {
+        if pages == 0 {
+            return Ok(());
+        }
+        if va % PAGE != 0 {
+            return Err("outside_range");
+        }
+        let bytes = pages.checked_mul(PAGE).ok_or("outside_range")?;
+        if va.checked_add(bytes).is_none() {
+            return Err("outside_range");
+        }
         let batch = if on { &SPARSE_BATCH } else { &ZERO_BATCH };
+        let mut cached_win: Option<(u64, Option<(u64, Range<u64>)>)> = None;
         let mut touched = false;
         let mut res = Ok(());
         let mut done = 0u64;
@@ -1723,16 +2391,14 @@ impl DynamicVas {
                 }
                 let run_va = chunk_va + (run_start as u64) * PAGE;
                 let run_len = j - run_start;
-                let target = if on {
-                    match unsafe { self.ensure_leaf_entry(mmio, run_va) } {
-                        Ok(pair) => Some(pair),
-                        Err(e) => {
-                            res = Err(e);
-                            break;
-                        }
+                let target = match unsafe {
+                    self.resolve_leaf_cached(mmio, run_va, on, &mut cached_win)
+                } {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        res = Err(e);
+                        break;
                     }
-                } else {
-                    self.lookup_leaf_entry(run_va)
                 };
                 if let Some((base_at, owned_vram)) = target {
                     if unsafe {
@@ -1791,6 +2457,7 @@ impl DynamicVas {
         };
         let batch = if on { &SPARSE_BATCH } else { &ZERO_BATCH };
         let mut cursor = pins.mapped_run_cursor(va);
+        let mut cached_win: Option<(u64, Option<(u64, Range<u64>)>)> = None;
         let mut touched = false;
         let mut res = Ok(());
         let mut cur = va;
@@ -1803,16 +2470,14 @@ impl DynamicVas {
             while gap_cur < run_end {
                 let remaining_pages = (run_end - gap_cur) / PAGE;
                 let run_len = window_batch_len(gap_cur, remaining_pages);
-                let target = if on {
-                    match unsafe { self.ensure_leaf_entry(mmio, gap_cur) } {
-                        Ok(pair) => Some(pair),
-                        Err(e) => {
-                            res = Err(e);
-                            break;
-                        }
+                let target = match unsafe {
+                    self.resolve_leaf_cached(mmio, gap_cur, on, &mut cached_win)
+                } {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        res = Err(e);
+                        break;
                     }
-                } else {
-                    self.lookup_leaf_entry(gap_cur)
                 };
                 if let Some((base_at, owned_vram)) = target {
                     if unsafe {
@@ -2342,8 +3007,111 @@ mod tests {
         // Every table comes back and is given out empty.
         unsafe { vas.forget_all(&mut mmio, &mut clock) }.unwrap();
         assert!(vas.big_pages.is_empty());
+        assert!(vas.pd0_keys.is_empty());
         unsafe { vas.map_vram(&mut mmio, &mut clock, va, 16, vram.start, vram.clone(), 0) }.unwrap();
         assert_eq!(walk(&vas, &mmio, va), Some((65536, vram.start)));
         assert_eq!(walk(&vas, &mmio, va + 0x1_0000), None);
+    }
+
+    fn verify_rb(t: &PinTable) {
+        if t.map_root == 0 {
+            assert_eq!(t.mapping_len, 0);
+            assert_eq!(t.last_hit, 0);
+            return;
+        }
+        assert!(!t.rb_is_red(t.map_root), "root must be black");
+        assert_eq!(t.rb_parent(t.map_root), 0, "root parent must be 0");
+
+        fn dfs(t: &PinTable, id: u16, expected_parent: u16) -> (usize, usize) {
+            if id == 0 {
+                return (0, 1);
+            }
+            assert_eq!(t.rb_parent(id), expected_parent, "parent mismatch at {id}");
+            let n = t.map_node(id);
+            assert!(n.start < n.end, "empty node interval");
+            if t.rb_is_red(id) {
+                assert!(!t.rb_is_red(n.left), "red-red left edge at {id}");
+                assert!(!t.rb_is_red(n.right), "red-red right edge at {id}");
+            }
+            if n.left != 0 {
+                assert!(t.map_node(n.left).end <= n.start, "left overlap/order");
+            }
+            if n.right != 0 {
+                assert!(n.end <= t.map_node(n.right).start, "right overlap/order");
+            }
+            let (lc, lbh) = dfs(t, n.left, id);
+            let (rc, rbh) = dfs(t, n.right, id);
+            assert_eq!(lbh, rbh, "black-height mismatch at {id}");
+            (lc + rc + 1, lbh + usize::from(!t.rb_is_red(id)))
+        }
+
+        let (count, _) = dfs(t, t.map_root, 0);
+        assert_eq!(count, t.mapping_len, "mapping_len != reachable tree nodes");
+        // Verify reverse iteration via rb_prev matches forward iteration via rb_next.
+        let fwd: alloc::vec::Vec<(u64, u64)> = t.mapped_ranges().collect();
+        let mut rev = alloc::vec::Vec::new();
+        let mut cur = t.rb_max(t.map_root);
+        while cur != 0 {
+            let n = t.map_node(cur);
+            rev.push((n.start, n.end));
+            cur = t.rb_prev(cur);
+        }
+        rev.reverse();
+        assert_eq!(fwd, rev, "rb_prev order mismatch vs rb_next");
+    }
+
+    #[test]
+    fn rb_tree_invariants_under_ordered_churn_and_free_list_reuse() {
+        let mut t = PinTable::boxed();
+        let a = t.insert(1, 0, 0x1_0000_0000, 4096).unwrap();
+        let b = t.insert(1, 0, 0x2_0000_0000, 4096).unwrap();
+        let stride = 4 * PAGE;
+
+        // Ascending inserts, then check invariants.
+        for i in 0..256u64 {
+            t.record_bind(VA_USABLE_START + i * stride, 2 * PAGE, a).unwrap();
+        }
+        verify_rb(&t);
+
+        // Overwrite across adjacent mappings: [0,1)a, [1,11)b, gap [11,12), [12,14)a.
+        t.record_bind(VA_USABLE_START + PAGE, 10 * PAGE, b).unwrap();
+        verify_rb(&t);
+        t.record_bind(VA_USABLE_START + 2 * PAGE, 6 * PAGE, a).unwrap();
+        verify_rb(&t);
+        assert!(t.covers(1, VA_USABLE_START, 11 * PAGE));
+        assert!(!t.covers(1, VA_USABLE_START, 12 * PAGE));
+        assert!(t.covers(1, VA_USABLE_START + 12 * PAGE, 2 * PAGE));
+
+        // Force last_hit invalidation on delete and reuse.
+        let target = VA_USABLE_START + 100 * stride;
+        assert!(t.covers(1, target, 2 * PAGE));
+        let cached_id = t.last_hit;
+        assert_ne!(cached_id, 0);
+        t.record_unbind(target, 2 * PAGE).unwrap();
+        assert_eq!(t.last_hit, 0);
+        verify_rb(&t);
+        assert!(!t.covers(1, target, PAGE));
+
+        // Fill exact MAX_MAPPINGS via alternating free-list pops and descending inserts.
+        t.clear_all_mappings();
+        verify_rb(&t);
+        for i in (0..MAX_MAPPINGS as u64).rev() {
+            let obj = if i % 2 == 0 { a } else { b };
+            t.record_bind(VA_USABLE_START + i * 2 * PAGE, PAGE, obj).unwrap();
+        }
+        assert_eq!(t.mapping_count(), MAX_MAPPINGS);
+        verify_rb(&t);
+        // Delete every odd node, then reinsert to verify free-list reuse with zero bump overflow.
+        for i in (1..MAX_MAPPINGS as u64).step_by(2) {
+            t.record_unbind(VA_USABLE_START + i * 2 * PAGE, PAGE).unwrap();
+        }
+        verify_rb(&t);
+        assert_eq!(t.mapping_count(), MAX_MAPPINGS / 2);
+        for i in (1..MAX_MAPPINGS as u64).step_by(2) {
+            t.record_bind(VA_USABLE_START + i * 2 * PAGE, PAGE, b).unwrap();
+        }
+        assert_eq!(t.mapping_count(), MAX_MAPPINGS);
+        assert_eq!(t.map_bump as usize, MAX_MAPPINGS);
+        verify_rb(&t);
     }
 }

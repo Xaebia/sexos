@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! Micro-benchmarks and differential correctness tests for `sex_gpu_nv::vas_map`.
 
 use core::hint::black_box;
@@ -859,7 +859,23 @@ fn dynamic_vas_pte_and_mmio_parity_apply_sparse_and_unmap_range() {
         );
     }
 
-    // Reject unaligned & overflowing spans cleanly.
+    // Reject unaligned & overflowing spans cleanly across all entry points.
+    assert!(unsafe {
+        vas_fast.apply_sparse(&mut mmio_fast, &mut clock_fast, base + 1, 4, true, |_| false)
+    }
+    .is_err());
+    assert!(unsafe {
+        vas_fast.apply_sparse(&mut mmio_fast, &mut clock_fast, u64::MAX - PAGE + 1, 2, true, |_| false)
+    }
+    .is_err());
+    assert!(unsafe {
+        vas_fast.unmap_range(&mut mmio_fast, &mut clock_fast, base + 1, 4, |_| false)
+    }
+    .is_err());
+    assert!(unsafe {
+        vas_fast.unmap_range(&mut mmio_fast, &mut clock_fast, u64::MAX - PAGE + 1, 2, |_| false)
+    }
+    .is_err());
     assert!(unsafe {
         vas_fast.apply_sparse_pinned(&mut mmio_fast, &mut clock_fast, base + 1, 4, true, &pins)
     }
@@ -876,6 +892,32 @@ fn dynamic_vas_pte_and_mmio_parity_apply_sparse_and_unmap_range() {
         vas_fast.unmap_range_pinned(&mut mmio_fast, &mut clock_fast, u64::MAX - PAGE + 1, 2, &pins)
     }
     .is_err());
+    assert_eq!(
+        unsafe {
+            vas_fast.map_coherent(&mut mmio_fast, &mut clock_fast, base + 1, 1, host.start, host.clone(), 0)
+        },
+        Err("outside_range")
+    );
+    assert_eq!(
+        unsafe {
+            vas_fast.map_coherent(&mut mmio_fast, &mut clock_fast, base, 1, u64::MAX - PAGE + 1, host.clone(), 0)
+        },
+        Err("leaf")
+    );
+    assert_eq!(
+        unsafe {
+            vas_fast.map_coherent(&mut mmio_fast, &mut clock_fast, base, 0, host.start, host.clone(), 0)
+        },
+        Ok(())
+    );
+    assert_eq!(
+        unsafe { vas_fast.unmap_range(&mut mmio_fast, &mut clock_fast, base + 1, 0, |_| false) },
+        Ok(())
+    );
+    assert_eq!(
+        unsafe { vas_fast.apply_sparse(&mut mmio_fast, &mut clock_fast, base + 1, 0, true, |_| false) },
+        Ok(())
+    );
 }
 
 #[test]
