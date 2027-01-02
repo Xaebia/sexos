@@ -14,7 +14,7 @@
 //! [`JobKind::CodegenCranelift`] / [`JobKind::CodegenLlvm`] continues in
 //! parallel.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -26,6 +26,10 @@ use crate::arena::{
 use crate::meta_slab::{
     fnv1a_64, ContentDigest, ParsedMetaHeader, SharedMetaSlab, SlabKind, SlabLease,
 };
+
+const PRIORITY_COUNT: usize = 5;
+const NONE_U32: u32 = u32::MAX;
+const FIB_HASH_MULT: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// Unique identifier for a compile job in the DAG.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -57,7 +61,7 @@ pub enum JobKind {
 impl JobKind {
     /// Scheduling priority (lower number = higher priority on critical path).
     #[inline]
-    fn priority(self) -> u8 {
+    const fn priority(self) -> usize {
         match self {
             Self::WasmProcMacro => 0,
             Self::EmitMeta => 1,
@@ -278,12 +282,82 @@ pub struct PoolMetrics {
     pub unique_pku_keys_used: usize,
 }
 
+/// O(1) open-addressing hash index mapping arbitrary `u32` IDs to dense `Vec` slots.
+#[derive(Clone, Debug, Default)]
+struct U32IndexMap {
+    /// `0` = empty, `slot + 1` = dense index into backing `Vec`.
+    buckets: Vec<u32>,
+    len: usize,
+}
+
+impl U32IndexMap {
+    #[inline]
+    fn hash_slot(key: u32, mask: usize) -> usize {
+        (((key as u64).wrapping_mul(FIB_HASH_MULT)) >> 32) as usize & mask
+    }
+
+    #[inline]
+    fn get<F: Fn(usize) -> u32>(&self, key: u32, key_at: F) -> Option<usize> {
+        let cap = self.buckets.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut pos = Self::hash_slot(key, mask);
+        loop {
+            let bucket = self.buckets[pos];
+            if bucket == 0 {
+                return None;
+            }
+            let idx = (bucket - 1) as usize;
+            if key_at(idx) == key {
+                return Some(idx);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn insert<F: Fn(usize) -> u32>(&mut self, key: u32, idx: usize, total_items: usize, key_at: F) {
+        self.len += 1;
+        if self.len.saturating_mul(2) >= self.buckets.len() {
+            let new_cap = (self.buckets.len() * 2).max(16);
+            let mut new_buckets = vec![0u32; new_cap];
+            let mask = new_cap - 1;
+            for item_idx in 0..total_items {
+                let k = key_at(item_idx);
+                let mut pos = Self::hash_slot(k, mask);
+                while new_buckets[pos] != 0 {
+                    pos = (pos + 1) & mask;
+                }
+                new_buckets[pos] = (item_idx as u32) + 1;
+            }
+            self.buckets = new_buckets;
+            return;
+        }
+        let mask = self.buckets.len() - 1;
+        let mut pos = Self::hash_slot(key, mask);
+        while self.buckets[pos] != 0 {
+            pos = (pos + 1) & mask;
+        }
+        self.buckets[pos] = (idx as u32) + 1;
+    }
+}
+
 #[derive(Debug)]
 struct JobRecord {
     spec: CompileJob,
     state: JobState,
     remaining_deps: usize,
-    dependents: Vec<JobId>,
+    /// Dense indices into `CompilerPool::jobs` for zero-lookup wakeup.
+    dependents: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CrateRecord {
+    crate_id: CrateId,
+    emit_meta_slot: u32,
+    codegen_slot: u32,
+    meta_slab_idx: u32,
 }
 
 /// Resident SASOS compiler worker pool with pipelined DAG scheduling.
@@ -291,14 +365,28 @@ struct JobRecord {
 pub struct CompilerPool {
     config: PoolConfig,
     workers: Vec<ResidentWorker>,
+    /// Bitset of currently idle workers (bit `w` set iff worker `w` is idle).
+    idle_worker_bits: Vec<u64>,
+    /// Bitset of currently busy workers (bit `w` set iff worker `w` is running a job).
+    busy_worker_bits: Vec<u64>,
+    /// Running finish timestamp per worker (`u64::MAX` when idle).
+    worker_finish_ns: Vec<u64>,
+    /// Dense job slot currently executing on each worker (`NONE_U32` when idle).
+    worker_active_slot: Vec<u32>,
+    /// Stable `SharedMetaSlab` entry indices parallel to `worker.active_leases`.
+    worker_lease_indices: Vec<Vec<u32>>,
     meta_slab: SharedMetaSlab,
-    jobs: BTreeMap<JobId, JobRecord>,
-    ready_queue: VecDeque<JobId>,
-    published_meta: BTreeMap<CrateId, ContentDigest>,
-    crate_emit_meta_job: BTreeMap<CrateId, JobId>,
-    crate_codegen_job: BTreeMap<CrateId, JobId>,
+    jobs: Vec<JobRecord>,
+    job_index: U32IndexMap,
+    /// O(1) 5-priority FIFO ready queues + non-empty bitmask (bit `p` = priority `p`).
+    ready_queues: [VecDeque<u32>; PRIORITY_COUNT],
+    ready_mask: u8,
+    crates: Vec<CrateRecord>,
+    crate_index: U32IndexMap,
     cold_object_hints: Vec<ColdRange>,
-    dispatch_overheads_ns: Vec<u64>,
+    /// Exact sorted `(overhead_ns, count)` frequency histogram for O(D) zero-alloc p50/p99.
+    overhead_hist: Vec<(u64, u64)>,
+    overhead_total: u64,
     next_job_id: u32,
     clock_ns: u64,
     execve_avoided: u64,
@@ -313,11 +401,13 @@ impl CompilerPool {
     pub fn new(config: PoolConfig) -> Result<Self, PoolError> {
         config.validate()?;
 
-        let mut workers = Vec::with_capacity(config.worker_count);
+        let worker_count = config.worker_count;
+        let mut workers = Vec::with_capacity(worker_count);
+        let mut worker_lease_indices = Vec::with_capacity(worker_count);
         let worker_va_stride = (config.arena_template.max_chunks as u64)
             .saturating_mul(config.arena_template.logical_page_size as u64);
 
-        for idx in 0..config.worker_count {
+        for idx in 0..worker_count {
             let pinned_core = config.reserved_io_ui_cores + (idx as u16);
             // Intel PKU offers 15 non-zero protection keys (1..=15).
             let pku_key = 1 + ((idx % 15) as u8);
@@ -339,19 +429,39 @@ impl CompilerPool {
                 jobs_completed: 0,
                 total_busy_ns: 0,
             });
+            worker_lease_indices.push(Vec::new());
+        }
+
+        let words = worker_count.div_ceil(64);
+        let mut idle_worker_bits = vec![0u64; words];
+        for idx in 0..worker_count {
+            idle_worker_bits[idx >> 6] |= 1u64 << (idx & 63);
         }
 
         Ok(Self {
             meta_slab: SharedMetaSlab::new(config.slab_base_vaddr),
             config,
             workers,
-            jobs: BTreeMap::new(),
-            ready_queue: VecDeque::new(),
-            published_meta: BTreeMap::new(),
-            crate_emit_meta_job: BTreeMap::new(),
-            crate_codegen_job: BTreeMap::new(),
+            idle_worker_bits,
+            busy_worker_bits: vec![0u64; words],
+            worker_finish_ns: vec![u64::MAX; worker_count],
+            worker_active_slot: vec![NONE_U32; worker_count],
+            worker_lease_indices,
+            jobs: Vec::new(),
+            job_index: U32IndexMap::default(),
+            ready_queues: [
+                VecDeque::new(),
+                VecDeque::new(),
+                VecDeque::new(),
+                VecDeque::new(),
+                VecDeque::new(),
+            ],
+            ready_mask: 0,
+            crates: Vec::new(),
+            crate_index: U32IndexMap::default(),
             cold_object_hints: Vec::new(),
-            dispatch_overheads_ns: Vec::new(),
+            overhead_hist: Vec::with_capacity(16),
+            overhead_total: 0,
             next_job_id: 1,
             clock_ns: 0,
             execve_avoided: 0,
@@ -392,65 +502,150 @@ impl CompilerPool {
     }
 
     /// Allocates the next monotonically increasing [`JobId`].
+    #[inline]
     pub fn alloc_job_id(&mut self) -> JobId {
         let id = JobId(self.next_job_id);
         self.next_job_id = self.next_job_id.saturating_add(1);
         id
     }
 
+    #[inline]
+    fn find_job_slot(&self, id: JobId) -> Option<usize> {
+        let jobs = &self.jobs;
+        self.job_index.get(id.0, |i| jobs[i].spec.id.0)
+    }
+
+    #[inline]
+    fn find_crate_slot(&self, cid: CrateId) -> Option<usize> {
+        let crates = &self.crates;
+        self.crate_index.get(cid.0, |i| crates[i].crate_id.0)
+    }
+
+    fn get_or_create_crate_slot(&mut self, cid: CrateId) -> usize {
+        if let Some(slot) = self.find_crate_slot(cid) {
+            return slot;
+        }
+        let slot = self.crates.len();
+        self.crates.push(CrateRecord {
+            crate_id: cid,
+            emit_meta_slot: NONE_U32,
+            codegen_slot: NONE_U32,
+            meta_slab_idx: NONE_U32,
+        });
+        let crates = &self.crates;
+        self.crate_index
+            .insert(cid.0, slot, crates.len(), |i| crates[i].crate_id.0);
+        slot
+    }
+
+    #[inline]
+    fn enqueue_ready_slot(&mut self, slot: u32, kind: JobKind) {
+        let prio = kind.priority();
+        self.ready_queues[prio].push_back(slot);
+        self.ready_mask |= 1u8 << prio;
+    }
+
+    #[inline]
+    fn peek_ready_slot(&self) -> Option<(usize, u32)> {
+        if self.ready_mask == 0 {
+            return None;
+        }
+        let prio = self.ready_mask.trailing_zeros() as usize;
+        self.ready_queues[prio].front().copied().map(|s| (prio, s))
+    }
+
+    #[inline]
+    fn pop_ready_from(&mut self, prio: usize) {
+        let _ = self.ready_queues[prio].pop_front();
+        if self.ready_queues[prio].is_empty() {
+            self.ready_mask &= !(1u8 << prio);
+        }
+    }
+
+    #[inline]
+    fn record_overhead(&mut self, ns: u64) {
+        self.overhead_total = self.overhead_total.saturating_add(1);
+        match self.overhead_hist.binary_search_by_key(&ns, |&(v, _)| v) {
+            Ok(i) => self.overhead_hist[i].1 = self.overhead_hist[i].1.saturating_add(1),
+            Err(i) => self.overhead_hist.insert(i, (ns, 1)),
+        }
+    }
+
     /// Submits a single compile job into the build DAG.
     pub fn submit_job(&mut self, job: CompileJob) -> Result<JobId, PoolError> {
         let id = job.id;
-        if self.jobs.contains_key(&id) {
+        if self.find_job_slot(id).is_some() {
             return Err(PoolError::DuplicateJobId(id));
         }
-        if id.0 >= self.next_job_id {
-            self.next_job_id = id.0.saturating_add(1);
-        }
 
+        // Validate all dependencies up front before mutating any state,
+        // caching up to 8 resolved slots on the stack to skip a second lookup.
         let mut remaining_deps = 0usize;
-        for &dep in &job.deps {
-            let dep_rec = self
-                .jobs
-                .get(&dep)
+        let mut stack_dep_slots = [0u32; 8];
+        let use_stack_cache = job.deps.len() <= stack_dep_slots.len();
+        for (i, &dep) in job.deps.iter().enumerate() {
+            let dep_slot = self
+                .find_job_slot(dep)
                 .ok_or(PoolError::UnknownDependency { job: id, dep })?;
-            if !matches!(dep_rec.state, JobState::Completed { .. }) {
+            if use_stack_cache {
+                stack_dep_slots[i] = dep_slot as u32;
+            }
+            if !matches!(self.jobs[dep_slot].state, JobState::Completed { .. }) {
                 remaining_deps += 1;
             }
         }
 
-        for &dep in &job.deps {
-            if let Some(dep_rec) = self.jobs.get_mut(&dep) {
-                dep_rec.dependents.push(id);
+        if id.0 >= self.next_job_id {
+            self.next_job_id = id.0.saturating_add(1);
+        }
+
+        let new_slot = self.jobs.len();
+        let new_slot_u32 = new_slot as u32;
+
+        // Wire reverse edges using dense job slots for O(1) wakeup.
+        if use_stack_cache {
+            for &dep_slot in &stack_dep_slots[..job.deps.len()] {
+                self.jobs[dep_slot as usize].dependents.push(new_slot_u32);
+            }
+        } else {
+            for &dep in &job.deps {
+                if let Some(dep_slot) = self.find_job_slot(dep) {
+                    self.jobs[dep_slot].dependents.push(new_slot_u32);
+                }
             }
         }
 
-        match job.kind {
+        let crate_id = job.crate_id;
+        let kind = job.kind;
+        match kind {
             JobKind::EmitMeta => {
-                self.crate_emit_meta_job.insert(job.crate_id, id);
+                let cslot = self.get_or_create_crate_slot(crate_id);
+                self.crates[cslot].emit_meta_slot = new_slot_u32;
             }
             JobKind::CodegenCranelift | JobKind::CodegenLlvm => {
-                self.crate_codegen_job.insert(job.crate_id, id);
+                let cslot = self.get_or_create_crate_slot(crate_id);
+                self.crates[cslot].codegen_slot = new_slot_u32;
             }
             _ => {}
         }
 
         let state = if remaining_deps == 0 {
-            self.enqueue_ready(id, job.kind);
+            self.enqueue_ready_slot(new_slot_u32, kind);
             JobState::Ready
         } else {
             JobState::Pending
         };
 
-        self.jobs.insert(
-            id,
-            JobRecord {
-                spec: job,
-                state,
-                remaining_deps,
-                dependents: Vec::new(),
-            },
-        );
+        self.jobs.push(JobRecord {
+            spec: job,
+            state,
+            remaining_deps,
+            dependents: Vec::new(),
+        });
+        let jobs = &self.jobs;
+        self.job_index
+            .insert(id.0, new_slot, jobs.len(), |i| jobs[i].spec.id.0);
+
         Ok(id)
     }
 
@@ -465,8 +660,11 @@ impl CompilerPool {
     ) -> Result<(JobId, JobId), PoolError> {
         let mut emit_deps = Vec::with_capacity(spec.upstream_crates.len());
         for &up in &spec.upstream_crates {
-            if let Some(&up_emit) = self.crate_emit_meta_job.get(&up) {
-                emit_deps.push(up_emit);
+            if let Some(cslot) = self.find_crate_slot(up) {
+                let emit_slot = self.crates[cslot].emit_meta_slot;
+                if emit_slot != NONE_U32 {
+                    emit_deps.push(self.jobs[emit_slot as usize].spec.id);
+                }
             }
         }
 
@@ -505,98 +703,146 @@ impl CompilerPool {
 
     /// Dispatches as many ready jobs as there are idle PKU-isolated workers.
     pub fn dispatch_ready(&mut self, now_ns: u64) -> Result<Vec<DispatchedJob>, PoolError> {
-        self.clock_ns = self.clock_ns.max(now_ns);
         let mut dispatched = Vec::new();
+        self.dispatch_ready_inner(now_ns, Some(&mut dispatched))?;
+        Ok(dispatched)
+    }
 
-        for w_idx in 0..self.workers.len() {
-            if !self.workers[w_idx].is_idle() {
-                continue;
-            }
-            let Some(job_id) = self.ready_queue.pop_front() else {
-                break;
-            };
+    fn dispatch_ready_inner(
+        &mut self,
+        now_ns: u64,
+        mut out: Option<&mut Vec<DispatchedJob>>,
+    ) -> Result<(), PoolError> {
+        self.clock_ns = self.clock_ns.max(now_ns);
+        if self.ready_mask == 0 {
+            return Ok(());
+        }
 
-            let (dep_meta_crates, arena_bytes, work_ns, kind) = {
-                let rec = self.jobs.get(&job_id).ok_or(PoolError::UnknownJob(job_id))?;
-                (
-                    rec.spec.dep_meta_crates.clone(),
-                    rec.spec.estimated_arena_bytes,
-                    rec.spec.estimated_work_ns,
-                    rec.spec.kind,
-                )
-            };
+        for word_idx in 0..self.idle_worker_bits.len() {
+            while self.ready_mask != 0 {
+                let word = self.idle_worker_bits[word_idx];
+                if word == 0 {
+                    break;
+                }
+                let bit = word.trailing_zeros() as usize;
+                let w_idx = (word_idx << 6) + bit;
 
-            // Acquire zero-copy SlabLease handles for all upstream `.rmeta` dependencies.
-            let mut leases = Vec::with_capacity(dep_meta_crates.len());
-            for up_crate in &dep_meta_crates {
-                if let Some(digest) = self.published_meta.get(up_crate).copied() {
-                    if let Some(lease) = self.meta_slab.acquire(&digest) {
-                        leases.push(lease);
+                let Some((prio, job_slot_u32)) = self.peek_ready_slot() else {
+                    break;
+                };
+                let job_slot = job_slot_u32 as usize;
+
+                let (job_id, arena_bytes, work_ns, kind) = {
+                    let rec = &self.jobs[job_slot];
+                    (
+                        rec.spec.id,
+                        rec.spec.estimated_arena_bytes,
+                        rec.spec.estimated_work_ns,
+                        rec.spec.kind,
+                    )
+                };
+
+                // Failure-atomicity check: validate arena capacity BEFORE popping
+                // from the ready queue or acquiring any SharedMetaSlab leases.
+                if !self.workers[w_idx].arena.can_fit_fresh_bytes(arena_bytes) {
+                    return Err(PoolError::ArenaError(ArenaError::CapacityExhausted {
+                        max_chunks: self.workers[w_idx].arena.config().max_chunks,
+                    }));
+                }
+
+                // Commit dequeue now that allocation is guaranteed to succeed.
+                self.pop_ready_from(prio);
+
+                // Acquire zero-copy SlabLease handles directly into the worker's
+                // reused Vec (zero per-dispatch heap allocation after warm-up).
+                let worker = &mut self.workers[w_idx];
+                let lease_indices = &mut self.worker_lease_indices[w_idx];
+                worker.active_leases.clear();
+                lease_indices.clear();
+
+                let dep_meta_crates = &self.jobs[job_slot].spec.dep_meta_crates;
+                let crates = &self.crates;
+                let crate_index = &self.crate_index;
+                for &up_crate in dep_meta_crates {
+                    if let Some(cslot) = crate_index.get(up_crate.0, |i| crates[i].crate_id.0) {
+                        let slab_idx = crates[cslot].meta_slab_idx;
+                        if slab_idx != NONE_U32 {
+                            if let Some(lease) = self.meta_slab.acquire_by_index(slab_idx) {
+                                worker.active_leases.push(lease);
+                                lease_indices.push(slab_idx);
+                            }
+                        }
                     }
                 }
-            }
 
-            // Deterministic SASOS resident dispatch overhead:
-            //   - PKU WRPKRU domain switch: ~20 ns
-            //   - Lock-free ring dequeue + worker wake: ~110 ns
-            //   - Zero-copy SlabLease bind per upstream crate: ~18 ns each
-            //   - Kind-specific context bind (Wasm sandbox / Wild linker): +40..80 ns
-            let kind_overhead = match kind {
-                JobKind::EmitMeta => 30,
-                JobKind::CodegenCranelift => 40,
-                JobKind::CodegenLlvm => 55,
-                JobKind::WildLink => 80,
-                JobKind::WasmProcMacro => 65,
-            };
-            let dispatch_overhead_ns = 130 + (leases.len() as u64) * 18 + kind_overhead;
-            let finish_ns = now_ns
-                .saturating_add(dispatch_overhead_ns)
-                .saturating_add(work_ns);
+                // Deterministic SASOS resident dispatch overhead:
+                //   - PKU WRPKRU domain switch: ~20 ns
+                //   - Lock-free ring dequeue + worker wake: ~110 ns
+                //   - Zero-copy SlabLease bind per upstream crate: ~18 ns each
+                //   - Kind-specific context bind (Wasm sandbox / Wild linker): +40..80 ns
+                let kind_overhead = match kind {
+                    JobKind::EmitMeta => 30,
+                    JobKind::CodegenCranelift => 40,
+                    JobKind::CodegenLlvm => 55,
+                    JobKind::WildLink => 80,
+                    JobKind::WasmProcMacro => 65,
+                };
+                let leases_acquired = worker.active_leases.len();
+                let dispatch_overhead_ns = 130u64
+                    .saturating_add((leases_acquired as u64).saturating_mul(18))
+                    .saturating_add(kind_overhead);
+                let finish_ns = now_ns
+                    .saturating_add(dispatch_overhead_ns)
+                    .saturating_add(work_ns);
 
-            // Allocate scratch memory in the worker's PKU-isolated 2 MiB bump arena.
-            let worker = &mut self.workers[w_idx];
-            let chunk_cap = worker.arena.config().backing_chunk_size;
-            let mut remaining = arena_bytes;
-            while remaining > 0 {
-                let slice_len = remaining.min(chunk_cap);
-                let _ = worker
-                    .arena
-                    .alloc_raw(slice_len, DEFAULT_ALIGN)
-                    .map_err(PoolError::ArenaError)?;
-                remaining -= slice_len;
-            }
+                // Allocate scratch memory in the worker's PKU-isolated 2 MiB bump arena.
+                let chunk_cap = worker.arena.config().backing_chunk_size;
+                let mut remaining = arena_bytes;
+                while remaining > 0 {
+                    let slice_len = remaining.min(chunk_cap);
+                    let _ = worker
+                        .arena
+                        .alloc_raw(slice_len, DEFAULT_ALIGN)
+                        .map_err(PoolError::ArenaError)?;
+                    remaining -= slice_len;
+                }
 
-            worker.active_job = Some(job_id);
-            worker.active_leases = leases;
+                worker.active_job = Some(job_id);
+                let worker_id = worker.id;
+                let pinned_core = worker.pinned_core;
+                let pku_key = worker.pku_key;
 
-            let leases_acquired = worker.active_leases.len();
-            let worker_id = worker.id;
-            let pinned_core = worker.pinned_core;
-            let pku_key = worker.pku_key;
+                // Flip worker state from idle -> busy in O(1) bitsets.
+                let bit_mask = 1u64 << bit;
+                self.idle_worker_bits[word_idx] &= !bit_mask;
+                self.busy_worker_bits[word_idx] |= bit_mask;
+                self.worker_finish_ns[w_idx] = finish_ns;
+                self.worker_active_slot[w_idx] = job_slot_u32;
 
-            if let Some(rec) = self.jobs.get_mut(&job_id) {
-                rec.state = JobState::Running {
+                self.jobs[job_slot].state = JobState::Running {
                     worker_id,
                     start_ns: now_ns,
                     finish_ns,
                 };
+
+                self.execve_avoided = self.execve_avoided.saturating_add(1);
+                self.record_overhead(dispatch_overhead_ns);
+
+                if let Some(ref mut list) = out {
+                    list.push(DispatchedJob {
+                        job_id,
+                        worker_id,
+                        pinned_core,
+                        pku_key,
+                        leases_acquired,
+                        dispatch_overhead_ns,
+                        finish_ns,
+                    });
+                }
             }
-
-            self.execve_avoided = self.execve_avoided.saturating_add(1);
-            self.dispatch_overheads_ns.push(dispatch_overhead_ns);
-
-            dispatched.push(DispatchedJob {
-                job_id,
-                worker_id,
-                pinned_core,
-                pku_key,
-                leases_acquired,
-                dispatch_overhead_ns,
-                finish_ns,
-            });
         }
 
-        Ok(dispatched)
+        Ok(())
     }
 
     /// Completes a running job, publishing `.rmeta` or hinting `.rcgu.o` cold
@@ -608,47 +854,81 @@ impl CompilerPool {
         meta_payload: Option<&[u8]>,
         object_payload: Option<&[u8]>,
     ) -> Result<CompletionReport, PoolError> {
+        let slot = self
+            .find_job_slot(job_id)
+            .ok_or(PoolError::UnknownJob(job_id))?;
+        let mut woken_jobs = Vec::new();
+        let (worker_id, published_meta, cold_hint, pipelined_wakeups) = self.complete_job_slot(
+            slot,
+            now_ns,
+            meta_payload,
+            object_payload,
+            Some(&mut woken_jobs),
+        )?;
+        Ok(CompletionReport {
+            job_id,
+            worker_id,
+            published_meta,
+            cold_hint,
+            woken_jobs,
+            pipelined_wakeups,
+        })
+    }
+
+    fn complete_job_slot(
+        &mut self,
+        job_slot: usize,
+        now_ns: u64,
+        meta_payload: Option<&[u8]>,
+        object_payload: Option<&[u8]>,
+        mut out_woken: Option<&mut Vec<JobId>>,
+    ) -> Result<(WorkerId, Option<ContentDigest>, Option<ColdRange>, u64), PoolError> {
         self.clock_ns = self.clock_ns.max(now_ns);
 
-        let (worker_id, start_ns, crate_id, crate_name, kind, dep_count, dependents) = {
-            let rec = self.jobs.get(&job_id).ok_or(PoolError::UnknownJob(job_id))?;
+        let (job_id, worker_id, start_ns, crate_id, kind, dep_count) = {
+            let rec = &self.jobs[job_slot];
             let (worker_id, start_ns) = match rec.state {
                 JobState::Running {
                     worker_id,
                     start_ns,
                     ..
                 } => (worker_id, start_ns),
-                _ => return Err(PoolError::JobNotRunning(job_id)),
+                _ => return Err(PoolError::JobNotRunning(rec.spec.id)),
             };
             (
+                rec.spec.id,
                 worker_id,
                 start_ns,
                 rec.spec.crate_id,
-                rec.spec.crate_name.clone(),
                 rec.spec.kind,
                 rec.spec.dep_meta_crates.len() as u32,
-                rec.dependents.clone(),
             )
         };
-
+        let _ = job_id;
         let w_idx = worker_id.0 as usize;
 
         // 1. If EmitMeta: publish immutable `.rmeta` into SharedMetaSlab immediately.
         let published_meta = if kind == JobKind::EmitMeta {
             let bytes = meta_payload.unwrap_or(&[]);
+            let crate_name = self.jobs[job_slot].spec.crate_name.clone();
+            let crate_hash = fnv1a_64(bytes);
             let header = ParsedMetaHeader {
                 crate_name,
-                crate_hash: fnv1a_64(bytes),
-                symbol_count: (bytes.len() / 32).max(1) as u32,
+                crate_hash,
+                symbol_count: (bytes.len() / 32).max(1).min(u32::MAX as usize) as u32,
                 dep_count,
                 abi_version: 1,
             };
-            let lease = self
-                .meta_slab
-                .publish(SlabKind::CrateRmeta, bytes, Some(header));
+            let (lease, slab_idx) = self.meta_slab.publish_indexed_with_fnv1a(
+                SlabKind::CrateRmeta,
+                bytes,
+                crate_hash,
+                Some(header),
+            );
             // Release publisher's transient lease; immutable bytes stay resident.
-            self.meta_slab.release(&lease);
-            self.published_meta.insert(crate_id, lease.digest);
+            self.meta_slab.release_by_index(slab_idx);
+            let cslot = self.get_or_create_crate_slot(crate_id);
+            self.crates[cslot].meta_slab_idx = slab_idx;
             Some(lease.digest)
         } else {
             None
@@ -685,12 +965,15 @@ impl CompilerPool {
             _ => None,
         };
 
-        // 3. Release worker's zero-copy SlabLeases and perform O(1) HugePageArena::reset().
+        // 3. Release worker's zero-copy SlabLeases in O(1) and perform O(1) HugePageArena::reset().
         {
             let worker = &mut self.workers[w_idx];
-            for lease in worker.active_leases.drain(..) {
-                self.meta_slab.release(&lease);
+            let lease_indices = &mut self.worker_lease_indices[w_idx];
+            for &slab_idx in lease_indices.iter() {
+                self.meta_slab.release_by_index(slab_idx);
             }
+            lease_indices.clear();
+            worker.active_leases.clear();
             worker.arena.reset();
             worker.active_job = None;
             worker.jobs_completed = worker.jobs_completed.saturating_add(1);
@@ -698,48 +981,50 @@ impl CompilerPool {
                 .total_busy_ns
                 .saturating_add(now_ns.saturating_sub(start_ns));
         }
+        let word_idx = w_idx >> 6;
+        let bit_mask = 1u64 << (w_idx & 63);
+        self.busy_worker_bits[word_idx] &= !bit_mask;
+        self.idle_worker_bits[word_idx] |= bit_mask;
+        self.worker_finish_ns[w_idx] = u64::MAX;
+        self.worker_active_slot[w_idx] = NONE_U32;
         self.arena_resets = self.arena_resets.saturating_add(1);
 
         // 4. Mark job completed.
-        if let Some(rec) = self.jobs.get_mut(&job_id) {
-            rec.state = JobState::Completed {
-                worker_id,
-                finish_ns: now_ns,
-                meta_digest: published_meta,
-            };
-        }
+        self.jobs[job_slot].state = JobState::Completed {
+            worker_id,
+            finish_ns: now_ns,
+            meta_digest: published_meta,
+        };
         self.jobs_completed = self.jobs_completed.saturating_add(1);
 
         // Check whether this crate's own Codegen* is still not completed (for pipelined wakeup telemetry).
         let own_codegen_still_incomplete = if kind == JobKind::EmitMeta {
-            self.crate_codegen_job.get(&crate_id).is_some_and(|cg_id| {
-                self.jobs
-                    .get(cg_id)
-                    .is_some_and(|r| !matches!(r.state, JobState::Completed { .. }))
+            self.find_crate_slot(crate_id).is_some_and(|cslot| {
+                let cg_slot = self.crates[cslot].codegen_slot;
+                cg_slot != NONE_U32
+                    && !matches!(self.jobs[cg_slot as usize].state, JobState::Completed { .. })
             })
         } else {
             false
         };
 
-        // 5. Wake dependent jobs whose dependencies are now all satisfied.
-        let mut woken_jobs = Vec::new();
+        // 5. Wake dependent jobs directly via dense job slots (zero Vec clone, zero map lookup).
+        let dep_len = self.jobs[job_slot].dependents.len();
         let mut new_pipelined = 0u64;
-        for dep_id in dependents {
-            let maybe_ready = if let Some(dep_rec) = self.jobs.get_mut(&dep_id) {
-                dep_rec.remaining_deps = dep_rec.remaining_deps.saturating_sub(1);
-                if dep_rec.remaining_deps == 0 && dep_rec.state == JobState::Pending {
-                    dep_rec.state = JobState::Ready;
-                    Some((dep_rec.spec.kind, dep_rec.spec.crate_id))
-                } else {
-                    None
+        for i in 0..dep_len {
+            let dep_slot_u32 = self.jobs[job_slot].dependents[i];
+            let dep_slot = dep_slot_u32 as usize;
+            let dep_rec = &mut self.jobs[dep_slot];
+            dep_rec.remaining_deps = dep_rec.remaining_deps.saturating_sub(1);
+            if dep_rec.remaining_deps == 0 && dep_rec.state == JobState::Pending {
+                dep_rec.state = JobState::Ready;
+                let dep_kind = dep_rec.spec.kind;
+                let dep_crate = dep_rec.spec.crate_id;
+                let dep_job_id = dep_rec.spec.id;
+                self.enqueue_ready_slot(dep_slot_u32, dep_kind);
+                if let Some(ref mut woken) = out_woken {
+                    woken.push(dep_job_id);
                 }
-            } else {
-                None
-            };
-
-            if let Some((dep_kind, dep_crate)) = maybe_ready {
-                self.enqueue_ready(dep_id, dep_kind);
-                woken_jobs.push(dep_id);
                 if own_codegen_still_incomplete && dep_crate != crate_id {
                     new_pipelined += 1;
                 }
@@ -747,69 +1032,83 @@ impl CompilerPool {
         }
         self.pipelined_wakeups = self.pipelined_wakeups.saturating_add(new_pipelined);
 
-        Ok(CompletionReport {
-            job_id,
-            worker_id,
-            published_meta,
-            cold_hint,
-            woken_jobs,
-            pipelined_wakeups: new_pipelined,
-        })
+        Ok((worker_id, published_meta, cold_hint, new_pipelined))
     }
 
     /// Runs a deterministic discrete-event simulation until all submitted jobs
     /// complete, returning full pool telemetry.
     pub fn run_simulation(&mut self) -> Result<PoolMetrics, PoolError> {
         let total_jobs = self.jobs.len() as u64;
+        let mut finishing: Vec<(JobId, usize)> = Vec::with_capacity(self.workers.len());
+        let mut payload_scratch: Vec<u8> = Vec::new();
 
         while self.jobs_completed < total_jobs {
             let now = self.clock_ns;
-            let _ = self.dispatch_ready(now)?;
+            self.dispatch_ready_inner(now, None)?;
 
-            // Find the earliest finishing active job.
-            let mut next_finish: Option<u64> = None;
-            for rec in self.jobs.values() {
-                if let JobState::Running { finish_ns, .. } = rec.state {
-                    next_finish = Some(match next_finish {
-                        Some(cur) => cur.min(finish_ns),
-                        None => finish_ns,
-                    });
+            // Find earliest finishing active worker via O(W_busy) bitset scan.
+            let mut finish_time = u64::MAX;
+            for (word_idx, &word_val) in self.busy_worker_bits.iter().enumerate() {
+                let mut bits = word_val;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let w_idx = (word_idx << 6) + bit;
+                    let t = self.worker_finish_ns[w_idx];
+                    if t < finish_time {
+                        finish_time = t;
+                    }
                 }
             }
 
-            let Some(finish_time) = next_finish else {
+            if finish_time == u64::MAX {
                 return Err(PoolError::DependencyCycle);
-            };
+            }
             self.clock_ns = finish_time;
 
-            // Collect all jobs finishing at `finish_time` in deterministic JobId order.
-            let finishing: Vec<(JobId, CrateId, JobKind, usize, usize)> = self
-                .jobs
-                .iter()
-                .filter_map(|(&jid, rec)| match rec.state {
-                    JobState::Running { finish_ns, .. } if finish_ns == finish_time => Some((
-                        jid,
-                        rec.spec.crate_id,
-                        rec.spec.kind,
-                        rec.spec.output_meta_bytes,
-                        rec.spec.output_object_bytes,
-                    )),
-                    _ => None,
-                })
-                .collect();
+            // Collect all workers finishing at `finish_time` into the reused scratch Vec.
+            finishing.clear();
+            for (word_idx, &word_val) in self.busy_worker_bits.iter().enumerate() {
+                let mut bits = word_val;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let w_idx = (word_idx << 6) + bit;
+                    if self.worker_finish_ns[w_idx] == finish_time {
+                        let slot = self.worker_active_slot[w_idx] as usize;
+                        finishing.push((self.jobs[slot].spec.id, slot));
+                    }
+                }
+            }
 
-            for (jid, cid, kind, meta_len, obj_len) in finishing {
+            // Preserve deterministic JobId completion order when multiple workers tie.
+            if finishing.len() > 1 {
+                finishing.sort_unstable_by_key(|&(jid, _)| jid);
+            }
+
+            for &(_, slot) in &finishing {
+                let (cid, kind, meta_len, obj_len) = {
+                    let spec = &self.jobs[slot].spec;
+                    (
+                        spec.crate_id,
+                        spec.kind,
+                        spec.output_meta_bytes,
+                        spec.output_object_bytes,
+                    )
+                };
                 match kind {
                     JobKind::EmitMeta => {
-                        let payload = synthesize_deterministic_payload(cid.0, 0xA5, meta_len);
-                        let _ = self.complete_job(jid, finish_time, Some(&payload), None)?;
+                        let payload =
+                            synthesize_deterministic_payload_into(&mut payload_scratch, cid.0, 0xA5, meta_len);
+                        let _ = self.complete_job_slot(slot, finish_time, Some(payload), None, None)?;
                     }
                     JobKind::CodegenCranelift | JobKind::CodegenLlvm => {
-                        let payload = synthesize_deterministic_payload(cid.0, 0x5A, obj_len);
-                        let _ = self.complete_job(jid, finish_time, None, Some(&payload))?;
+                        let payload =
+                            synthesize_deterministic_payload_into(&mut payload_scratch, cid.0, 0x5A, obj_len);
+                        let _ = self.complete_job_slot(slot, finish_time, None, Some(payload), None)?;
                     }
                     _ => {
-                        let _ = self.complete_job(jid, finish_time, None, None)?;
+                        let _ = self.complete_job_slot(slot, finish_time, None, None, None)?;
                     }
                 }
             }
@@ -822,7 +1121,7 @@ impl CompilerPool {
     /// dispatch overhead and zero-copy slab savings.
     pub fn metrics(&self) -> PoolMetrics {
         let slab_stats = self.meta_slab.stats();
-        let (p50, p99) = percentiles(&self.dispatch_overheads_ns);
+        let (p50, p99) = percentiles_from_hist(&self.overhead_hist, self.overhead_total);
 
         let mut peak_hwm = 0usize;
         let mut total_busy = 0u64;
@@ -840,7 +1139,7 @@ impl CompilerPool {
         }
 
         let parallelism_factor_x100 = if self.clock_ns > 0 {
-            total_busy.saturating_mul(100) / self.clock_ns
+            (((total_busy as u128) * 100) / (self.clock_ns as u128)).min(u64::MAX as u128) as u64
         } else {
             0
         };
@@ -862,47 +1161,113 @@ impl CompilerPool {
             unique_pku_keys_used: pku_mask.count_ones() as usize,
         }
     }
-
-    /// Inserts a ready job into the priority-ordered ready queue (critical-path
-    /// `WasmProcMacro` and `EmitMeta` ahead of `Codegen*` and `WildLink`).
-    fn enqueue_ready(&mut self, job_id: JobId, kind: JobKind) {
-        let prio = kind.priority();
-        let pos = self
-            .ready_queue
-            .iter()
-            .position(|&existing_id| {
-                self.jobs
-                    .get(&existing_id)
-                    .is_some_and(|r| r.spec.kind.priority() > prio)
-            })
-            .unwrap_or(self.ready_queue.len());
-        self.ready_queue.insert(pos, job_id);
-    }
 }
 
-fn synthesize_deterministic_payload(crate_id: u32, salt: u8, len: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; len];
-    let mut state = (crate_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (salt as u64);
-    for (i, byte) in buf.iter_mut().enumerate() {
-        if i < 4 {
-            *byte = crate_id.to_le_bytes()[i];
-        } else {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+const LCG_A: u64 = 6364136223846793005;
+
+const fn lcg_jump(steps: u32) -> (u64, u64) {
+    let mut mul = 1u64;
+    let mut add = 0u64;
+    let mut i = 0;
+    while i < steps {
+        mul = mul.wrapping_mul(LCG_A);
+        add = add.wrapping_mul(LCG_A).wrapping_add(1);
+        i += 1;
+    }
+    (mul, add)
+}
+
+const LCG_JUMP8: (u64, u64) = lcg_jump(8);
+
+/// Fills `buf[..len]` with deterministic pseudo-random bytes (reusing allocation
+/// and using 8-lane jump-ahead ILP for bit-exact LCG generation).
+fn synthesize_deterministic_payload_into(
+    buf: &mut Vec<u8>,
+    crate_id: u32,
+    salt: u8,
+    len: usize,
+) -> &[u8] {
+    if buf.len() < len {
+        buf.resize(len, 0);
+    }
+    let slice = &mut buf[..len];
+    let id_bytes = crate_id.to_le_bytes();
+    let head = len.min(4);
+    slice[..head].copy_from_slice(&id_bytes[..head]);
+    if len <= 4 {
+        return slice;
+    }
+
+    let mut state = (crate_id as u64).wrapping_mul(FIB_HASH_MULT) ^ (salt as u64);
+    let tail = &mut slice[4..];
+    if tail.len() >= 8 {
+        let mut s0 = state.wrapping_mul(LCG_A).wrapping_add(1);
+        let mut s1 = s0.wrapping_mul(LCG_A).wrapping_add(1);
+        let mut s2 = s1.wrapping_mul(LCG_A).wrapping_add(1);
+        let mut s3 = s2.wrapping_mul(LCG_A).wrapping_add(1);
+        let mut s4 = s3.wrapping_mul(LCG_A).wrapping_add(1);
+        let mut s5 = s4.wrapping_mul(LCG_A).wrapping_add(1);
+        let mut s6 = s5.wrapping_mul(LCG_A).wrapping_add(1);
+        let mut s7 = s6.wrapping_mul(LCG_A).wrapping_add(1);
+        let (a8, c8) = LCG_JUMP8;
+        let mut chunks = tail.chunks_exact_mut(8);
+        for c in &mut chunks {
+            c[0] = (s0 >> 56) as u8;
+            c[1] = (s1 >> 56) as u8;
+            c[2] = (s2 >> 56) as u8;
+            c[3] = (s3 >> 56) as u8;
+            c[4] = (s4 >> 56) as u8;
+            c[5] = (s5 >> 56) as u8;
+            c[6] = (s6 >> 56) as u8;
+            c[7] = (s7 >> 56) as u8;
+            state = s7;
+            s0 = s0.wrapping_mul(a8).wrapping_add(c8);
+            s1 = s1.wrapping_mul(a8).wrapping_add(c8);
+            s2 = s2.wrapping_mul(a8).wrapping_add(c8);
+            s3 = s3.wrapping_mul(a8).wrapping_add(c8);
+            s4 = s4.wrapping_mul(a8).wrapping_add(c8);
+            s5 = s5.wrapping_mul(a8).wrapping_add(c8);
+            s6 = s6.wrapping_mul(a8).wrapping_add(c8);
+            s7 = s7.wrapping_mul(a8).wrapping_add(c8);
+        }
+        for byte in chunks.into_remainder() {
+            state = state.wrapping_mul(LCG_A).wrapping_add(1);
+            *byte = (state >> 56) as u8;
+        }
+    } else {
+        for byte in tail {
+            state = state.wrapping_mul(LCG_A).wrapping_add(1);
             *byte = (state >> 56) as u8;
         }
     }
-    buf
+    slice
 }
 
-fn percentiles(samples: &[u64]) -> (u64, u64) {
-    if samples.is_empty() {
+#[inline]
+fn percentiles_from_hist(hist: &[(u64, u64)], total: u64) -> (u64, u64) {
+    if total == 0 || hist.is_empty() {
         return (0, 0);
     }
-    let mut sorted = samples.to_vec();
-    sorted.sort_unstable();
-    let n = sorted.len();
-    let p50 = sorted[(n - 1) * 50 / 100];
-    let p99 = sorted[(n - 1) * 99 / 100];
+    let n_minus_1 = total - 1;
+    let target_p50 = ((n_minus_1 as u128) * 50 / 100) as u64;
+    let target_p99 = ((n_minus_1 as u128) * 99 / 100) as u64;
+
+    let mut acc = 0u64;
+    let mut p50 = hist[0].0;
+    let mut found_p50 = false;
+    let mut p99 = hist[hist.len() - 1].0;
+
+    for &(val, count) in hist {
+        acc = acc.saturating_add(count);
+        if !found_p50 && acc > target_p50 {
+            p50 = val;
+            found_p50 = true;
+        }
+        if acc > target_p99 {
+            p99 = val;
+            break;
+        }
+    }
     (p50, p99)
 }
 
@@ -1018,11 +1383,12 @@ mod tests {
         let mut pool = CompilerPool::new(host_pool_config(12)).unwrap();
 
         // Pre-seed shared source slices in SharedMetaSlab.
+        let mut scratch = Vec::new();
         for i in 0..8u32 {
-            let src = synthesize_deterministic_payload(1000 + i, 0x33, 4096);
+            let src = synthesize_deterministic_payload_into(&mut scratch, 1000 + i, 0x33, 4096);
             let lease = pool
                 .meta_slab_mut()
-                .publish(SlabKind::SourceSlice, &src, None);
+                .publish(SlabKind::SourceSlice, src, None);
             pool.meta_slab_mut().release(&lease);
         }
 
@@ -1083,15 +1449,20 @@ mod tests {
                 if layer == 0 {
                     let pm_job = proc_macro_jobs[(col % 4) as usize];
                     // Add explicit dependency from pm_job -> emit_id
-                    if let Some(pm_rec) = pool.jobs.get_mut(&pm_job) {
-                        pm_rec.dependents.push(emit_id);
+                    if let (Some(pm_slot), Some(em_slot)) =
+                        (pool.find_job_slot(pm_job), pool.find_job_slot(emit_id))
+                    {
+                        let em_slot_u32 = em_slot as u32;
+                        pool.jobs[pm_slot].dependents.push(em_slot_u32);
+                        pool.jobs[em_slot].spec.deps.push(pm_job);
+                        pool.jobs[em_slot].remaining_deps += 1;
+                        pool.jobs[em_slot].state = JobState::Pending;
+                        let prio = pool.jobs[em_slot].spec.kind.priority();
+                        pool.ready_queues[prio].retain(|&slot| slot != em_slot_u32);
+                        if pool.ready_queues[prio].is_empty() {
+                            pool.ready_mask &= !(1u8 << prio);
+                        }
                     }
-                    if let Some(em_rec) = pool.jobs.get_mut(&emit_id) {
-                        em_rec.spec.deps.push(pm_job);
-                        em_rec.remaining_deps += 1;
-                        em_rec.state = JobState::Pending;
-                    }
-                    pool.ready_queue.retain(|&id| id != emit_id);
                 }
 
                 all_codegen_jobs.push(cg_id);
@@ -1158,5 +1529,49 @@ mod tests {
             CompilerPool::new(bad_cfg),
             Err(PoolError::InvalidConfig(_))
         ));
+
+        // Construct an explicit 2-job dependency cycle and verify run_simulation detects it.
+        let mut pool = CompilerPool::new(host_pool_config(2)).unwrap();
+        let j1 = pool.alloc_job_id();
+        let j2 = pool.alloc_job_id();
+        pool.submit_job(CompileJob {
+            id: j1,
+            crate_id: CrateId(1),
+            crate_name: String::from("cyc_a"),
+            kind: JobKind::EmitMeta,
+            deps: Vec::new(),
+            dep_meta_crates: Vec::new(),
+            estimated_arena_bytes: 4096,
+            output_meta_bytes: 1024,
+            output_object_bytes: 0,
+            estimated_work_ns: 1000,
+        })
+        .unwrap();
+        pool.submit_job(CompileJob {
+            id: j2,
+            crate_id: CrateId(2),
+            crate_name: String::from("cyc_b"),
+            kind: JobKind::EmitMeta,
+            deps: vec![j1],
+            dep_meta_crates: Vec::new(),
+            estimated_arena_bytes: 4096,
+            output_meta_bytes: 1024,
+            output_object_bytes: 0,
+            estimated_work_ns: 1000,
+        })
+        .unwrap();
+        // Close the cycle j2 -> j1 and remove j1 from ready queue.
+        let s1 = pool.find_job_slot(j1).unwrap();
+        let s2 = pool.find_job_slot(j2).unwrap();
+        pool.jobs[s2].dependents.push(s1 as u32);
+        pool.jobs[s1].remaining_deps = 1;
+        pool.jobs[s1].state = JobState::Pending;
+        let prio = pool.jobs[s1].spec.kind.priority();
+        pool.ready_queues[prio].retain(|&slot| slot != s1 as u32);
+        if pool.ready_queues[prio].is_empty() {
+            pool.ready_mask &= !(1u8 << prio);
+        }
+
+        assert_eq!(pool.run_simulation(), Err(PoolError::DependencyCycle));
     }
 }

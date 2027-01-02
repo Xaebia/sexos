@@ -168,12 +168,13 @@ pub struct ColdRange {
 impl ColdRange {
     /// Returns the 4 KiB page-aligned `(start_vaddr, aligned_len)` covering this range
     /// for Denim's `denim::pack` page compressor.
+    #[inline]
     pub fn page_aligned_range(&self) -> (u64, usize) {
         let page = PAGE_SIZE as u64;
         let start = self.vaddr & !(page - 1);
         let end = self.vaddr.saturating_add(self.len as u64);
         let aligned_end = (end.saturating_add(page - 1)) & !(page - 1);
-        (start, (aligned_end - start) as usize)
+        (start, aligned_end.saturating_sub(start) as usize)
     }
 }
 
@@ -207,6 +208,11 @@ pub struct ArenaStats {
 pub struct HugePageArena {
     config: ArenaConfig,
     chunks: Vec<Vec<u8>>,
+    /// High-water offset ever handed out in each chunk since allocation.
+    /// Bytes at offsets `>= chunk_dirty_end[c]` are guaranteed zeroed from the
+    /// initial `vec![0u8; backing_chunk_size]`, eliminating redundant double-zeroing
+    /// on first-touch `alloc_zeroed`.
+    chunk_dirty_end: Vec<usize>,
     current_chunk: usize,
     current_offset: usize,
     live_bytes: usize,
@@ -214,6 +220,8 @@ pub struct HugePageArena {
     alloc_count: u64,
     reset_count: u64,
     cold_ranges: Vec<ColdRange>,
+    /// Index of the first cold range not yet acknowledged by Denim (O(1) ack cursor).
+    first_unacked_cold: usize,
     cold_ranges_hinted: u64,
     cold_bytes_hinted: u64,
 }
@@ -224,9 +232,12 @@ impl HugePageArena {
         config.validate()?;
         let mut chunks = Vec::with_capacity(1);
         chunks.push(vec![0u8; config.backing_chunk_size]);
+        let mut chunk_dirty_end = Vec::with_capacity(1);
+        chunk_dirty_end.push(0);
         Ok(Self {
             config,
             chunks,
+            chunk_dirty_end,
             current_chunk: 0,
             current_offset: 0,
             live_bytes: 0,
@@ -234,6 +245,7 @@ impl HugePageArena {
             alloc_count: 0,
             reset_count: 0,
             cold_ranges: Vec::new(),
+            first_unacked_cold: 0,
             cold_ranges_hinted: 0,
             cold_bytes_hinted: 0,
         })
@@ -260,28 +272,47 @@ impl HugePageArena {
     /// Computes the 2 MiB-aligned `GLOBAL_VAS` virtual address of `chunk_index`.
     #[inline]
     pub fn chunk_base_vaddr(&self, chunk_index: usize) -> u64 {
-        self.config
-            .base_vaddr
-            .saturating_add((chunk_index as u64).saturating_mul(self.config.logical_page_size as u64))
+        self.config.base_vaddr.saturating_add(
+            (chunk_index as u64).saturating_mul(self.config.logical_page_size as u64),
+        )
     }
 
-    /// O(1) bump allocation of `len` bytes aligned to `align`.
-    pub fn alloc_raw(&mut self, len: usize, align: usize) -> Result<ArenaAllocation, ArenaError> {
-        if !align.is_power_of_two() || align > self.config.backing_chunk_size {
+    /// Checks whether a freshly reset arena can accommodate `total_bytes` split
+    /// into chunk-sized `alloc_raw(_, DEFAULT_ALIGN)` slices without failing.
+    #[inline]
+    pub(crate) fn can_fit_fresh_bytes(&self, total_bytes: usize) -> bool {
+        if total_bytes == 0 {
+            return true;
+        }
+        let chunk_cap = self.config.backing_chunk_size;
+        let needed_chunks = total_bytes.div_ceil(chunk_cap);
+        needed_chunks <= self.config.max_chunks
+    }
+
+    #[inline]
+    fn alloc_raw_with_prev_dirty(
+        &mut self,
+        len: usize,
+        align: usize,
+    ) -> Result<(ArenaAllocation, usize), ArenaError> {
+        let chunk_cap = self.config.backing_chunk_size;
+        if !align.is_power_of_two() || align > chunk_cap {
             return Err(ArenaError::InvalidAlign(align));
         }
-        if len > self.config.backing_chunk_size {
+        if len > chunk_cap {
             return Err(ArenaError::AllocationTooLarge {
                 requested: len,
-                chunk_capacity: self.config.backing_chunk_size,
+                chunk_capacity: chunk_cap,
             });
         }
 
-        let aligned_offset = align_up(self.current_offset, align);
-        let (chunk_index, offset) =
-            if aligned_offset.saturating_add(len) <= self.config.backing_chunk_size {
-                (self.current_chunk, aligned_offset)
-            } else {
+        let (chunk_index, offset, padding) = match align_up_checked(self.current_offset, align)
+            .and_then(|aligned| aligned.checked_add(len).map(|end| (aligned, end)))
+        {
+            Some((aligned, end)) if end <= chunk_cap => {
+                (self.current_chunk, aligned, aligned - self.current_offset)
+            }
+            _ => {
                 let next_chunk = self.current_chunk + 1;
                 if next_chunk >= self.config.max_chunks {
                     return Err(ArenaError::CapacityExhausted {
@@ -289,19 +320,16 @@ impl HugePageArena {
                     });
                 }
                 if next_chunk >= self.chunks.len() {
-                    self.chunks.push(vec![0u8; self.config.backing_chunk_size]);
+                    self.chunks.push(vec![0u8; chunk_cap]);
+                    self.chunk_dirty_end.push(0);
                 }
                 self.current_chunk = next_chunk;
                 self.current_offset = 0;
-                (next_chunk, 0)
-            };
+                (next_chunk, 0, 0)
+            }
+        };
 
         let new_offset = offset + len;
-        let padding = if chunk_index == self.current_chunk {
-            offset.saturating_sub(self.current_offset)
-        } else {
-            0
-        };
         self.current_offset = new_offset;
         self.live_bytes = self.live_bytes.saturating_add(padding).saturating_add(len);
         if self.live_bytes > self.high_water_mark_bytes {
@@ -309,42 +337,60 @@ impl HugePageArena {
         }
         self.alloc_count = self.alloc_count.saturating_add(1);
 
+        let dirty_slot = &mut self.chunk_dirty_end[chunk_index];
+        let prev_dirty = *dirty_slot;
+        if new_offset > prev_dirty {
+            *dirty_slot = new_offset;
+        }
+
         let vaddr = self.chunk_base_vaddr(chunk_index).saturating_add(offset as u64);
-        Ok(ArenaAllocation {
-            chunk_index,
-            offset,
-            len,
-            vaddr,
-        })
+        Ok((
+            ArenaAllocation {
+                chunk_index,
+                offset,
+                len,
+                vaddr,
+            },
+            prev_dirty,
+        ))
+    }
+
+    /// O(1) bump allocation of `len` bytes aligned to `align`.
+    #[inline]
+    pub fn alloc_raw(&mut self, len: usize, align: usize) -> Result<ArenaAllocation, ArenaError> {
+        self.alloc_raw_with_prev_dirty(len, align).map(|(alloc, _)| alloc)
     }
 
     /// O(1) bump allocation initialized by copying `data`.
+    #[inline]
     pub fn alloc_slice(
         &mut self,
         data: &[u8],
         align: usize,
     ) -> Result<ArenaAllocation, ArenaError> {
         let alloc = self.alloc_raw(data.len(), align)?;
-        if let Some(dst) = self.slice_mut(&alloc) {
-            dst.copy_from_slice(data);
-        }
+        let end = alloc.offset + data.len();
+        self.chunks[alloc.chunk_index][alloc.offset..end].copy_from_slice(data);
         Ok(alloc)
     }
 
     /// O(1) bump allocation guaranteed to be zero-initialized.
+    #[inline]
     pub fn alloc_zeroed(
         &mut self,
         len: usize,
         align: usize,
     ) -> Result<ArenaAllocation, ArenaError> {
-        let alloc = self.alloc_raw(len, align)?;
-        if let Some(dst) = self.slice_mut(&alloc) {
-            dst.fill(0);
+        let (alloc, prev_dirty) = self.alloc_raw_with_prev_dirty(len, align)?;
+        let zero_end = (alloc.offset + len).min(prev_dirty);
+        if zero_end > alloc.offset {
+            self.chunks[alloc.chunk_index][alloc.offset..zero_end].fill(0);
         }
         Ok(alloc)
     }
 
     /// Returns a read-only view of a live allocation.
+    #[inline]
     pub fn slice(&self, alloc: &ArenaAllocation) -> Option<&[u8]> {
         let chunk = self.chunks.get(alloc.chunk_index)?;
         let end = alloc.offset.checked_add(alloc.len)?;
@@ -352,6 +398,7 @@ impl HugePageArena {
     }
 
     /// Returns a mutable view of a live allocation.
+    #[inline]
     pub fn slice_mut(&mut self, alloc: &ArenaAllocation) -> Option<&mut [u8]> {
         let chunk = self.chunks.get_mut(alloc.chunk_index)?;
         let end = alloc.offset.checked_add(alloc.len)?;
@@ -360,6 +407,7 @@ impl HugePageArena {
 
     /// Records a completed buffer (e.g., `.rcgu.o`) as cold so Denim can compress
     /// its pages in RAM while downstream linking waits.
+    #[inline]
     pub fn mark_cold_completed(
         &mut self,
         alloc: ArenaAllocation,
@@ -390,15 +438,21 @@ impl HugePageArena {
     }
 
     /// Marks all pending cold ranges as acknowledged by Denim and returns the
-    /// newly acknowledged ranges.
+    /// newly acknowledged ranges in O(k) time (where k is newly acked ranges).
     pub fn ack_cold_ranges(&mut self) -> Vec<ColdRange> {
-        let mut acked = Vec::new();
-        for range in &mut self.cold_ranges {
+        let total = self.cold_ranges.len();
+        if self.first_unacked_cold >= total {
+            return Vec::new();
+        }
+        let pending = total - self.first_unacked_cold;
+        let mut acked = Vec::with_capacity(pending);
+        for range in &mut self.cold_ranges[self.first_unacked_cold..total] {
             if !range.acked_by_denim {
                 range.acked_by_denim = true;
                 acked.push(*range);
             }
         }
+        self.first_unacked_cold = total;
         acked
     }
 
@@ -413,6 +467,7 @@ impl HugePageArena {
         self.current_offset = 0;
         self.live_bytes = 0;
         self.cold_ranges.clear();
+        self.first_unacked_cold = 0;
         self.reset_count = self.reset_count.saturating_add(1);
     }
 
@@ -422,15 +477,20 @@ impl HugePageArena {
         let target = keep_chunks.max(1).max(self.current_chunk + 1);
         if self.chunks.len() > target {
             self.chunks.truncate(target);
+            self.chunk_dirty_end.truncate(target);
         }
     }
 
     /// Returns a snapshot of current arena statistics.
+    #[inline]
     pub fn stats(&self) -> ArenaStats {
         ArenaStats {
             live_bytes: self.live_bytes,
             high_water_mark_bytes: self.high_water_mark_bytes,
-            committed_backing_bytes: self.chunks.len() * self.config.backing_chunk_size,
+            committed_backing_bytes: self
+                .chunks
+                .len()
+                .saturating_mul(self.config.backing_chunk_size),
             logical_huge_pages_mapped: self.chunks.len(),
             active_chunks: if self.live_bytes == 0 && self.current_chunk == 0 {
                 0
@@ -447,8 +507,12 @@ impl HugePageArena {
 }
 
 #[inline]
-const fn align_up(value: usize, align: usize) -> usize {
-    (value + (align - 1)) & !(align - 1)
+const fn align_up_checked(value: usize, align: usize) -> Option<usize> {
+    let mask = align - 1;
+    match value.checked_add(mask) {
+        Some(v) => Some(v & !mask),
+        None => None,
+    }
 }
 
 #[cfg(test)]
