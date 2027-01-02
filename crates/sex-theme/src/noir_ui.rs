@@ -47,11 +47,27 @@ pub(crate) const fn isqrt_u32(n: u32) -> u32 {
 
 /// Pure integer floor square root for `u64` (seeded via `leading_zeros`, zero `libm`).
 #[inline]
-const fn isqrt_u64(n: u64) -> u64 {
+pub(crate) const fn isqrt_u64(n: u64) -> u64 {
     if n < 2 {
         return n;
     }
     let mut x = 1u64 << ((64 - n.leading_zeros() + 1) >> 1);
+    loop {
+        let y = (x + n / x) >> 1;
+        if y >= x {
+            return x;
+        }
+        x = y;
+    }
+}
+
+/// Pure integer floor square root for `u128` (seeded via `leading_zeros`, O(log log N), zero `libm`).
+#[inline]
+const fn isqrt_u128(n: u128) -> u128 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = 1u128 << ((128 - n.leading_zeros() + 1) >> 1);
     loop {
         let y = (x + n / x) >> 1;
         if y >= x {
@@ -79,22 +95,38 @@ pub fn draw_noir_shadow(
     const SHADOW_COL: u32 = 0x0002_0305;
     const LUT_LEN: usize = 128;
 
-    if w <= 0 || h <= 0 || spread <= 0 || strength == 0 || buf.len() < stride.saturating_mul(buf_h) {
+    if w <= 0
+        || h <= 0
+        || spread <= 0
+        || strength == 0
+        || stride == 0
+        || buf_h == 0
+        || !stride.checked_mul(buf_h).is_some_and(|n| buf.len() >= n)
+    {
         return;
     }
-    let sy = y + (spread / 4).clamp(1, 3);
-    let ox = x - spread;
-    let oy = sy - spread;
-    let ow = w + spread * 2;
-    let oh = h + spread * 2;
-    let Some((x0, y0, x1, y1)) = clip_rect(ox, oy, ow, oh, stride, buf_h) else {
+    let x64 = x as i64;
+    let y64 = y as i64;
+    let w64 = w as i64;
+    let h64 = h as i64;
+    let spread64 = spread as i64;
+    let sy64 = y64 + (spread64 / 4).clamp(1, 3);
+    let max_x = stride.min(i32::MAX as usize) as i64;
+    let max_y = buf_h.min(i32::MAX as usize) as i64;
+    let x0_64 = (x64 - spread64).max(0);
+    let y0_64 = (sy64 - spread64).max(0);
+    let x1_64 = (x64 + w64 + spread64).clamp(0, max_x);
+    let y1_64 = (sy64 + h64 + spread64).clamp(0, max_y);
+    if x0_64 >= x1_64 || y0_64 >= y1_64 {
         return;
-    };
+    }
+    let (y0, y1) = (y0_64 as i32, y1_64 as i32);
 
-    let r = radius.clamp(0, w.min(h) / 2);
+    let r = radius.clamp(0, w.min(h) / 2) as i64;
     let r2 = r * 2;
-    let max_d = (spread * 2).max(1);
-    let max_d_sq = max_d * max_d;
+    let max_d = (spread64 * 2).max(1) as u64;
+    let max_d_sq = max_d as u128 * max_d as u128;
+    let str_u128 = strength as u128;
 
     // Precompute quadratic falloff LUT (eliminating per-pixel division for all typical spreads).
     let mut lut = [0u8; LUT_LEN];
@@ -102,90 +134,129 @@ pub fn draw_noir_shadow(
     let lut_fill = (max_d as usize).min(LUT_LEN);
     let mut d = 1usize;
     while d < lut_fill {
-        let fall = max_d - d as i32;
-        let q = (fall * fall * strength as i32) / max_d_sq;
-        lut[d] = q.clamp(0, 255) as u8;
+        let fall = (max_d - d as u64) as u128;
+        let q = (fall * fall * str_u128) / max_d_sq;
+        lut[d] = q.min(255) as u8;
         d += 1;
     }
 
     // Tighten effective outer distance when the entire falloff fits in the LUT, skipping
     // zero-alpha outer shadow pixels while preserving 0-LSB bit-exact output.
-    let eff_max_d = if (max_d as usize) <= LUT_LEN {
+    let fits_lut = max_d <= LUT_LEN as u64;
+    let eff_max_d = if fits_lut {
         let mut eff = max_d as usize;
         while eff > 1 && lut[eff - 1] == 0 {
             eff -= 1;
         }
-        eff as i32
+        eff as u64
     } else {
         max_d
     };
 
-    let falloff = |dist: i32| -> u8 {
+    let falloff = |dist: i64| -> u8 {
         if dist <= 0 {
             strength
-        } else if (dist as usize) < LUT_LEN {
+        } else if (dist as u64) < LUT_LEN as u64 {
             lut[dist as usize]
-        } else if dist < max_d {
-            let fall = max_d - dist;
-            ((fall * fall * strength as i32) / max_d_sq).clamp(0, 255) as u8
+        } else if (dist as u64) < max_d {
+            let fall = (max_d - dist as u64) as u128;
+            ((fall * fall * str_u128) / max_d_sq).min(255) as u8
         } else {
             0
         }
     };
 
-    let inner_x0 = (x + r).clamp(x0, x1);
-    let inner_x1 = (x + w - r).clamp(inner_x0, x1);
-    let inner_y0 = (sy + r).clamp(y0, y1);
-    let inner_y1 = (sy + h - r).clamp(inner_y0, y1);
+    let inner_x0 = (x64 + r).clamp(x0_64, x1_64) as i32;
+    let inner_x1 = (x64 + w64 - r).clamp(inner_x0 as i64, x1_64) as i32;
+    let inner_y0 = (sy64 + r).clamp(y0_64, y1_64) as i32;
+    let inner_y1 = (sy64 + h64 - r).clamp(inner_y0 as i64, y1_64) as i32;
 
-    let lim = (r2 + eff_max_d) as u64;
-    let lim_sq = lim * lim;
-    let solid = (r2 + 1) as u64;
-    let solid_sq = solid * solid;
+    let lim = (r2 as u64).saturating_add(eff_max_d);
+    let lim_sq = (lim as u128) * (lim as u128);
+    let solid = (r2 as u64).saturating_add(1);
+    let solid_sq = (solid as u128) * (solid as u128);
 
     // 3x3 band decomposition: top & bottom bands blend straight center spans at constant
-    // row alpha and restrict `isqrt_u32` strictly to the curved corner rings.
-    let draw_tb_row = |buf: &mut [u32], py: i32, dy: i32| {
+    // row alpha and restrict `isqrt` strictly to the curved corner rings.
+    let draw_tb_row = |buf: &mut [u32], py: i32, dy: i64| {
         let dy_u64 = dy as u64;
         if dy_u64 >= lim {
             return;
         }
-        let dy2_u64 = dy_u64 * dy_u64;
-        let outer_half = (isqrt_u64(lim_sq - 1 - dy2_u64) as i32 + 1) / 2;
-        let inner_half = if dy2_u64 < solid_sq {
-            (isqrt_u64(solid_sq - 1 - dy2_u64) as i32 + 1) / 2
+        let dy2_u128 = (dy_u64 as u128) * (dy_u64 as u128);
+        let outer_rem = lim_sq - 1 - dy2_u128;
+        let outer_s = if outer_rem <= u64::MAX as u128 {
+            isqrt_u64(outer_rem as u64) as i64
+        } else {
+            isqrt_u128(outer_rem) as i64
+        };
+        let outer_half = (outer_s + 1) / 2;
+        let inner_half = if dy2_u128 < solid_sq {
+            let inner_rem = solid_sq - 1 - dy2_u128;
+            let inner_s = if inner_rem <= u64::MAX as u128 {
+                isqrt_u64(inner_rem as u64) as i64
+            } else {
+                isqrt_u128(inner_rem) as i64
+            };
+            (inner_s + 1) / 2
         } else {
             0
         };
-        let lx_outer = (x + r - outer_half).clamp(x0, inner_x0);
-        let lx_solid = (x + r - inner_half).clamp(lx_outer, inner_x0);
-        let rx_solid = (x + w - r + inner_half).clamp(inner_x1, x1);
-        let rx_outer = (x + w - r + outer_half).clamp(rx_solid, x1);
+        let lx_outer = (x64 + r - outer_half).clamp(x0_64, inner_x0 as i64) as i32;
+        let lx_solid = (x64 + r - inner_half).clamp(lx_outer as i64, inner_x0 as i64) as i32;
+        let rx_solid = (x64 + w64 - r + inner_half).clamp(inner_x1 as i64, x1_64) as i32;
+        let rx_outer = (x64 + w64 - r + outer_half).clamp(rx_solid as i64, x1_64) as i32;
         let row = py as usize * stride;
 
-        // Left corner curved shadow ring: incremental monotonic isqrt (0 hw divs in loop).
+        // Left corner curved shadow ring: incremental monotonic isqrt + zero-mul d2 update.
         if lx_outer < lx_solid {
-            let mut dx = 2 * (x + r - lx_outer) - 1;
-            let mut s = isqrt_u64((dx as u64) * (dx as u64) + dy2_u64);
-            let mut s_sq = s * s;
-            for px in lx_outer..lx_solid {
-                let d2 = (dx as u64) * (dx as u64) + dy2_u64;
-                while s_sq > d2 {
-                    s_sq -= 2 * s - 1;
-                    s -= 1;
+            let slice = &mut buf[row + lx_outer as usize..row + lx_solid as usize];
+            if fits_lut {
+                let dy2_u64 = dy_u64 * dy_u64;
+                let mut dx = (2 * (x64 + r - lx_outer as i64) - 1) as u64;
+                let mut d2 = dx * dx + dy2_u64;
+                let mut s = isqrt_u64(d2);
+                let mut s_sq = s * s;
+                for px in slice {
+                    while s_sq > d2 {
+                        s_sq -= 2 * s - 1;
+                        s -= 1;
+                    }
+                    let dist = (s as i64 - r2) as usize;
+                    let a = if dist < LUT_LEN { lut[dist] } else { 0 };
+                    if a > 0 {
+                        *px = mix_rgb(*px, SHADOW_COL, a);
+                    }
+                    if dx >= 2 {
+                        d2 -= 4 * dx - 4;
+                        dx -= 2;
+                    }
                 }
-                let a = falloff(s as i32 - r2);
-                if a > 0 {
-                    let idx = row + px as usize;
-                    buf[idx] = mix_rgb(buf[idx], SHADOW_COL, a);
+            } else {
+                let mut dx = (2 * (x64 + r - lx_outer as i64) - 1) as u128;
+                let mut d2 = dx * dx + dy2_u128;
+                let mut s = isqrt_u128(d2);
+                let mut s_sq = s * s;
+                for px in slice {
+                    while s_sq > d2 {
+                        s_sq -= 2 * s - 1;
+                        s -= 1;
+                    }
+                    let a = falloff(s as i64 - r2);
+                    if a > 0 {
+                        *px = mix_rgb(*px, SHADOW_COL, a);
+                    }
+                    if dx >= 2 {
+                        d2 -= 4 * dx - 4;
+                        dx -= 2;
+                    }
                 }
-                dx -= 2;
             }
         }
 
         // Solid interior (merged across corner solid + center when `dy <= r2`) or straight
         // horizontal edge shadow span (constant alpha across the whole span).
-        if dy2_u64 < solid_sq {
+        if dy2_u128 < solid_sq {
             if lx_solid < rx_solid {
                 blend_const_rgb_span(
                     &mut buf[row + lx_solid as usize..row + rx_solid as usize],
@@ -204,49 +275,104 @@ pub fn draw_noir_shadow(
             }
         }
 
-        // Right corner curved shadow ring: incremental monotonic isqrt (0 hw divs in loop).
+        // Right corner curved shadow ring: incremental monotonic isqrt + zero-mul d2 update.
         if rx_solid < rx_outer {
-            let mut dx = 2 * (rx_solid - (x + w - r)) + 1;
-            let mut s = isqrt_u64((dx as u64) * (dx as u64) + dy2_u64);
-            let mut next_sq = (s + 1) * (s + 1);
-            for px in rx_solid..rx_outer {
-                let d2 = (dx as u64) * (dx as u64) + dy2_u64;
-                while next_sq <= d2 {
-                    s += 1;
-                    next_sq += 2 * s + 1;
+            let slice = &mut buf[row + rx_solid as usize..row + rx_outer as usize];
+            if fits_lut {
+                let dy2_u64 = dy_u64 * dy_u64;
+                let mut dx = (2 * (rx_solid as i64 - (x64 + w64 - r)) + 1) as u64;
+                let mut d2 = dx * dx + dy2_u64;
+                let mut s = isqrt_u64(d2);
+                let mut next_sq = (s + 1) * (s + 1);
+                for px in slice {
+                    while next_sq <= d2 {
+                        s += 1;
+                        next_sq += 2 * s + 1;
+                    }
+                    let dist = (s as i64 - r2) as usize;
+                    let a = if dist < LUT_LEN { lut[dist] } else { 0 };
+                    if a > 0 {
+                        *px = mix_rgb(*px, SHADOW_COL, a);
+                    }
+                    d2 += 4 * dx + 4;
+                    dx += 2;
                 }
-                let a = falloff(s as i32 - r2);
-                if a > 0 {
-                    let idx = row + px as usize;
-                    buf[idx] = mix_rgb(buf[idx], SHADOW_COL, a);
+            } else {
+                let mut dx = (2 * (rx_solid as i64 - (x64 + w64 - r)) + 1) as u128;
+                let mut d2 = dx * dx + dy2_u128;
+                let mut s = isqrt_u128(d2);
+                let mut next_sq = (s + 1) * (s + 1);
+                for px in slice {
+                    while next_sq <= d2 {
+                        s += 1;
+                        next_sq += 2 * s + 1;
+                    }
+                    let a = falloff(s as i64 - r2);
+                    if a > 0 {
+                        *px = mix_rgb(*px, SHADOW_COL, a);
+                    }
+                    d2 += 4 * dx + 4;
+                    dx += 2;
                 }
-                dx += 2;
             }
         }
     };
 
     // Top band (`dy > 0`).
     for py in y0..inner_y0 {
-        let dy = 2 * (sy + r - py) - 1;
+        let dy = 2 * (sy64 + r - py as i64) - 1;
         draw_tb_row(buf, py, dy);
     }
 
-    // Middle band (`dy == 0`): zero `isqrt`, 1D LUT fringes on left/right, constant SWAR fill inside.
-    let mid_half = eff_max_d / 2;
-    let x_solid_l = x.clamp(x0, inner_x0);
-    let x_solid_r = (x + w).clamp(inner_x1, x1);
-    let lx_mid = (x - mid_half).clamp(x0, x_solid_l);
-    let rx_mid = (x + w + mid_half).clamp(x_solid_r, x1);
+    // Middle band (`dy == 0`): zero `isqrt`, pre-sliced 1D fringes on left/right, constant SWAR fill inside.
+    let mid_half = (eff_max_d / 2) as i64;
+    let x_solid_l = x64.clamp(x0_64, inner_x0 as i64) as i32;
+    let x_solid_r = (x64 + w64).clamp(inner_x1 as i64, x1_64) as i32;
+    let lx_mid = (x64 - mid_half).clamp(x0_64, x_solid_l as i64) as i32;
+    let rx_mid = (x64 + w64 + mid_half).clamp(x_solid_r as i64, x1_64) as i32;
+
+    // Precompute left & right middle-band alpha ramps once across all middle rows when they fit.
+    let l_len = (x_solid_l - lx_mid) as usize;
+    let r_len = (rx_mid - x_solid_r) as usize;
+    let mut l_alphas = [0u8; LUT_LEN / 2];
+    let mut r_alphas = [0u8; LUT_LEN / 2];
+    let use_ramp_l = l_len > 0 && l_len <= l_alphas.len();
+    let use_ramp_r = r_len > 0 && r_len <= r_alphas.len();
+    if use_ramp_l {
+        let mut dist = 2 * (x64 - lx_mid as i64) - 1;
+        for a in &mut l_alphas[..l_len] {
+            *a = falloff(dist);
+            dist -= 2;
+        }
+    }
+    if use_ramp_r {
+        let mut dist = 2 * (x_solid_r as i64 - (x64 + w64)) + 1;
+        for a in &mut r_alphas[..r_len] {
+            *a = falloff(dist);
+            dist += 2;
+        }
+    }
+
     for py in inner_y0..inner_y1 {
         let row = py as usize * stride;
-        let mut dist = 2 * (x - lx_mid) - 1;
-        for px in lx_mid..x_solid_l {
-            let a = falloff(dist);
-            if a > 0 {
-                let idx = row + px as usize;
-                buf[idx] = mix_rgb(buf[idx], SHADOW_COL, a);
+        if use_ramp_l {
+            for (px, &a) in buf[row + lx_mid as usize..row + x_solid_l as usize]
+                .iter_mut()
+                .zip(&l_alphas[..l_len])
+            {
+                if a > 0 {
+                    *px = mix_rgb(*px, SHADOW_COL, a);
+                }
             }
-            dist -= 2;
+        } else if lx_mid < x_solid_l {
+            let mut dist = 2 * (x64 - lx_mid as i64) - 1;
+            for px in &mut buf[row + lx_mid as usize..row + x_solid_l as usize] {
+                let a = falloff(dist);
+                if a > 0 {
+                    *px = mix_rgb(*px, SHADOW_COL, a);
+                }
+                dist -= 2;
+            }
         }
         if x_solid_l < x_solid_r {
             blend_const_rgb_span(
@@ -255,20 +381,30 @@ pub fn draw_noir_shadow(
                 strength,
             );
         }
-        let mut dist = 2 * (x_solid_r - (x + w)) + 1;
-        for px in x_solid_r..rx_mid {
-            let a = falloff(dist);
-            if a > 0 {
-                let idx = row + px as usize;
-                buf[idx] = mix_rgb(buf[idx], SHADOW_COL, a);
+        if use_ramp_r {
+            for (px, &a) in buf[row + x_solid_r as usize..row + rx_mid as usize]
+                .iter_mut()
+                .zip(&r_alphas[..r_len])
+            {
+                if a > 0 {
+                    *px = mix_rgb(*px, SHADOW_COL, a);
+                }
             }
-            dist += 2;
+        } else if x_solid_r < rx_mid {
+            let mut dist = 2 * (x_solid_r as i64 - (x64 + w64)) + 1;
+            for px in &mut buf[row + x_solid_r as usize..row + rx_mid as usize] {
+                let a = falloff(dist);
+                if a > 0 {
+                    *px = mix_rgb(*px, SHADOW_COL, a);
+                }
+                dist += 2;
+            }
         }
     }
 
     // Bottom band (`dy > 0`).
     for py in inner_y1..y1 {
-        let dy = 2 * (py - (sy + h - r)) + 1;
+        let dy = 2 * (py as i64 - (sy64 + h64 - r)) + 1;
         draw_tb_row(buf, py, dy);
     }
 }
@@ -355,16 +491,16 @@ pub const fn segment_rect(x: i32, w: i32, segments: usize, idx: usize) -> (i32, 
     if segments == 0 || w <= 0 || idx >= segments {
         return (x, 0);
     }
-    let pad = 2;
-    let inner_w = w - pad * 2;
+    let pad = 2i64;
+    let inner_w = (w as i64) - pad * 2;
     if inner_w <= 0 {
         return (x, 0);
     }
-    let n = segments as i32;
-    let i = idx as i32;
-    let sx = x + pad + (inner_w * i) / n;
-    let ex = x + pad + (inner_w * (i + 1)) / n;
-    (sx, ex - sx)
+    let n = segments as i128;
+    let i = idx as i128;
+    let sx = (x as i64) + pad + ((inner_w as i128 * i) / n) as i64;
+    let ex = (x as i64) + pad + ((inner_w as i128 * (i + 1)) / n) as i64;
+    (sx as i32, (ex - sx) as i32)
 }
 
 /// Draws a macOS Dark Mode segmented control (`segments` segments, `active_idx` selected,
@@ -507,7 +643,7 @@ pub fn draw_noir_divider(
     let Some((x0, y0, x1, _)) = clip_rect(x, y, w, 1, stride, buf_h) else {
         return;
     };
-    if buf.len() < stride.saturating_mul(buf_h) {
+    if !stride.checked_mul(buf_h).is_some_and(|n| buf.len() >= n) {
         return;
     }
     let row = y0 as usize * stride;
@@ -528,31 +664,51 @@ pub fn blit_glyph_coverage(
     cov: &[u8],
     fg: u32,
 ) {
-    if gw == 0 || gh == 0 || cov.len() < gw * gh || buf.len() < stride.saturating_mul(buf_h) {
+    if gw == 0
+        || gh == 0
+        || stride == 0
+        || buf_h == 0
+        || !gw.checked_mul(gh).is_some_and(|n| cov.len() >= n)
+        || !stride.checked_mul(buf_h).is_some_and(|n| buf.len() >= n)
+    {
         return;
     }
     let fg = rgb(fg);
-    let gy0 = (-dst_y).max(0) as usize;
-    let gy1 = (buf_h as i32 - dst_y).clamp(0, gh as i32) as usize;
-    let gx0 = (-dst_x).max(0) as usize;
-    let gx1 = (stride as i32 - dst_x).clamp(0, gw as i32) as usize;
+    let dx64 = dst_x as i64;
+    let dy64 = dst_y as i64;
+    let bh64 = buf_h.min(i64::MAX as usize) as i64;
+    let st64 = stride.min(i64::MAX as usize) as i64;
+    let gh64 = gh.min(i64::MAX as usize) as i64;
+    let gw64 = gw.min(i64::MAX as usize) as i64;
+
+    let gy0 = (-dy64).clamp(0, gh64) as usize;
+    let gy1 = (bh64 - dy64).clamp(0, gh64) as usize;
+    let gx0 = (-dx64).clamp(0, gw64) as usize;
+    let gx1 = (st64 - dx64).clamp(0, gw64) as usize;
     if gy0 >= gy1 || gx0 >= gx1 {
         return;
     }
+    let fg_rb = fg & 0x00FF_00FF;
+    let fg_g = (fg >> 8) & 0xFF;
+    let dst_x0 = (dx64 + gx0 as i64) as usize;
+    let span_w = gx1 - gx0;
     for gy in gy0..gy1 {
-        let row = (dst_y + gy as i32) as usize * stride;
-        let grow = gy * gw;
-        for gx in gx0..gx1 {
-            let a = cov[grow + gx];
+        let row = (dy64 + gy as i64) as usize * stride + dst_x0;
+        let grow = gy * gw + gx0;
+        let dst_row = &mut buf[row..row + span_w];
+        let cov_row = &cov[grow..grow + span_w];
+        for (px, &a) in dst_row.iter_mut().zip(cov_row) {
             if a == 0 {
                 continue;
             }
-            let idx = row + (dst_x + gx as i32) as usize;
-            buf[idx] = if a == 255 {
-                fg
-            } else {
-                mix_rgb(buf[idx], fg, a)
-            };
+            let t = a as u32;
+            let inv = 255 - t;
+            let cur = *px;
+            let rb = (cur & 0x00FF_00FF) * inv + fg_rb * t + 0x0080_0080;
+            let rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+            let g = ((cur >> 8) & 0xFF) * inv + fg_g * t + 128;
+            let g = (g + (g >> 8)) & 0x0000_FF00;
+            *px = rb | g;
         }
     }
 }
@@ -584,12 +740,12 @@ pub fn measure_noir_text(px_size: u16, weight: sex_font::Weight, text: &str) -> 
             continue;
         };
         if let Some((pn, p)) = prev {
-            if pn == n { pen += f.kerning(p, gid, size); }
+            if pn == n { pen = pen.saturating_add(f.kerning(p, gid, size)); }
         }
-        pen += f.advance(gid, size);
+        pen = pen.saturating_add(f.advance(gid, size));
         prev = Some((n, gid));
     }
-    (pen + 255) >> 8
+    pen.saturating_add(255) >> 8
 }
 
 /// Draws `text` with `Geist` at `weight` using Apple CoreText-style stem darkening
@@ -607,7 +763,7 @@ pub fn draw_noir_text_weight(
     fg: u32,
     text: &str,
 ) -> i32 {
-    if buf.len() < stride.saturating_mul(buf_h) {
+    if stride == 0 || buf_h == 0 || !stride.checked_mul(buf_h).is_some_and(|n| buf.len() >= n) {
         return 0;
     }
     let Some(font) = sex_font::resolve_font(false, weight, false) else {
@@ -620,6 +776,11 @@ pub fn draw_noir_text_weight(
     let ascender = font.ascender(size);
     let baseline = ascender.max(px as i32 * 192);
     let fg_rgb = rgb(fg);
+    let st64 = stride.min(i64::MAX as usize) as i64;
+    let bh64 = buf_h.min(i64::MAX as usize) as i64;
+    let top_y64 = top_y as i64;
+    let ry0 = (-top_y64).clamp(0, box_h as i64) as usize;
+    let ry1 = (bh64 - top_y64).clamp(0, box_h as i64) as usize;
 
     let mut acc = [0i32; TEXT_ACC_LEN];
     let mut cov = [0u8; MAX_TEXT_BOX * MAX_TEXT_BOX];
@@ -632,49 +793,45 @@ pub fn draw_noir_text_weight(
             continue;
         };
         if let Some((pn, p)) = prev {
-            if pn == n { pen += f.kerning(p, gid, size); }
+            if pn == n { pen = pen.saturating_add(f.kerning(p, gid, size)); }
         }
         let gx_px = pen >> 8;
         let frac_x = pen & 0xFF;
-        let out_slice = &mut cov[..box_w * box_h];
-        if f.draw_humanized(
-            gid,
-            size,
-            frac_x + 256,
-            baseline,
-            box_w,
-            box_h,
-            &mut acc,
-            out_slice,
-            sex_font::Synthetic::NONE,
-            32 * 64,
-        ) {
-            let dst_x0 = x + gx_px - 1;
-            for ry in 0..box_h {
-                let py = top_y + ry as i32;
-                if py < 0 || py >= buf_h as i32 {
-                    continue;
-                }
-                let row = py as usize * stride;
-                let grow = ry * box_w;
-                for rx in 0..box_w {
-                    let c = out_slice[grow + rx];
-                    if c == 0 {
-                        continue;
+        let dst_x0 = (x as i64) + (gx_px as i64) - 1;
+        let rx0 = (-dst_x0).clamp(0, box_w as i64) as usize;
+        let rx1 = (st64 - dst_x0).clamp(0, box_w as i64) as usize;
+        if ry0 < ry1 && rx0 < rx1 {
+            let out_slice = &mut cov[..box_w * box_h];
+            if f.draw_humanized(
+                gid,
+                size,
+                frac_x + 256,
+                baseline,
+                box_w,
+                box_h,
+                &mut acc,
+                out_slice,
+                sex_font::Synthetic::NONE,
+                32 * 64,
+            ) {
+                let px_start = (dst_x0 + rx0 as i64) as usize;
+                let span_w = rx1 - rx0;
+                for ry in ry0..ry1 {
+                    let row = (top_y64 + ry as i64) as usize * stride + px_start;
+                    let grow = ry * box_w + rx0;
+                    for (dst, &c) in buf[row..row + span_w].iter_mut().zip(&out_slice[grow..grow + span_w]) {
+                        if c == 0 {
+                            continue;
+                        }
+                        *dst = sex_font::gamma::blend_humanized(fg_rgb, *dst, c);
                     }
-                    let px_x = dst_x0 + rx as i32;
-                    if px_x < 0 || px_x >= stride as i32 {
-                        continue;
-                    }
-                    let idx = row + px_x as usize;
-                    buf[idx] = sex_font::gamma::blend_humanized(fg_rgb, buf[idx], c);
                 }
             }
         }
-        pen += f.advance(gid, size);
+        pen = pen.saturating_add(f.advance(gid, size));
         prev = Some((n, gid));
     }
-    (pen + 255) >> 8
+    pen.saturating_add(255) >> 8
 }
 
 /// Draws standard body/label UI text with `Geist-Medium` (500) + subtle CoreText-style
@@ -768,6 +925,14 @@ mod tests {
         assert_eq!(isqrt_u64(u64::MAX), 4_294_967_295);
         assert_eq!(isqrt_u64(1u64 << 62), 1u64 << 31);
         assert_eq!(isqrt_u64((1u64 << 62) - 1), (1u64 << 31) - 1);
+        // u128 exact transitions across u64 boundary and full 128-bit range.
+        assert_eq!(isqrt_u128(0), 0);
+        assert_eq!(isqrt_u128(1), 1);
+        assert_eq!(isqrt_u128(u64::MAX as u128), 4_294_967_295);
+        assert_eq!(isqrt_u128((u64::MAX as u128) + 1), 4_294_967_296);
+        assert_eq!(isqrt_u128(1u128 << 126), 1u128 << 63);
+        assert_eq!(isqrt_u128((1u128 << 126) - 1), (1u128 << 63) - 1);
+        assert_eq!(isqrt_u128(u128::MAX), u64::MAX as u128);
     }
 
     #[test]
