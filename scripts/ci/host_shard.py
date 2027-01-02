@@ -69,8 +69,8 @@ class ExecutionUnit:
     batched: bool = False
 
 
-# All 129 runnable steps from the baseline monolithic `host` job plus 51
-# verified host-safe CI-blind workspace crates (1,044 `#[test]` functions).
+# All 129 runnable steps from the baseline monolithic `host` job plus 54
+# verified host-safe CI-blind workspace crates (1,201 `#[test]` functions).
 # Ordering inside each shard preserves setup dependencies:
 # - Shard 0: `rustfmt` runs before `Host proof regressions` (which invokes kernel_size.py).
 # - Shard 2: `apt_install.sh ffmpeg` (`moan-export-oracle`) runs before `rtc-host-gate`
@@ -945,6 +945,14 @@ HOST_STEPS: tuple[HostStep, ...] = (
         packages=("store",),
         origin="blind-crate",
     ),
+    HostStep(
+        step_id="blind-sexshop",
+        name="Sexshop signed package store service, repo-pin invariant and cache/PDX paths on the host",
+        shard=1,
+        kind="cargo-plain",
+        packages=("sexshop",),
+        origin="blind-crate",
+    ),
 
     # =========================================================================
     # SHARD 2 — media-3d (Audio, video, FFmpeg, WebRTC, Cabaret, Splicy, 3D)
@@ -1136,6 +1144,14 @@ HOST_STEPS: tuple[HostStep, ...] = (
         shard=2,
         kind="cargo-plain",
         packages=("sex-gl",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-image",
+        name="PNG, JPEG, WebP and GIF decoding and SIMD resampling (sex-image) on the host",
+        shard=2,
+        kind="cargo-plain",
+        packages=("sex-image",),
         origin="blind-crate",
     ),
     HostStep(
@@ -1505,6 +1521,14 @@ HOST_STEPS: tuple[HostStep, ...] = (
         origin="blind-crate",
     ),
     HostStep(
+        step_id="blind-tether-bridge",
+        name="Tether v2 host ACP multiplexer, MCP server and discovery bridge (tether-bridge) on the host",
+        shard=3,
+        kind="cargo-plain",
+        packages=("tether-bridge",),
+        origin="blind-crate",
+    ),
+    HostStep(
         step_id="blind-delta-git2",
         name="Delta git2-gix adapter shim on the host",
         shard=3,
@@ -1543,6 +1567,7 @@ ADDED_BLIND_CRATES: tuple[str, ...] = (
     "sex-fpkit",
     "sex-gl",
     "sex-hotswap",
+    "sex-image",
     "sex-init",
     "sex-io-ring",
     "sex-media-srv",
@@ -1561,10 +1586,12 @@ ADDED_BLIND_CRATES: tuple[str, ...] = (
     "sex-vault",
     "sex-vault-server",
     "sexc-pool",
+    "sexshop",
     "sexstore",
     "silkbar-model",
     "store",
     "tailor-core",
+    "tether-bridge",
     "tether-proto",
     "zebra-satin",
 )
@@ -1596,11 +1623,6 @@ EXCLUDED_BLIND_CRATES: dict[str, str] = {
         "(#![cfg(all(target_os = \"linux\", target_arch = \"x86_64\"))]); "
         "covered by .github/workflows/mesa-nvk.yml"
     ),
-    "sex-image": (
-        "x86_64 #![no_std] default-feature compile error in "
-        "crates/sex-image/src/simd.rs:1166,1211 (std::is_x86_feature_detected! "
-        "without std); tracked for root-cause fix before enabling"
-    ),
     "sex-libc": (
         "depends on sex-app whose src/lib.rs & src/tls.rs use unconditional "
         "x86_64 inline asm!; covered on x86_64 by .github/workflows/jsc.yml"
@@ -1608,14 +1630,6 @@ EXCLUDED_BLIND_CRATES: dict[str, str] = {
     "sex-std": (
         "x86_64-sex-std.json Hermit PAL depending on sex-app whose src/lib.rs & "
         "src/tls.rs use unconditional x86_64 inline asm!"
-    ),
-    "sexshop": (
-        "pre-existing host failure in 1/11 tests on origin/master; tracked for "
-        "root-cause fix before enabling (never silently --skip'd)"
-    ),
-    "tether-bridge": (
-        "tools/tether-bridge/src/discovery.rs:123 (answers_find_for_app_only) "
-        "binds fixed shared UDP DISCOVERY_PORT and is host-environment sensitive"
     ),
 }
 

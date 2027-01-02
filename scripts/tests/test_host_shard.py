@@ -419,9 +419,10 @@ class TestHostShardPartitionAndBaseline(unittest.TestCase):
 
         # Every newly added blind crate must exist in workspace, contain #[test]s,
         # avoid host-broken `sex-app` default `heap` feature, and appear in planned commands.
-        self.assertEqual(len(host_shard.ADDED_BLIND_CRATES), 51)
+        self.assertEqual(len(host_shard.ADDED_BLIND_CRATES), 54)
         self.assertEqual(list(host_shard.ADDED_BLIND_CRATES), sorted(host_shard.ADDED_BLIND_CRATES))
-        self.assertIn("zebra-satin", host_shard.ADDED_BLIND_CRATES)
+        for unblinded in ("zebra-satin", "sex-image", "sexshop", "tether-bridge"):
+            self.assertIn(unblinded, host_shard.ADDED_BLIND_CRATES)
         total_new_tests = 0
         for pkg in host_shard.ADDED_BLIND_CRATES:
             self.assertIn(pkg, ws, f"blind crate {pkg!r} missing from workspace")
@@ -446,7 +447,7 @@ class TestHostShardPartitionAndBaseline(unittest.TestCase):
                 rf"(?:-p|--package)\s+{re.escape(pkg)}\b",
                 f"blind crate {pkg!r} missing from planned cargo test commands",
             )
-        self.assertGreaterEqual(total_new_tests, 1040)
+        self.assertGreaterEqual(total_new_tests, 1120)
 
         # zebra-satin was re-enabled after #2199 fixed sim_model.rs greedy batch stop
         # selection; verify it runs in release mode (batched) with zero --skip flags.
@@ -469,11 +470,8 @@ class TestHostShardPartitionAndBaseline(unittest.TestCase):
                 "qupid-player",
                 "sex-app",
                 "sex-crossdress-vk",
-                "sex-image",
                 "sex-libc",
                 "sex-std",
-                "sexshop",
-                "tether-bridge",
             },
         )
         self.assertTrue(set(host_shard.ADDED_BLIND_CRATES).isdisjoint(host_shard.EXCLUDED_BLIND_CRATES))
@@ -503,18 +501,6 @@ class TestHostShardPartitionAndBaseline(unittest.TestCase):
             (vk_dir / "tests" / "cell.rs").read_text(encoding="utf-8"),
         )
 
-        img_dir, _ = ws["sex-image"]
-        img_simd = (img_dir / "src" / "simd.rs").read_text(encoding="utf-8")
-        self.assertIn('std::is_x86_feature_detected!("avx2")', img_simd)
-        self.assertIn('std::is_x86_feature_detected!("ssse3")', img_simd)
-
-        self.assertIn("sexshop", ws)
-        tb_dir, _ = ws["tether-bridge"]
-        self.assertIn(
-            "fn answers_find_for_app_only()",
-            (tb_dir / "src" / "discovery.rs").read_text(encoding="utf-8"),
-        )
-
         for excl in host_shard.EXCLUDED_BLIND_CRATES:
             self.assertNotRegex(
                 all_cmds,
@@ -533,7 +519,7 @@ class TestHostShardPartitionAndBaseline(unittest.TestCase):
         data = json.loads(j.stdout)
         self.assertEqual(data["shard_count"], 4)
         self.assertEqual(data["total_baseline_steps"], 129)
-        self.assertEqual(data["total_blind_crate_steps"], 51)
+        self.assertEqual(data["total_blind_crate_steps"], 54)
         self.assertEqual(set(data["shards"]), {"0", "1", "2", "3"})
 
         # --list
