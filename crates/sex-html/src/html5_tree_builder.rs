@@ -15,6 +15,7 @@
 
 extern crate alloc;
 
+use alloc::borrow::Cow;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -178,7 +179,7 @@ impl Html5Doc {
         let pos = self.nodes[parent]
             .children
             .iter()
-            .position(|&c| c == reference);
+            .rposition(|&c| c == reference);
         match pos {
             Some(idx) => self.nodes[parent].children.insert(idx, child),
             None => self.nodes[parent].children.push(child),
@@ -262,49 +263,67 @@ impl Html5Doc {
         out
     }
 
-    fn serialize_into(&self, id: usize, out: &mut String) {
-        let Some(node) = self.nodes.get(id) else {
-            return;
-        };
-        match &node.kind {
-            Html5NodeKind::Document | Html5NodeKind::DocumentFragment => {
-                for &c in &node.children {
-                    self.serialize_into(c, out);
+    fn serialize_into(&self, root_id: usize, out: &mut String) {
+        enum Frame {
+            Visit(usize),
+            Close(usize),
+        }
+        let mut stack = vec![Frame::Visit(root_id)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Close(id) => {
+                    if let Some(Html5Node { kind: Html5NodeKind::Element { tag, .. }, .. }) =
+                        self.nodes.get(id)
+                    {
+                        out.push_str("</");
+                        out.push_str(tag);
+                        out.push('>');
+                    }
                 }
-            }
-            Html5NodeKind::Doctype { name, .. } => {
-                out.push_str("<!DOCTYPE ");
-                out.push_str(name);
-                out.push('>');
-            }
-            Html5NodeKind::Comment(data) => {
-                out.push_str("<!--");
-                out.push_str(data);
-                out.push_str("-->");
-            }
-            Html5NodeKind::Text(text) => {
-                out.push_str(text);
-            }
-            Html5NodeKind::Element { tag, namespace, attrs, .. } => {
-                out.push('<');
-                out.push_str(tag);
-                for a in attrs {
-                    out.push(' ');
-                    out.push_str(&a.name);
-                    out.push_str("=\"");
-                    out.push_str(&a.value);
-                    out.push('"');
+                Frame::Visit(id) => {
+                    let Some(node) = self.nodes.get(id) else {
+                        continue;
+                    };
+                    match &node.kind {
+                        Html5NodeKind::Document | Html5NodeKind::DocumentFragment => {
+                            for &c in node.children.iter().rev() {
+                                stack.push(Frame::Visit(c));
+                            }
+                        }
+                        Html5NodeKind::Doctype { name, .. } => {
+                            out.push_str("<!DOCTYPE ");
+                            out.push_str(name);
+                            out.push('>');
+                        }
+                        Html5NodeKind::Comment(data) => {
+                            out.push_str("<!--");
+                            out.push_str(data);
+                            out.push_str("-->");
+                        }
+                        Html5NodeKind::Text(text) => {
+                            out.push_str(text);
+                        }
+                        Html5NodeKind::Element { tag, namespace, attrs, .. } => {
+                            out.push('<');
+                            out.push_str(tag);
+                            for a in attrs {
+                                out.push(' ');
+                                out.push_str(&a.name);
+                                out.push_str("=\"");
+                                out.push_str(&a.value);
+                                out.push('"');
+                            }
+                            out.push('>');
+                            if *namespace == Namespace::Html && is_void_element(tag) {
+                                continue;
+                            }
+                            stack.push(Frame::Close(id));
+                            for &c in node.children.iter().rev() {
+                                stack.push(Frame::Visit(c));
+                            }
+                        }
+                    }
                 }
-                out.push('>');
-                if *namespace == Namespace::Html && is_void_element(tag) {
-                    return;
-                }
-                for &c in &node.children {
-                    self.serialize_into(c, out);
-                }
-                out.push_str("</");
-                out.push_str(tag);
-                out.push('>');
             }
         }
     }
@@ -335,32 +354,60 @@ pub enum Html5Token {
     Eof,
 }
 
+enum EntityReplacement {
+    Static(&'static str),
+    Char(char),
+}
+
+#[inline]
+fn decode_entities_cow(input: &str) -> Cow<'_, str> {
+    if !input.as_bytes().contains(&b'&') {
+        return Cow::Borrowed(input);
+    }
+    Cow::Owned(decode_entities_slow(input))
+}
+
 /// Decodes HTML5 named and numeric character references in `input`.
 pub fn decode_entities(input: &str) -> String {
-    if !input.contains('&') {
+    if !input.as_bytes().contains(&b'&') {
         return input.to_string();
     }
+    decode_entities_slow(input)
+}
+
+fn decode_entities_slow(input: &str) -> String {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
-    let mut i = 0;
+    let mut span_start = 0usize;
+    let mut i = 0usize;
 
     while i < len {
-        if bytes[i] == b'&' {
-            if let Some((decoded, consumed)) = parse_entity_at(&input[i..]) {
-                out.push_str(decoded.as_str());
-                i += consumed;
-                continue;
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'&') else {
+            break;
+        };
+        let amp = i + rel;
+        if let Some((decoded, consumed)) = parse_entity_at(&input[amp..]) {
+            if amp > span_start {
+                out.push_str(&input[span_start..amp]);
             }
+            match decoded {
+                EntityReplacement::Static(s) => out.push_str(s),
+                EntityReplacement::Char(ch) => out.push(ch),
+            }
+            i = amp + consumed;
+            span_start = i;
+        } else {
+            i = amp + 1;
         }
-        let ch = input[i..].chars().next().unwrap_or('\0');
-        out.push(ch);
-        i += ch.len_utf8();
+    }
+    if span_start < len {
+        out.push_str(&input[span_start..]);
     }
     out
 }
 
-fn parse_entity_at(slice: &str) -> Option<(String, usize)> {
+fn parse_entity_at(slice: &str) -> Option<(EntityReplacement, usize)> {
     let bytes = slice.as_bytes();
     if bytes.len() < 3 || bytes[0] != b'&' {
         return None;
@@ -391,9 +438,7 @@ fn parse_entity_at(slice: &str) -> Option<(String, usize)> {
         let radix = if is_hex { 16 } else { 10 };
         let cp = u32::from_str_radix(digits, radix).unwrap_or(0xFFFD);
         let ch = decode_numeric_codepoint(cp);
-        let mut s = String::new();
-        s.push(ch);
-        return Some((s, consumed));
+        return Some((EntityReplacement::Char(ch), consumed));
     }
 
     // Named character reference
@@ -424,7 +469,7 @@ fn parse_entity_at(slice: &str) -> Option<(String, usize)> {
         "raquo" => "\u{00BB}",
         _ => return None,
     };
-    Some((resolved.to_string(), consumed))
+    Some((EntityReplacement::Static(resolved), consumed))
 }
 
 fn decode_numeric_codepoint(cp: u32) -> char {
@@ -506,10 +551,25 @@ impl<'a> Html5Tokenizer<'a> {
         if self.pos >= self.input.len() {
             return Html5Token::Eof;
         }
-        match self.state.clone() {
-            TokenizerState::Data => self.next_data_token(),
-            TokenizerState::RawText(end_tag) => self.next_raw_or_rcdata_token(&end_tag, false),
-            TokenizerState::RcData(end_tag) => self.next_raw_or_rcdata_token(&end_tag, true),
+        let outcome = match &self.state {
+            TokenizerState::Data => return self.next_data_token(),
+            TokenizerState::RawText(end_tag) => {
+                Self::scan_raw_or_rcdata(self.input, &mut self.pos, end_tag, false)
+            }
+            TokenizerState::RcData(end_tag) => {
+                Self::scan_raw_or_rcdata(self.input, &mut self.pos, end_tag, true)
+            }
+        };
+        match outcome {
+            RawScanOutcome::Token(tok) => tok,
+            RawScanOutcome::ResetAndToken(tok) => {
+                self.state = TokenizerState::Data;
+                tok
+            }
+            RawScanOutcome::EndTag => {
+                self.state = TokenizerState::Data;
+                self.scan_end_tag()
+            }
         }
     }
 
@@ -517,52 +577,44 @@ impl<'a> Html5Tokenizer<'a> {
         &self.input[self.pos..]
     }
 
-    fn next_raw_or_rcdata_token(&mut self, end_tag: &str, decode: bool) -> Html5Token {
-        let start = self.pos;
-        let bytes = self.input.as_bytes();
+    fn scan_raw_or_rcdata(
+        input: &'a str,
+        pos: &mut usize,
+        end_tag: &str,
+        decode: bool,
+    ) -> RawScanOutcome {
+        let start = *pos;
+        let bytes = input.as_bytes();
         let len = bytes.len();
+        let end_bytes = end_tag.as_bytes();
 
-        while self.pos < len {
-            if bytes[self.pos] == b'<'
-                && self.pos + 1 < len
-                && bytes[self.pos + 1] == b'/'
-                && self.matches_end_tag_at(self.pos + 2, end_tag)
+        while *pos < len {
+            let Some(rel) = bytes[*pos..].iter().position(|&b| b == b'<') else {
+                *pos = len;
+                break;
+            };
+            *pos += rel;
+            if *pos + 1 < len
+                && bytes[*pos + 1] == b'/'
+                && matches_end_tag_bytes(bytes, *pos + 2, end_bytes)
             {
-                if self.pos > start {
-                    let raw = &self.input[start..self.pos];
+                if *pos > start {
+                    let raw = &input[start..*pos];
                     let text = if decode { decode_entities(raw) } else { raw.to_string() };
-                    return Html5Token::Text(text);
+                    return RawScanOutcome::Token(Html5Token::Text(text));
                 }
-                self.state = TokenizerState::Data;
-                return self.scan_end_tag();
+                return RawScanOutcome::EndTag;
             }
-            self.pos += 1;
+            *pos += 1;
         }
 
-        self.state = TokenizerState::Data;
-        let raw = &self.input[start..self.pos];
+        let raw = &input[start..*pos];
         let text = if decode { decode_entities(raw) } else { raw.to_string() };
         if text.is_empty() {
-            Html5Token::Eof
-        } else { Html5Token::Text(text) }
-    }
-
-    fn matches_end_tag_at(&self, idx: usize, expected_lower: &str) -> bool {
-        let bytes = self.input.as_bytes();
-        let end = idx + expected_lower.len();
-        if end > bytes.len() {
-            return false;
+            RawScanOutcome::ResetAndToken(Html5Token::Eof)
+        } else {
+            RawScanOutcome::ResetAndToken(Html5Token::Text(text))
         }
-        for (offset, &eb) in expected_lower.as_bytes().iter().enumerate() {
-            if bytes[idx + offset].to_ascii_lowercase() != eb {
-                return false;
-            }
-        }
-        if end == bytes.len() {
-            return true;
-        }
-        let next = bytes[end];
-        next == b'>' || next == b'/' || next.is_ascii_whitespace()
     }
 
     fn next_data_token(&mut self) -> Html5Token {
@@ -590,16 +642,18 @@ impl<'a> Html5Tokenizer<'a> {
             // Literal '<' not starting a tag: emit as text.
             let start = self.pos;
             self.pos += 1;
-            while self.pos < bytes.len() && bytes[self.pos] != b'<' {
-                self.pos += 1;
-            }
+            self.pos += bytes[self.pos..]
+                .iter()
+                .position(|&b| b == b'<')
+                .unwrap_or(bytes.len() - self.pos);
             return Html5Token::Text(decode_entities(&self.input[start..self.pos]));
         }
 
         let start = self.pos;
-        while self.pos < bytes.len() && bytes[self.pos] != b'<' {
-            self.pos += 1;
-        }
+        self.pos += bytes[start..]
+            .iter()
+            .position(|&b| b == b'<')
+            .unwrap_or(bytes.len() - start);
         Html5Token::Text(decode_entities(&self.input[start..self.pos]))
     }
 
@@ -674,20 +728,26 @@ impl<'a> Html5Tokenizer<'a> {
     }
 
     fn scan_quoted_string(&mut self) -> String {
+        self.scan_quoted_slice().to_string()
+    }
+
+    fn scan_quoted_slice(&mut self) -> &'a str {
         let bytes = self.input.as_bytes();
         if self.pos >= bytes.len() {
-            return String::new();
+            return "";
         }
         let quote = bytes[self.pos];
         if quote != b'"' && quote != b'\'' {
-            return String::new();
+            return "";
         }
         self.pos += 1;
         let start = self.pos;
-        while self.pos < bytes.len() && bytes[self.pos] != quote {
-            self.pos += 1;
-        }
-        let val = self.input[start..self.pos].to_string();
+        let rel = bytes[start..]
+            .iter()
+            .position(|&b| b == quote)
+            .unwrap_or(bytes.len() - start);
+        self.pos = start + rel;
+        let val = &self.input[start..self.pos];
         if self.pos < bytes.len() && bytes[self.pos] == quote {
             self.pos += 1;
         }
@@ -705,7 +765,7 @@ impl<'a> Html5Tokenizer<'a> {
         {
             self.pos += 1;
         }
-        let name = self.input[name_start..self.pos].to_ascii_lowercase();
+        let name = ascii_lower_string(&self.input[name_start..self.pos]);
         let mut attrs: Vec<Html5Attr> = Vec::new();
         let mut self_closing = false;
 
@@ -738,16 +798,15 @@ impl<'a> Html5Tokenizer<'a> {
             {
                 self.pos += 1;
             }
-            let attr_name = self.input[attr_start..self.pos].to_ascii_lowercase();
+            let raw_attr_name = &self.input[attr_start..self.pos];
             self.skip_ascii_ws();
 
-            let attr_val = if self.pos < bytes.len() && bytes[self.pos] == b'=' {
+            let raw_val = if self.pos < bytes.len() && bytes[self.pos] == b'=' {
                 self.pos += 1;
                 self.skip_ascii_ws();
                 if self.pos < bytes.len() && (bytes[self.pos] == b'"' || bytes[self.pos] == b'\'')
                 {
-                    let raw = self.scan_quoted_string();
-                    decode_entities(&raw)
+                    self.scan_quoted_slice()
                 } else {
                     let val_start = self.pos;
                     while self.pos < bytes.len()
@@ -756,13 +815,25 @@ impl<'a> Html5Tokenizer<'a> {
                     {
                         self.pos += 1;
                     }
-                    decode_entities(&self.input[val_start..self.pos])
+                    &self.input[val_start..self.pos]
                 }
-            } else { String::new() };
+            } else {
+                ""
+            };
 
             // First attribute of a given name wins per HTML5 spec.
-            if !attr_name.is_empty() && !attrs.iter().any(|a| a.name == attr_name) {
-                attrs.push(Html5Attr { name: attr_name, value: attr_val });
+            if !raw_attr_name.is_empty() {
+                let attr_name = ascii_lower_string(raw_attr_name);
+                if !attrs.iter().any(|a| a.name == attr_name) {
+                    attrs.push(Html5Attr {
+                        name: attr_name,
+                        value: if raw_val.is_empty() {
+                            String::new()
+                        } else {
+                            decode_entities(raw_val)
+                        },
+                    });
+                }
             }
         }
 
@@ -780,12 +851,11 @@ impl<'a> Html5Tokenizer<'a> {
         {
             self.pos += 1;
         }
-        let name = self.input[name_start..self.pos].to_ascii_lowercase();
-        while self.pos < bytes.len() && bytes[self.pos] != b'>' {
-            self.pos += 1;
-        }
-        if self.pos < bytes.len() && bytes[self.pos] == b'>' {
-            self.pos += 1;
+        let name = ascii_lower_string(&self.input[name_start..self.pos]);
+        if let Some(rel) = bytes[self.pos..].iter().position(|&b| b == b'>') {
+            self.pos += rel + 1;
+        } else {
+            self.pos = bytes.len();
         }
         Html5Token::EndTag { name }
     }
@@ -798,144 +868,479 @@ impl<'a> Html5Tokenizer<'a> {
     }
 }
 
+enum RawScanOutcome {
+    Token(Html5Token),
+    ResetAndToken(Html5Token),
+    EndTag,
+}
+
+#[inline]
+fn matches_end_tag_bytes(bytes: &[u8], idx: usize, expected_lower: &[u8]) -> bool {
+    let end = idx + expected_lower.len();
+    if end > bytes.len() {
+        return false;
+    }
+    if !bytes[idx..end].eq_ignore_ascii_case(expected_lower) {
+        return false;
+    }
+    if end == bytes.len() {
+        return true;
+    }
+    let next = bytes[end];
+    next == b'>' || next == b'/' || next.is_ascii_whitespace()
+}
+
+#[inline]
+fn ascii_lower_string(s: &str) -> String {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_string()
+    }
+}
+
 // ===========================================================================
 // 3. Element Classification & Foreign Content Helpers
 // ===========================================================================
 
+#[inline]
 fn is_void_element(tag: &str) -> bool {
-    const VOID_TAGS: &[&str] = &[
-        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
-        "source", "track", "wbr",
-    ];
-    VOID_TAGS.contains(&tag)
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
 }
 
+#[inline]
 fn is_formatting_tag(tag: &str) -> bool {
-    const FMT_TAGS: &[&str] = &[
-        "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong",
-        "tt", "u",
-    ];
-    FMT_TAGS.contains(&tag)
+    matches!(
+        tag,
+        "a" | "b"
+            | "big"
+            | "code"
+            | "em"
+            | "font"
+            | "i"
+            | "nobr"
+            | "s"
+            | "small"
+            | "strike"
+            | "strong"
+            | "tt"
+            | "u"
+    )
 }
 
+#[inline]
 fn is_p_closing_tag(tag: &str) -> bool {
-    const BLOCK_TAGS: &[&str] = &[
-        "address", "article", "aside", "blockquote", "details", "dialog", "div", "dl", "fieldset",
-        "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header",
-        "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre", "section", "table", "ul",
-    ];
-    BLOCK_TAGS.contains(&tag)
+    matches!(
+        tag,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "details"
+            | "dialog"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "table"
+            | "ul"
+    )
 }
 
+#[inline]
 fn is_special_tag(tag: &str) -> bool {
-    const SPECIAL: &[&str] = &[
-        "address", "applet", "area", "article", "aside", "base", "blockquote", "body", "br",
-        "button", "caption", "col", "colgroup", "dd", "details", "dir", "div", "dl", "dt",
-        "embed", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4",
-        "h5", "h6", "head", "header", "hr", "html", "iframe", "img", "input", "li", "link",
-        "main", "marquee", "menu", "meta", "nav", "noembed", "noframes", "noscript", "object",
-        "ol", "p", "param", "plaintext", "pre", "script", "section", "select", "style", "summary",
-        "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "title", "tr",
-        "ul", "wbr",
-    ];
-    SPECIAL.contains(&tag)
+    matches!(
+        tag,
+        "address"
+            | "applet"
+            | "area"
+            | "article"
+            | "aside"
+            | "base"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "button"
+            | "caption"
+            | "col"
+            | "colgroup"
+            | "dd"
+            | "details"
+            | "dir"
+            | "div"
+            | "dl"
+            | "dt"
+            | "embed"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "header"
+            | "hr"
+            | "html"
+            | "iframe"
+            | "img"
+            | "input"
+            | "li"
+            | "link"
+            | "main"
+            | "marquee"
+            | "menu"
+            | "meta"
+            | "nav"
+            | "noembed"
+            | "noframes"
+            | "noscript"
+            | "object"
+            | "ol"
+            | "p"
+            | "param"
+            | "plaintext"
+            | "pre"
+            | "script"
+            | "section"
+            | "select"
+            | "style"
+            | "summary"
+            | "table"
+            | "tbody"
+            | "td"
+            | "template"
+            | "textarea"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "title"
+            | "tr"
+            | "ul"
+            | "wbr"
+    )
 }
 
+#[inline]
 fn is_foreign_breakout_tag(tag: &str) -> bool {
-    const BREAKOUT: &[&str] = &[
-        "b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl", "dt", "em",
-        "embed", "h1", "h2", "h3", "h4", "h5", "h6", "head", "hr", "i", "img", "li", "listing",
-        "menu", "meta", "nobr", "ol", "p", "pre", "ruby", "s", "small", "span", "strong",
-        "strike", "sub", "sup", "table", "tt", "u", "ul", "var",
-    ];
-    BREAKOUT.contains(&tag)
+    matches!(
+        tag,
+        "b" | "big"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "center"
+            | "code"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "embed"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "hr"
+            | "i"
+            | "img"
+            | "li"
+            | "listing"
+            | "menu"
+            | "meta"
+            | "nobr"
+            | "ol"
+            | "p"
+            | "pre"
+            | "ruby"
+            | "s"
+            | "small"
+            | "span"
+            | "strong"
+            | "strike"
+            | "sub"
+            | "sup"
+            | "table"
+            | "tt"
+            | "u"
+            | "ul"
+            | "var"
+    )
 }
 
+#[inline]
 fn is_html_integration_point(ns: Namespace, tag: &str) -> bool {
     match ns {
-        Namespace::Svg => tag == "foreignObject" || tag == "desc" || tag == "title",
-        Namespace::MathMl => {
-            tag == "mi" || tag == "mo" || tag == "mn" || tag == "ms" || tag == "mtext"
-        }
+        Namespace::Svg => matches!(tag, "foreignObject" | "desc" | "title"),
+        Namespace::MathMl => matches!(tag, "mi" | "mo" | "mn" | "ms" | "mtext"),
         Namespace::Html => false,
     }
 }
 
-fn adjust_svg_tag_name(tag: &str) -> String {
-    const SVG_TAG_MAP: &[(&str, &str)] = &[
-        ("altglyph", "altGlyph"),
-        ("altglyphdef", "altGlyphDef"),
-        ("altglyphitem", "altGlyphItem"),
-        ("animatecolor", "animateColor"),
-        ("animatemotion", "animateMotion"),
-        ("animatetransform", "animateTransform"),
-        ("clippath", "clipPath"),
-        ("feblend", "feBlend"),
-        ("fecolormatrix", "feColorMatrix"),
-        ("fecomposite", "feComposite"),
-        ("fegaussianblur", "feGaussianBlur"),
-        ("foreignobject", "foreignObject"),
-        ("lineargradient", "linearGradient"),
-        ("radialgradient", "radialGradient"),
-        ("textpath", "textPath"),
-    ];
-    for &(lower, camel) in SVG_TAG_MAP {
-        if tag == lower {
-            return camel.to_string();
+#[inline]
+fn is_implied_end_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "dd" | "dt" | "li" | "optgroup" | "option" | "p" | "rb" | "rp" | "rt" | "rtc"
+    )
+}
+
+#[inline]
+fn adjusted_svg_tag_name(tag: &str) -> Option<&'static str> {
+    Some(match tag {
+        "altglyph" => "altGlyph",
+        "altglyphdef" => "altGlyphDef",
+        "altglyphitem" => "altGlyphItem",
+        "animatecolor" => "animateColor",
+        "animatemotion" => "animateMotion",
+        "animatetransform" => "animateTransform",
+        "clippath" => "clipPath",
+        "feblend" => "feBlend",
+        "fecolormatrix" => "feColorMatrix",
+        "fecomposite" => "feComposite",
+        "fegaussianblur" => "feGaussianBlur",
+        "foreignobject" => "foreignObject",
+        "lineargradient" => "linearGradient",
+        "radialgradient" => "radialGradient",
+        "textpath" => "textPath",
+        _ => return None,
+    })
+}
+
+#[inline]
+fn adjusted_svg_attr_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "viewbox" => "viewBox",
+        "preserveaspectratio" => "preserveAspectRatio",
+        "basefrequency" => "baseFrequency",
+        "clippathunits" => "clipPathUnits",
+        "gradienttransform" => "gradientTransform",
+        "gradientunits" => "gradientUnits",
+        "markerheight" => "markerHeight",
+        "markerunits" => "markerUnits",
+        "markerwidth" => "markerWidth",
+        "maskunits" => "maskUnits",
+        "patterncontentunits" => "patternContentUnits",
+        "patterntransform" => "patternTransform",
+        "patternunits" => "patternUnits",
+        "refx" => "refX",
+        "refy" => "refY",
+        "spreadmethod" => "spreadMethod",
+        "stddeviation" => "stdDeviation",
+        "tablevalues" => "tableValues",
+        _ => return None,
+    })
+}
+
+#[inline]
+fn adjust_foreign_attrs(ns: Namespace, attrs: &mut [Html5Attr]) {
+    match ns {
+        Namespace::Svg => {
+            for a in attrs {
+                if let Some(fixed) = adjusted_svg_attr_name(&a.name) {
+                    a.name.clear();
+                    a.name.push_str(fixed);
+                }
+            }
+        }
+        Namespace::MathMl => {
+            for a in attrs {
+                if a.name == "definitionurl" {
+                    a.name.clear();
+                    a.name.push_str("definitionURL");
+                }
+            }
+        }
+        Namespace::Html => {}
+    }
+}
+
+/// Compact tag IDs for O(1) open-element stack metadata and scope-count short-circuiting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum TagId {
+    Other = 0,
+    Html,
+    Head,
+    Body,
+    Template,
+    Table,
+    Tbody,
+    Thead,
+    Tfoot,
+    Tr,
+    Td,
+    Th,
+    Caption,
+    Applet,
+    Marquee,
+    Object,
+    Button,
+    Ol,
+    Ul,
+    P,
+    Li,
+    Dd,
+    Dt,
+    H1,
+    H2,
+    H3,
+    H4,
+    H5,
+    H6,
+    Title,
+    Style,
+    Script,
+    Textarea,
+    Address,
+    Div,
+}
+
+const TAG_ID_COUNT: usize = 35;
+
+impl TagId {
+    #[inline]
+    fn from_str(tag: &str) -> Self {
+        match tag {
+            "html" => Self::Html,
+            "head" => Self::Head,
+            "body" => Self::Body,
+            "template" => Self::Template,
+            "table" => Self::Table,
+            "tbody" => Self::Tbody,
+            "thead" => Self::Thead,
+            "tfoot" => Self::Tfoot,
+            "tr" => Self::Tr,
+            "td" => Self::Td,
+            "th" => Self::Th,
+            "caption" => Self::Caption,
+            "applet" => Self::Applet,
+            "marquee" => Self::Marquee,
+            "object" => Self::Object,
+            "button" => Self::Button,
+            "ol" => Self::Ol,
+            "ul" => Self::Ul,
+            "p" => Self::P,
+            "li" => Self::Li,
+            "dd" => Self::Dd,
+            "dt" => Self::Dt,
+            "h1" => Self::H1,
+            "h2" => Self::H2,
+            "h3" => Self::H3,
+            "h4" => Self::H4,
+            "h5" => Self::H5,
+            "h6" => Self::H6,
+            "title" => Self::Title,
+            "style" => Self::Style,
+            "script" => Self::Script,
+            "textarea" => Self::Textarea,
+            "address" => Self::Address,
+            "div" => Self::Div,
+            _ => Self::Other,
         }
     }
-    tag.to_string()
 }
 
-fn adjust_svg_attr_name(name: &str) -> String {
-    const SVG_ATTR_MAP: &[(&str, &str)] = &[
-        ("viewbox", "viewBox"),
-        ("preserveaspectratio", "preserveAspectRatio"),
-        ("basefrequency", "baseFrequency"),
-        ("clippathunits", "clipPathUnits"),
-        ("gradienttransform", "gradientTransform"),
-        ("gradientunits", "gradientUnits"),
-        ("markerheight", "markerHeight"),
-        ("markerunits", "markerUnits"),
-        ("markerwidth", "markerWidth"),
-        ("maskunits", "maskUnits"),
-        ("patterncontentunits", "patternContentUnits"),
-        ("patterntransform", "patternTransform"),
-        ("patternunits", "patternUnits"),
-        ("refx", "refX"),
-        ("refy", "refY"),
-        ("spreadmethod", "spreadMethod"),
-        ("stddeviation", "stdDeviation"),
-        ("tablevalues", "tableValues"),
-    ];
-    for &(lower, camel) in SVG_ATTR_MAP {
-        if name == lower {
-            return camel.to_string();
+const FLAG_SPECIAL: u8 = 1 << 0;
+const FLAG_INTEGRATION_POINT: u8 = 1 << 1;
+const FLAG_IMPLIED_END: u8 = 1 << 2;
+const FLAG_DEFAULT_BARRIER: u8 = 1 << 3;
+const FLAG_BUTTON_BARRIER: u8 = 1 << 4;
+const FLAG_LIST_BARRIER: u8 = 1 << 5;
+const FLAG_TABLE_BARRIER: u8 = 1 << 6;
+
+#[derive(Clone, Copy, Debug)]
+struct OpenMeta {
+    tag: TagId,
+    ns: Namespace,
+    flags: u8,
+}
+
+impl OpenMeta {
+    #[inline]
+    fn from_elem(tag: &str, ns: Namespace) -> Self {
+        let tag_id = TagId::from_str(tag);
+        let mut flags = 0u8;
+        if ns == Namespace::Html {
+            if is_special_tag(tag) {
+                flags |= FLAG_SPECIAL;
+            }
+            if is_implied_end_tag(tag) {
+                flags |= FLAG_IMPLIED_END;
+            }
+            if matches!(
+                tag_id,
+                TagId::Applet
+                    | TagId::Caption
+                    | TagId::Html
+                    | TagId::Table
+                    | TagId::Td
+                    | TagId::Th
+                    | TagId::Marquee
+                    | TagId::Object
+                    | TagId::Template
+            ) {
+                flags |= FLAG_DEFAULT_BARRIER | FLAG_BUTTON_BARRIER | FLAG_LIST_BARRIER;
+            }
+            if tag_id == TagId::Button {
+                flags |= FLAG_BUTTON_BARRIER;
+            }
+            if matches!(tag_id, TagId::Ol | TagId::Ul) {
+                flags |= FLAG_LIST_BARRIER;
+            }
+            if matches!(tag_id, TagId::Html | TagId::Table | TagId::Template) {
+                flags |= FLAG_TABLE_BARRIER;
+            }
+        } else if is_html_integration_point(ns, tag) {
+            flags |= FLAG_INTEGRATION_POINT;
         }
+        Self { tag: tag_id, ns, flags }
     }
-    name.to_string()
 }
 
-fn adjust_mathml_attr_name(name: &str) -> String {
-    if name == "definitionurl" {
-        "definitionURL".to_string()
-    } else { name.to_string() }
-}
-
-fn adjust_foreign_attrs(ns: Namespace, attrs: Vec<Html5Attr>) -> Vec<Html5Attr> {
-    attrs
-        .into_iter()
-        .map(|a| {
-            let fixed = match ns {
-                Namespace::Svg => adjust_svg_attr_name(&a.name),
-                Namespace::MathMl => adjust_mathml_attr_name(&a.name),
-                Namespace::Html => a.name,
-            };
-            Html5Attr { name: fixed, value: a.value }
-        })
-        .collect()
-}
-
+#[inline]
 fn is_ascii_whitespace_only(s: &str) -> bool {
     s.bytes().all(|b| b.is_ascii_whitespace())
 }
@@ -981,6 +1386,9 @@ pub struct Html5TreeBuilder {
     mode: InsertionMode,
     template_modes: Vec<InsertionMode>,
     open_elements: Vec<usize>,
+    open_meta: Vec<OpenMeta>,
+    html_tag_counts: [usize; TAG_ID_COUNT],
+    open_bits: Vec<u64>,
     active_formatting: Vec<FormattingEntry>,
     head_element: Option<usize>,
     foster_parenting: bool,
@@ -1007,6 +1415,9 @@ impl Html5TreeBuilder {
             mode: InsertionMode::Initial,
             template_modes: Vec::new(),
             open_elements: Vec::new(),
+            open_meta: Vec::new(),
+            html_tag_counts: [0; TAG_ID_COUNT],
+            open_bits: Vec::new(),
             active_formatting: Vec::new(),
             head_element: None,
             foster_parenting: false,
@@ -1023,6 +1434,10 @@ impl Html5TreeBuilder {
     /// Parses an HTML5 document string with a custom depth limit.
     pub fn parse_with_max_depth(input: &str, max_depth: usize) -> Html5Doc {
         let mut builder = Self::with_max_depth(max_depth);
+        let est_nodes = input.len().min(4 * 1024 * 1024) / 32;
+        if est_nodes > 0 {
+            builder.doc.nodes.reserve(est_nodes);
+        }
         let mut tokenizer = Html5Tokenizer::new(input);
         loop {
             let token = tokenizer.next_token();
@@ -1061,37 +1476,141 @@ impl Html5TreeBuilder {
     // Stack & Node Helpers
     // -----------------------------------------------------------------------
 
+    #[inline]
+    fn set_open_bit(&mut self, id: usize) {
+        let word = id / 64;
+        if word >= self.open_bits.len() {
+            self.open_bits.resize(word + 1, 0);
+        }
+        self.open_bits[word] |= 1u64 << (id & 63);
+    }
+
+    #[inline]
+    fn clear_open_bit(&mut self, id: usize) {
+        let word = id / 64;
+        if let Some(slot) = self.open_bits.get_mut(word) {
+            *slot &= !(1u64 << (id & 63));
+        }
+    }
+
+    #[inline]
+    fn is_node_open(&self, id: usize) -> bool {
+        self.open_bits
+            .get(id / 64)
+            .map(|&w| (w & (1u64 << (id & 63))) != 0)
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    fn push_open_with_meta(&mut self, id: usize, meta: OpenMeta) {
+        if meta.ns == Namespace::Html && meta.tag != TagId::Other {
+            self.html_tag_counts[meta.tag as usize] += 1;
+        }
+        self.open_elements.push(id);
+        self.open_meta.push(meta);
+        self.set_open_bit(id);
+    }
+
+    #[inline]
+    fn push_open_node(&mut self, id: usize) {
+        let meta = match self.doc.nodes.get(id).map(|n| &n.kind) {
+            Some(Html5NodeKind::Element { tag, namespace, .. }) => OpenMeta::from_elem(tag, *namespace),
+            _ => OpenMeta { tag: TagId::Other, ns: Namespace::Html, flags: 0 },
+        };
+        self.push_open_with_meta(id, meta);
+    }
+
+    #[inline]
+    fn pop_open(&mut self) -> Option<usize> {
+        let id = self.open_elements.pop()?;
+        if let Some(meta) = self.open_meta.pop() {
+            if meta.ns == Namespace::Html && meta.tag != TagId::Other {
+                self.html_tag_counts[meta.tag as usize] -= 1;
+            }
+        }
+        self.clear_open_bit(id);
+        Some(id)
+    }
+
+    #[inline]
+    fn truncate_open(&mut self, len: usize) {
+        while self.open_elements.len() > len {
+            let _ = self.pop_open();
+        }
+    }
+
+    #[inline]
+    fn remove_open_at(&mut self, idx: usize) -> usize {
+        let id = self.open_elements.remove(idx);
+        let meta = self.open_meta.remove(idx);
+        if meta.ns == Namespace::Html && meta.tag != TagId::Other {
+            self.html_tag_counts[meta.tag as usize] -= 1;
+        }
+        self.clear_open_bit(id);
+        id
+    }
+
+    #[inline]
+    fn insert_open_at(&mut self, idx: usize, id: usize, meta: OpenMeta) {
+        if meta.ns == Namespace::Html && meta.tag != TagId::Other {
+            self.html_tag_counts[meta.tag as usize] += 1;
+        }
+        self.open_elements.insert(idx, id);
+        self.open_meta.insert(idx, meta);
+        self.set_open_bit(id);
+    }
+
+    #[inline]
+    fn replace_open_at(&mut self, idx: usize, new_id: usize) {
+        let old_id = self.open_elements[idx];
+        self.open_elements[idx] = new_id;
+        self.clear_open_bit(old_id);
+        self.set_open_bit(new_id);
+    }
+
+    #[inline]
+    fn remove_all_open_id(&mut self, target: usize) {
+        let mut idx = self.open_elements.len();
+        while idx > 0 {
+            idx -= 1;
+            if self.open_elements[idx] == target {
+                let _ = self.remove_open_at(idx);
+            }
+        }
+    }
+
+    #[inline]
     fn current_node(&self) -> Option<usize> {
         self.open_elements.last().copied()
     }
 
+    #[inline]
+    fn current_meta(&self) -> Option<OpenMeta> {
+        self.open_meta.last().copied()
+    }
+
+    #[inline]
     fn node_tag(&self, id: usize) -> Option<&str> {
         self.doc.node(id).and_then(|n| n.tag_name())
     }
 
+    #[inline]
     fn node_ns(&self, id: usize) -> Option<Namespace> {
         self.doc.node(id).and_then(|n| n.namespace())
     }
 
+    #[inline]
     fn in_foreign_content(&self, token: &Html5Token) -> bool {
         if matches!(token, Html5Token::Eof) {
             return false;
         }
-        let Some(cur) = self.current_node() else {
+        let Some(meta) = self.current_meta() else {
             return false;
         };
-        let Some(ns) = self.node_ns(cur) else {
-            return false;
-        };
-        if ns == Namespace::Html {
+        if meta.ns == Namespace::Html {
             return false;
         }
-        if let Some(tag) = self.node_tag(cur) {
-            if is_html_integration_point(ns, tag) {
-                return false;
-            }
-        }
-        true
+        (meta.flags & FLAG_INTEGRATION_POINT) == 0
     }
 
     fn appropriate_insertion_location(&self, override_target: Option<usize>) -> InsertLocation {
@@ -1100,11 +1619,28 @@ impl Html5TreeBuilder {
             .unwrap_or(self.doc.root);
 
         if self.foster_parenting {
-            if let Some(tag) = self.node_tag(target) {
-                if tag == "table" || tag == "tbody" || tag == "tfoot" || tag == "thead" || tag == "tr"
-                {
-                    return self.foster_parent_location();
-                }
+            let is_table_part = if override_target.is_none() {
+                self.current_meta()
+                    .map(|m| {
+                        m.ns == Namespace::Html
+                            && matches!(
+                                m.tag,
+                                TagId::Table
+                                    | TagId::Tbody
+                                    | TagId::Tfoot
+                                    | TagId::Thead
+                                    | TagId::Tr
+                            )
+                    })
+                    .unwrap_or(false)
+            } else {
+                matches!(
+                    self.node_tag(target),
+                    Some("table" | "tbody" | "tfoot" | "thead" | "tr")
+                )
+            };
+            if is_table_part {
+                return self.foster_parent_location();
             }
         }
 
@@ -1117,14 +1653,20 @@ impl Html5TreeBuilder {
     }
 
     fn foster_parent_location(&self) -> InsertLocation {
-        let last_template_pos = self
-            .open_elements
-            .iter()
-            .rposition(|&id| self.node_tag(id) == Some("template"));
-        let last_table_pos = self
-            .open_elements
-            .iter()
-            .rposition(|&id| self.node_tag(id) == Some("table"));
+        let last_template_pos = if self.html_tag_counts[TagId::Template as usize] > 0 {
+            self.open_meta
+                .iter()
+                .rposition(|m| m.ns == Namespace::Html && m.tag == TagId::Template)
+        } else {
+            None
+        };
+        let last_table_pos = if self.html_tag_counts[TagId::Table as usize] > 0 {
+            self.open_meta
+                .iter()
+                .rposition(|m| m.ns == Namespace::Html && m.tag == TagId::Table)
+        } else {
+            None
+        };
 
         if let Some(t_pos) = last_template_pos {
             if last_table_pos.is_none() || t_pos > last_table_pos.unwrap_or(0) {
@@ -1165,30 +1707,62 @@ impl Html5TreeBuilder {
         attrs: Vec<Html5Attr>,
         push_to_stack: bool,
     ) -> usize {
+        self.insert_element_owned(tag.to_string(), namespace, attrs, push_to_stack)
+    }
+
+    fn insert_element_owned(
+        &mut self,
+        tag: String,
+        namespace: Namespace,
+        attrs: Vec<Html5Attr>,
+        push_to_stack: bool,
+    ) -> usize {
+        let meta = if push_to_stack {
+            Some(OpenMeta::from_elem(&tag, namespace))
+        } else {
+            None
+        };
         let template_contents = if namespace == Namespace::Html && tag == "template" {
             Some(self.doc.alloc_node(Html5NodeKind::DocumentFragment))
-        } else { None };
-        let node_id = self.doc.alloc_node(Html5NodeKind::Element { tag: tag.to_string(), namespace, attrs, template_contents });
+        } else {
+            None
+        };
+        let node_id = self.doc.alloc_node(Html5NodeKind::Element {
+            tag,
+            namespace,
+            attrs,
+            template_contents,
+        });
         let loc = self.appropriate_insertion_location(None);
         self.attach_at(loc, node_id);
-        if push_to_stack && self.open_elements.len() < self.max_depth {
-            self.open_elements.push(node_id);
+        if let Some(m) = meta {
+            if self.open_elements.len() < self.max_depth {
+                self.push_open_with_meta(node_id, m);
+            }
         }
         node_id
     }
 
-    fn insert_text(&mut self, text: &str) {
+    fn insert_text_owned(&mut self, text: String) {
         if text.is_empty() {
             return;
         }
         let loc = self.appropriate_insertion_location(None);
-        // Merge with adjacent previous Text sibling when possible.
+        if self.try_merge_text_at(loc, &text) {
+            return;
+        }
+        let tid = self.doc.alloc_node(Html5NodeKind::Text(text));
+        self.attach_at(loc, tid);
+    }
+
+    #[inline]
+    fn try_merge_text_at(&mut self, loc: InsertLocation, text: &str) -> bool {
         match loc {
             InsertLocation::Append { parent } => {
                 if let Some(&last_child) = self.doc.nodes[parent].children.last() {
                     if let Html5NodeKind::Text(ref mut existing) = self.doc.nodes[last_child].kind {
                         existing.push_str(text);
-                        return;
+                        return true;
                     }
                 }
             }
@@ -1196,20 +1770,19 @@ impl Html5TreeBuilder {
                 if let Some(pos) = self.doc.nodes[parent]
                     .children
                     .iter()
-                    .position(|&c| c == reference)
+                    .rposition(|&c| c == reference)
                 {
                     if pos > 0 {
                         let prev = self.doc.nodes[parent].children[pos - 1];
                         if let Html5NodeKind::Text(ref mut existing) = self.doc.nodes[prev].kind {
                             existing.push_str(text);
-                            return;
+                            return true;
                         }
                     }
                 }
             }
         }
-        let tid = self.doc.alloc_node(Html5NodeKind::Text(text.to_string()));
-        self.attach_at(loc, tid);
+        false
     }
 
     fn insert_comment(&mut self, data: String, target_override: Option<usize>) {
@@ -1221,128 +1794,248 @@ impl Html5TreeBuilder {
         self.attach_at(loc, cid);
     }
 
-    fn has_in_scope(&self, target: &str, barriers: &[&str]) -> bool {
-        for &id in self.open_elements.iter().rev() {
-            let Some(tag) = self.node_tag(id) else {
-                continue;
-            };
-            let ns = self.node_ns(id).unwrap_or(Namespace::Html);
-            if ns == Namespace::Html && tag == target {
-                return true;
-            }
-            if ns == Namespace::Html && barriers.contains(&tag) {
-                return false;
-            }
-            if ns != Namespace::Html && is_html_integration_point(ns, tag) {
+    #[inline]
+    fn has_in_scope_id(&self, target: TagId, barrier_mask: u8) -> bool {
+        if self.html_tag_counts[target as usize] == 0 {
+            return false;
+        }
+        for m in self.open_meta.iter().rev() {
+            if m.ns == Namespace::Html {
+                if m.tag == target {
+                    return true;
+                }
+                if (m.flags & barrier_mask) != 0 {
+                    return false;
+                }
+            } else if (m.flags & FLAG_INTEGRATION_POINT) != 0 {
                 return false;
             }
         }
         false
     }
 
+    fn has_in_scope_mask(&self, target: &str, barrier_mask: u8) -> bool {
+        let target_id = TagId::from_str(target);
+        if target_id != TagId::Other {
+            return self.has_in_scope_id(target_id, barrier_mask);
+        }
+        for idx in (0..self.open_elements.len()).rev() {
+            let m = self.open_meta[idx];
+            if m.ns == Namespace::Html {
+                if m.tag == TagId::Other && self.node_tag(self.open_elements[idx]) == Some(target) {
+                    return true;
+                }
+                if (m.flags & barrier_mask) != 0 {
+                    return false;
+                }
+            } else if (m.flags & FLAG_INTEGRATION_POINT) != 0 {
+                return false;
+            }
+        }
+        false
+    }
+
+    #[inline]
     fn has_in_default_scope(&self, target: &str) -> bool {
-        const BARRIERS: &[&str] = &[
-            "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template",
-        ];
-        self.has_in_scope(target, BARRIERS)
+        self.has_in_scope_mask(target, FLAG_DEFAULT_BARRIER)
     }
 
-    fn has_in_button_scope(&self, target: &str) -> bool {
-        const BARRIERS: &[&str] = &[
-            "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template",
-            "button",
-        ];
-        self.has_in_scope(target, BARRIERS)
+    #[inline]
+    fn has_in_default_scope_id(&self, target: TagId) -> bool {
+        self.has_in_scope_id(target, FLAG_DEFAULT_BARRIER)
     }
 
-    fn has_in_list_item_scope(&self, target: &str) -> bool {
-        const BARRIERS: &[&str] = &[
-            "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template",
-            "ol", "ul",
-        ];
-        self.has_in_scope(target, BARRIERS)
+    #[inline]
+    fn has_in_button_scope_id(&self, target: TagId) -> bool {
+        self.has_in_scope_id(target, FLAG_BUTTON_BARRIER)
     }
 
+    #[inline]
+    fn has_in_list_item_scope_id(&self, target: TagId) -> bool {
+        self.has_in_scope_id(target, FLAG_LIST_BARRIER)
+    }
+
+    #[inline]
+    fn has_in_table_scope_id(&self, target: TagId) -> bool {
+        self.has_in_scope_id(target, FLAG_TABLE_BARRIER)
+    }
+
+    #[inline]
     fn has_in_table_scope(&self, target: &str) -> bool {
-        const BARRIERS: &[&str] = &["html", "table", "template"];
-        self.has_in_scope(target, BARRIERS)
+        self.has_in_scope_mask(target, FLAG_TABLE_BARRIER)
     }
 
-    fn pop_until_tag(&mut self, target: &str) {
-        while let Some(id) = self.open_elements.pop() {
-            if self.node_tag(id) == Some(target) && self.node_ns(id) == Some(Namespace::Html) {
+    #[inline]
+    fn has_any_heading_in_default_scope(&self) -> bool {
+        let heading_count = self.html_tag_counts[TagId::H1 as usize]
+            + self.html_tag_counts[TagId::H2 as usize]
+            + self.html_tag_counts[TagId::H3 as usize]
+            + self.html_tag_counts[TagId::H4 as usize]
+            + self.html_tag_counts[TagId::H5 as usize]
+            + self.html_tag_counts[TagId::H6 as usize];
+        if heading_count == 0 {
+            return false;
+        }
+        for m in self.open_meta.iter().rev() {
+            if m.ns == Namespace::Html {
+                if matches!(
+                    m.tag,
+                    TagId::H1 | TagId::H2 | TagId::H3 | TagId::H4 | TagId::H5 | TagId::H6
+                ) {
+                    return true;
+                }
+                if (m.flags & FLAG_DEFAULT_BARRIER) != 0 {
+                    return false;
+                }
+            } else if (m.flags & FLAG_INTEGRATION_POINT) != 0 {
+                return false;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn pop_until_tag_id(&mut self, target: TagId) {
+        while let Some(meta) = self.open_meta.last().copied() {
+            let _ = self.pop_open();
+            if meta.ns == Namespace::Html && meta.tag == target {
                 break;
             }
         }
     }
 
-    fn pop_until_any(&mut self, targets: &[&str]) {
-        while let Some(id) = self.open_elements.pop() {
-            if self.node_ns(id) == Some(Namespace::Html) {
-                if let Some(tag) = self.node_tag(id) {
-                    if targets.contains(&tag) {
-                        break;
-                    }
-                }
+    fn pop_until_tag(&mut self, target: &str) {
+        let target_id = TagId::from_str(target);
+        if target_id != TagId::Other {
+            self.pop_until_tag_id(target_id);
+            return;
+        }
+        while let Some(id) = self.open_elements.last().copied() {
+            let meta = self.open_meta[self.open_meta.len() - 1];
+            let matched = meta.ns == Namespace::Html
+                && meta.tag == TagId::Other
+                && self.node_tag(id) == Some(target);
+            let _ = self.pop_open();
+            if matched {
+                break;
             }
         }
     }
 
+    #[inline]
+    fn pop_until_heading(&mut self) {
+        while let Some(meta) = self.open_meta.last().copied() {
+            let _ = self.pop_open();
+            if meta.ns == Namespace::Html
+                && matches!(
+                    meta.tag,
+                    TagId::H1 | TagId::H2 | TagId::H3 | TagId::H4 | TagId::H5 | TagId::H6
+                )
+            {
+                break;
+            }
+        }
+    }
+
+    #[inline]
+    fn pop_until_cell(&mut self) {
+        while let Some(meta) = self.open_meta.last().copied() {
+            let _ = self.pop_open();
+            if meta.ns == Namespace::Html && matches!(meta.tag, TagId::Td | TagId::Th) {
+                break;
+            }
+        }
+    }
+
+    #[inline]
     fn close_p_if_in_button_scope(&mut self) {
-        if self.has_in_button_scope("p") {
-            self.generate_implied_end_tags(Some("p"));
-            self.pop_until_tag("p");
+        if self.has_in_button_scope_id(TagId::P) {
+            self.generate_implied_end_tags_id(Some(TagId::P));
+            self.pop_until_tag_id(TagId::P);
+        }
+    }
+
+    #[inline]
+    fn generate_implied_end_tags_id(&mut self, except: Option<TagId>) {
+        while let Some(meta) = self.open_meta.last().copied() {
+            if meta.ns != Namespace::Html || (meta.flags & FLAG_IMPLIED_END) == 0 {
+                break;
+            }
+            if except.is_some() && Some(meta.tag) == except {
+                break;
+            }
+            let _ = self.pop_open();
         }
     }
 
     fn generate_implied_end_tags(&mut self, except: Option<&str>) {
-        const IMPLIED: &[&str] = &["dd", "dt", "li", "optgroup", "option", "p", "rb", "rp", "rt", "rtc"];
-        while let Some(id) = self.current_node() {
-            if self.node_ns(id) != Some(Namespace::Html) {
+        let except_id = except.map(TagId::from_str);
+        if matches!(except_id, None | Some(TagId::Other)) && except.is_some() {
+            while let Some(id) = self.current_node() {
+                let meta = self.open_meta[self.open_meta.len() - 1];
+                if meta.ns != Namespace::Html || (meta.flags & FLAG_IMPLIED_END) == 0 {
+                    break;
+                }
+                if self.node_tag(id) == except {
+                    break;
+                }
+                let _ = self.pop_open();
+            }
+            return;
+        }
+        self.generate_implied_end_tags_id(except_id);
+    }
+
+    #[inline]
+    fn clear_stack_back_to_table(&mut self) {
+        while let Some(meta) = self.open_meta.last().copied() {
+            if matches!(meta.tag, TagId::Table | TagId::Template | TagId::Html) {
                 break;
             }
-            let Some(tag) = self.node_tag(id) else {
-                break;
-            };
-            if Some(tag) == except {
-                break;
-            }
-            if IMPLIED.contains(&tag) {
-                self.open_elements.pop();
-            } else {
-                break;
-            }
+            let _ = self.pop_open();
         }
     }
 
-    fn clear_stack_back_to(&mut self, keep_tags: &[&str]) {
-        while let Some(id) = self.current_node() {
-            let tag = self.node_tag(id).unwrap_or("");
-            if keep_tags.contains(&tag) {
+    #[inline]
+    fn clear_stack_back_to_table_body(&mut self) {
+        while let Some(meta) = self.open_meta.last().copied() {
+            if matches!(
+                meta.tag,
+                TagId::Tbody | TagId::Tfoot | TagId::Thead | TagId::Template | TagId::Html
+            ) {
                 break;
             }
-            self.open_elements.pop();
+            let _ = self.pop_open();
+        }
+    }
+
+    #[inline]
+    fn clear_stack_back_to_row(&mut self) {
+        while let Some(meta) = self.open_meta.last().copied() {
+            if matches!(meta.tag, TagId::Tr | TagId::Template | TagId::Html) {
+                break;
+            }
+            let _ = self.pop_open();
         }
     }
 
     fn reset_insertion_mode(&mut self) {
-        for (idx, &id) in self.open_elements.iter().enumerate().rev() {
+        for (idx, meta) in self.open_meta.iter().enumerate().rev() {
             let last = idx == 0;
-            let tag = self.node_tag(id).unwrap_or("");
-            match tag {
-                "td" | "th" if !last => {
+            match meta.tag {
+                TagId::Td | TagId::Th if !last => {
                     self.mode = InsertionMode::InCell;
                     return;
                 }
-                "tr" => {
+                TagId::Tr => {
                     self.mode = InsertionMode::InRow;
                     return;
                 }
-                "tbody" | "thead" | "tfoot" => {
+                TagId::Tbody | TagId::Thead | TagId::Tfoot => {
                     self.mode = InsertionMode::InTableBody;
                     return;
                 }
-                "template" => {
+                TagId::Template => {
                     self.mode = self
                         .template_modes
                         .last()
@@ -1350,20 +2043,24 @@ impl Html5TreeBuilder {
                         .unwrap_or(InsertionMode::InTemplate);
                     return;
                 }
-                "head" if !last => {
+                TagId::Head if !last => {
                     self.mode = InsertionMode::InHead;
                     return;
                 }
-                "body" => {
+                TagId::Body => {
                     self.mode = InsertionMode::InBody;
                     return;
                 }
-                "table" => {
+                TagId::Table => {
                     self.mode = InsertionMode::InTable;
                     return;
                 }
-                "html" => {
-                    self.mode = if self.head_element.is_none() { InsertionMode::BeforeHead } else { InsertionMode::AfterHead };
+                TagId::Html => {
+                    self.mode = if self.head_element.is_none() {
+                        InsertionMode::BeforeHead
+                    } else {
+                        InsertionMode::AfterHead
+                    };
                     return;
                 }
                 _ if last => {
@@ -1419,7 +2116,7 @@ impl Html5TreeBuilder {
         match &self.active_formatting[last_idx] {
             FormattingEntry::Marker => return,
             FormattingEntry::Element { node_id, .. } => {
-                if self.open_elements.contains(node_id) {
+                if self.is_node_open(*node_id) {
                     return;
                 }
             }
@@ -1435,7 +2132,7 @@ impl Html5TreeBuilder {
             match &self.active_formatting[prev] {
                 FormattingEntry::Marker => break,
                 FormattingEntry::Element { node_id, .. } => {
-                    if self.open_elements.contains(node_id) {
+                    if self.is_node_open(*node_id) {
                         break;
                     }
                 }
@@ -1468,7 +2165,7 @@ impl Html5TreeBuilder {
                     FormattingEntry::Marker => false,
                 });
                 if !in_afe {
-                    self.open_elements.pop();
+                    let _ = self.pop_open();
                     return;
                 }
             }
@@ -1493,13 +2190,17 @@ impl Html5TreeBuilder {
                 return;
             };
 
-            let (fmt_node_id, fmt_tag, fmt_attrs) = match &self.active_formatting[fmt_afe_idx] {
-                FormattingEntry::Element { node_id, tag, attrs } => (*node_id, tag.clone(), attrs.clone()),
+            let fmt_node_id = match &self.active_formatting[fmt_afe_idx] {
+                FormattingEntry::Element { node_id, .. } => *node_id,
                 FormattingEntry::Marker => return,
             };
 
             // 2. If formatting element is not on open_elements, remove it from AFE and return.
-            let Some(fmt_open_idx) = self.open_elements.iter().position(|&id| id == fmt_node_id)
+            if !self.is_node_open(fmt_node_id) {
+                self.active_formatting.remove(fmt_afe_idx);
+                return;
+            }
+            let Some(fmt_open_idx) = self.open_elements.iter().rposition(|&id| id == fmt_node_id)
             else {
                 self.active_formatting.remove(fmt_afe_idx);
                 return;
@@ -1512,29 +2213,36 @@ impl Html5TreeBuilder {
 
             // 4. Find furthest block (first special element strictly below fmt_node_id on stack).
             let furthest_block_open_idx = (fmt_open_idx + 1..self.open_elements.len()).find(|&i| {
-                let id = self.open_elements[i];
-                self.node_ns(id) == Some(Namespace::Html)
-                    && self.node_tag(id).map(is_special_tag).unwrap_or(false)
+                let m = self.open_meta[i];
+                m.ns == Namespace::Html && (m.flags & FLAG_SPECIAL) != 0
             });
 
             let Some(fb_open_idx) = furthest_block_open_idx else {
                 // No furthest block (e.g. `<b><i>hello</b> world</i>`):
                 // Pop up to and including formatting element, remove it from AFE.
-                // Subsequent text/elements will reconstruct `<i>` via `reconstruct_active_formatting`.
-                self.open_elements.truncate(fmt_open_idx);
+                self.truncate_open(fmt_open_idx);
                 self.active_formatting.remove(fmt_afe_idx);
                 return;
             };
 
+            let (fmt_tag, fmt_attrs) = match &self.active_formatting[fmt_afe_idx] {
+                FormattingEntry::Element { tag, attrs, .. } => (tag.clone(), attrs.clone()),
+                FormattingEntry::Marker => return,
+            };
+
             let furthest_block_id = self.open_elements[fb_open_idx];
-            let common_ancestor_id = if fmt_open_idx > 0 { self.open_elements[fmt_open_idx - 1] } else { self.doc.root };
+            let common_ancestor_id = if fmt_open_idx > 0 {
+                self.open_elements[fmt_open_idx - 1]
+            } else {
+                self.doc.root
+            };
 
             let mut bookmark = fmt_afe_idx;
             let mut node_open_idx = fb_open_idx;
             let mut last_node_id = furthest_block_id;
 
             // Inner loop (capped at 3 iterations).
-            for inner_iter in 1..=3 {
+            for _inner_iter in 1..=3 {
                 if node_open_idx == 0 {
                     break;
                 }
@@ -1549,18 +2257,8 @@ impl Html5TreeBuilder {
                     FormattingEntry::Marker => false,
                 });
 
-                if inner_iter > 3 {
-                    if let Some(pos) = node_afe_pos {
-                        self.active_formatting.remove(pos);
-                        if pos < bookmark {
-                            bookmark = bookmark.saturating_sub(1);
-                        }
-                    }
-                    continue;
-                }
-
                 let Some(afe_pos) = node_afe_pos else {
-                    self.open_elements.remove(node_open_idx);
+                    let _ = self.remove_open_at(node_open_idx);
                     continue;
                 };
 
@@ -1576,8 +2274,9 @@ impl Html5TreeBuilder {
                     attrs: n_attrs.clone(),
                     template_contents: None,
                 });
-                self.active_formatting[afe_pos] = FormattingEntry::Element { node_id: clone_id, tag: n_tag, attrs: n_attrs };
-                self.open_elements[node_open_idx] = clone_id;
+                self.active_formatting[afe_pos] =
+                    FormattingEntry::Element { node_id: clone_id, tag: n_tag, attrs: n_attrs };
+                self.replace_open_at(node_open_idx, clone_id);
 
                 if last_node_id == furthest_block_id {
                     bookmark = afe_pos + 1;
@@ -1592,16 +2291,18 @@ impl Html5TreeBuilder {
             self.attach_at(loc, last_node_id);
 
             // Create a new clone of the subject formatting element and move furthest_block's children into it.
+            let new_fmt_meta = OpenMeta::from_elem(&fmt_tag, Namespace::Html);
             let new_fmt_id = self.doc.alloc_node(Html5NodeKind::Element {
                 tag: fmt_tag.clone(),
                 namespace: Namespace::Html,
                 attrs: fmt_attrs.clone(),
                 template_contents: None,
             });
-            let fb_children = self.doc.nodes[furthest_block_id].children.clone();
-            for child in fb_children {
-                self.doc.append_child(new_fmt_id, child);
+            let fb_children = core::mem::take(&mut self.doc.nodes[furthest_block_id].children);
+            for &child in &fb_children {
+                self.doc.nodes[child].parent = Some(new_fmt_id);
             }
+            self.doc.nodes[new_fmt_id].children = fb_children;
             self.doc.append_child(furthest_block_id, new_fmt_id);
 
             // Update active_formatting: remove old fmt_node_id, insert new_fmt_id at bookmark.
@@ -1621,33 +2322,39 @@ impl Html5TreeBuilder {
             );
 
             // Update open_elements: remove old fmt_node_id, insert new_fmt_id right after furthest_block.
-            if let Some(pos) = self.open_elements.iter().position(|&id| id == fmt_node_id) {
-                self.open_elements.remove(pos);
+            if let Some(pos) = self.open_elements.iter().rposition(|&id| id == fmt_node_id) {
+                let _ = self.remove_open_at(pos);
             }
             if let Some(fb_pos) = self
                 .open_elements
                 .iter()
-                .position(|&id| id == furthest_block_id)
+                .rposition(|&id| id == furthest_block_id)
             {
                 if self.open_elements.len() < self.max_depth {
-                    self.open_elements.insert(fb_pos + 1, new_fmt_id);
+                    self.insert_open_at(fb_pos + 1, new_fmt_id, new_fmt_meta);
                 }
             }
         }
     }
 
     fn any_other_end_tag(&mut self, tag: &str) {
+        let target_id = TagId::from_str(tag);
         let mut idx = self.open_elements.len();
         while idx > 0 {
             idx -= 1;
-            let id = self.open_elements[idx];
-            if self.node_ns(id) == Some(Namespace::Html) {
-                if self.node_tag(id) == Some(tag) {
+            let m = self.open_meta[idx];
+            if m.ns == Namespace::Html {
+                let matches = if target_id != TagId::Other {
+                    m.tag == target_id
+                } else {
+                    m.tag == TagId::Other && self.node_tag(self.open_elements[idx]) == Some(tag)
+                };
+                if matches {
                     self.generate_implied_end_tags(Some(tag));
-                    self.open_elements.truncate(idx);
+                    self.truncate_open(idx);
                     return;
                 }
-                if self.node_tag(id).map(is_special_tag).unwrap_or(false) {
+                if (m.flags & FLAG_SPECIAL) != 0 {
                     return;
                 }
             }
@@ -1662,19 +2369,17 @@ impl Html5TreeBuilder {
 impl Html5TreeBuilder {
     fn process_foreign_token(&mut self, token: Html5Token) {
         match token {
-            Html5Token::Text(t) => self.insert_text(&t),
+            Html5Token::Text(t) => self.insert_text_owned(t),
             Html5Token::Comment(c) => self.insert_comment(c, None),
             Html5Token::Doctype { .. } => {}
-            Html5Token::StartTag { name, attrs, self_closing } => {
+            Html5Token::StartTag { name, mut attrs, self_closing } => {
                 if is_foreign_breakout_tag(&name) {
                     // Break out of foreign content back to HTML namespace or integration point.
-                    while let Some(cur) = self.current_node() {
-                        let ns = self.node_ns(cur).unwrap_or(Namespace::Html);
-                        let tag = self.node_tag(cur).unwrap_or("");
-                        if ns == Namespace::Html || is_html_integration_point(ns, tag) {
+                    while let Some(meta) = self.current_meta() {
+                        if meta.ns == Namespace::Html || (meta.flags & FLAG_INTEGRATION_POINT) != 0 {
                             break;
                         }
-                        self.open_elements.pop();
+                        let _ = self.pop_open();
                     }
                     self.process_in_mode(
                         self.mode,
@@ -1683,27 +2388,34 @@ impl Html5TreeBuilder {
                     return;
                 }
                 let cur_ns = self
-                    .current_node()
-                    .and_then(|id| self.node_ns(id))
+                    .current_meta()
+                    .map(|m| m.ns)
                     .unwrap_or(Namespace::Svg);
-                let adjusted_tag = if cur_ns == Namespace::Svg { adjust_svg_tag_name(&name) } else { name };
-                let adjusted_attrs = adjust_foreign_attrs(cur_ns, attrs);
-                self.insert_element(&adjusted_tag, cur_ns, adjusted_attrs, !self_closing);
+                let tag_owned = if cur_ns == Namespace::Svg {
+                    match adjusted_svg_tag_name(&name) {
+                        Some(fixed) => fixed.to_string(),
+                        None => name,
+                    }
+                } else {
+                    name
+                };
+                adjust_foreign_attrs(cur_ns, &mut attrs);
+                self.insert_element_owned(tag_owned, cur_ns, attrs, !self_closing);
             }
             Html5Token::EndTag { name } => {
                 // Walk open_elements from top looking for case-insensitive match in foreign ns.
                 let mut idx = self.open_elements.len();
                 while idx > 0 {
                     idx -= 1;
-                    let id = self.open_elements[idx];
-                    let ns = self.node_ns(id).unwrap_or(Namespace::Html);
-                    if ns == Namespace::Html {
+                    let m = self.open_meta[idx];
+                    if m.ns == Namespace::Html {
                         self.process_in_mode(self.mode, Html5Token::EndTag { name });
                         return;
                     }
+                    let id = self.open_elements[idx];
                     if let Some(tag) = self.node_tag(id) {
                         if tag.eq_ignore_ascii_case(&name) {
-                            self.open_elements.truncate(idx);
+                            self.truncate_open(idx);
                             return;
                         }
                     }
@@ -1755,15 +2467,15 @@ impl Html5TreeBuilder {
             Html5Token::Doctype { .. } => {}
             Html5Token::Comment(c) => self.insert_comment(c, Some(self.doc.root)),
             Html5Token::Text(ref t) if is_ascii_whitespace_only(t) => {}
-            Html5Token::StartTag { ref name, ref attrs, .. } if name == "html" => {
+            Html5Token::StartTag { name, attrs, .. } if name == "html" => {
                 let html_id = self.doc.alloc_node(Html5NodeKind::Element {
-                    tag: "html".to_string(),
+                    tag: name,
                     namespace: Namespace::Html,
-                    attrs: attrs.clone(),
+                    attrs,
                     template_contents: None,
                 });
                 self.doc.append_child(self.doc.root, html_id);
-                self.open_elements.push(html_id);
+                self.push_open_with_meta(html_id, OpenMeta::from_elem("html", Namespace::Html));
                 self.mode = InsertionMode::BeforeHead;
             }
             Html5Token::EndTag { ref name }
@@ -1776,7 +2488,7 @@ impl Html5TreeBuilder {
                     template_contents: None,
                 });
                 self.doc.append_child(self.doc.root, html_id);
-                self.open_elements.push(html_id);
+                self.push_open_with_meta(html_id, OpenMeta::from_elem("html", Namespace::Html));
                 self.mode = InsertionMode::BeforeHead;
                 if !matches!(other, Html5Token::Eof) {
                     self.process_in_mode(self.mode, other);
@@ -1790,8 +2502,8 @@ impl Html5TreeBuilder {
             Html5Token::Text(ref t) if is_ascii_whitespace_only(t) => {}
             Html5Token::Comment(c) => self.insert_comment(c, None),
             Html5Token::Doctype { .. } => {}
-            Html5Token::StartTag { ref name, ref attrs, .. } if name == "head" => {
-                let head_id = self.insert_element("head", Namespace::Html, attrs.clone(), true);
+            Html5Token::StartTag { name, attrs, .. } if name == "head" => {
+                let head_id = self.insert_element_owned(name, Namespace::Html, attrs, true);
                 self.head_element = Some(head_id);
                 self.mode = InsertionMode::InHead;
             }
@@ -1810,41 +2522,42 @@ impl Html5TreeBuilder {
 
     fn mode_in_head(&mut self, token: Html5Token) {
         match token {
-            Html5Token::Text(ref t) if is_ascii_whitespace_only(t) => {
-                self.insert_text(t);
+            Html5Token::Text(t) if is_ascii_whitespace_only(&t) => {
+                self.insert_text_owned(t);
             }
             Html5Token::Comment(c) => self.insert_comment(c, None),
             Html5Token::Doctype { .. } => {}
             Html5Token::StartTag { name, attrs, self_closing } => match name.as_str() {
                 "base" | "basefont" | "bgsound" | "link" | "meta" => {
-                    self.insert_element(&name, Namespace::Html, attrs, false);
+                    self.insert_element_owned(name, Namespace::Html, attrs, false);
                 }
                 "title" => {
-                    self.insert_element("title", Namespace::Html, attrs, true);
+                    self.insert_element_owned(name, Namespace::Html, attrs, true);
                     if !self_closing {
                         self.pending_tokenizer_state =
                             Some(TokenizerState::RcData("title".to_string()));
                     } else {
-                        self.open_elements.pop();
+                        let _ = self.pop_open();
                     }
                 }
                 "style" | "script" => {
-                    self.insert_element(&name, Namespace::Html, attrs, true);
-                    if !self_closing {
-                        self.pending_tokenizer_state = Some(TokenizerState::RawText(name));
+                    let raw_name = if !self_closing { Some(name.clone()) } else { None };
+                    self.insert_element_owned(name, Namespace::Html, attrs, true);
+                    if let Some(rn) = raw_name {
+                        self.pending_tokenizer_state = Some(TokenizerState::RawText(rn));
                     } else {
-                        self.open_elements.pop();
+                        let _ = self.pop_open();
                     }
                 }
                 "template" => {
-                    self.insert_element("template", Namespace::Html, attrs, true);
+                    self.insert_element_owned(name, Namespace::Html, attrs, true);
                     self.active_formatting.push(FormattingEntry::Marker);
                     self.template_modes.push(InsertionMode::InTemplate);
                     self.mode = InsertionMode::InTemplate;
                 }
                 "head" => {}
                 _ => {
-                    self.pop_until_tag("head");
+                    self.pop_until_tag_id(TagId::Head);
                     self.mode = InsertionMode::AfterHead;
                     self.process_in_mode(
                         self.mode,
@@ -1854,29 +2567,26 @@ impl Html5TreeBuilder {
             },
             Html5Token::EndTag { name } => match name.as_str() {
                 "head" => {
-                    self.pop_until_tag("head");
+                    self.pop_until_tag_id(TagId::Head);
                     self.mode = InsertionMode::AfterHead;
                 }
                 "title" | "style" | "script" => {
-                    if self.current_node().and_then(|id| self.node_tag(id)) == Some(name.as_str()) {
-                        self.open_elements.pop();
+                    let target = TagId::from_str(&name);
+                    if self.current_meta().map(|m| m.ns == Namespace::Html && m.tag == target).unwrap_or(false) {
+                        let _ = self.pop_open();
                     }
                 }
                 "template" => {
-                    if self
-                        .open_elements
-                        .iter()
-                        .any(|&id| self.node_tag(id) == Some("template"))
-                    {
-                        self.generate_implied_end_tags(None);
-                        self.pop_until_tag("template");
+                    if self.html_tag_counts[TagId::Template as usize] > 0 {
+                        self.generate_implied_end_tags_id(None);
+                        self.pop_until_tag_id(TagId::Template);
                         self.clear_active_formatting_to_marker();
                         self.template_modes.pop();
                         self.reset_insertion_mode();
                     }
                 }
                 "body" | "html" | "br" => {
-                    self.pop_until_tag("head");
+                    self.pop_until_tag_id(TagId::Head);
                     self.mode = InsertionMode::AfterHead;
                     self.process_in_mode(self.mode, Html5Token::EndTag { name });
                 }
@@ -1884,19 +2594,20 @@ impl Html5TreeBuilder {
             },
             Html5Token::Text(t) => {
                 // Non-whitespace text inside head ends head and opens body.
-                if self.current_node().and_then(|id| self.node_tag(id)) == Some("title")
-                    || self.current_node().and_then(|id| self.node_tag(id)) == Some("style")
-                    || self.current_node().and_then(|id| self.node_tag(id)) == Some("script")
-                {
-                    self.insert_text(&t);
+                let in_raw = self
+                    .current_meta()
+                    .map(|m| matches!(m.tag, TagId::Title | TagId::Style | TagId::Script))
+                    .unwrap_or(false);
+                if in_raw {
+                    self.insert_text_owned(t);
                 } else {
-                    self.pop_until_tag("head");
+                    self.pop_until_tag_id(TagId::Head);
                     self.mode = InsertionMode::AfterHead;
                     self.process_in_mode(self.mode, Html5Token::Text(t));
                 }
             }
             Html5Token::Eof => {
-                self.pop_until_tag("head");
+                self.pop_until_tag_id(TagId::Head);
                 self.mode = InsertionMode::AfterHead;
             }
         }
@@ -1904,28 +2615,28 @@ impl Html5TreeBuilder {
 
     fn mode_after_head(&mut self, token: Html5Token) {
         match token {
-            Html5Token::Text(ref t) if is_ascii_whitespace_only(t) => {
-                self.insert_text(t);
+            Html5Token::Text(t) if is_ascii_whitespace_only(&t) => {
+                self.insert_text_owned(t);
             }
             Html5Token::Comment(c) => self.insert_comment(c, None),
             Html5Token::Doctype { .. } => {}
-            Html5Token::StartTag { ref name, ref attrs, .. } if name == "body" => {
-                self.insert_element("body", Namespace::Html, attrs.clone(), true);
+            Html5Token::StartTag { name, attrs, .. } if name == "body" => {
+                self.insert_element_owned(name, Namespace::Html, attrs, true);
                 self.mode = InsertionMode::InBody;
             }
-            Html5Token::StartTag { ref name, ref attrs, self_closing } if matches!(
+            Html5Token::StartTag { name, attrs, self_closing } if matches!(
                 name.as_str(),
                 "base" | "link" | "meta" | "script" | "style" | "template" | "title"
             ) =>
             {
                 if let Some(head_id) = self.head_element {
-                    self.open_elements.push(head_id);
-                    self.mode_in_head(Html5Token::StartTag { name: name.clone(), attrs: attrs.clone(), self_closing });
-                    self.open_elements.retain(|&id| id != head_id);
+                    self.push_open_node(head_id);
+                    self.mode_in_head(Html5Token::StartTag { name, attrs, self_closing });
+                    self.remove_all_open_id(head_id);
                 }
             }
-            Html5Token::EndTag { ref name } if name == "template" => {
-                self.mode_in_head(Html5Token::EndTag { name: name.clone() });
+            Html5Token::EndTag { name } if name == "template" => {
+                self.mode_in_head(Html5Token::EndTag { name });
             }
             Html5Token::Eof => {
                 self.insert_element("body", Namespace::Html, Vec::new(), true);
@@ -1943,93 +2654,92 @@ impl Html5TreeBuilder {
         match token {
             Html5Token::Text(t) => {
                 self.reconstruct_active_formatting();
-                self.insert_text(&t);
+                self.insert_text_owned(t);
             }
             Html5Token::Comment(c) => self.insert_comment(c, None),
             Html5Token::Doctype { .. } => {}
-            Html5Token::StartTag { name, attrs, self_closing } => {
+            Html5Token::StartTag { name, mut attrs, self_closing } => {
                 match name.as_str() {
                     "html" | "head" | "body" => {}
                     "base" | "link" | "meta" | "title" | "style" | "script" | "template" => {
                         self.mode_in_head(Html5Token::StartTag { name, attrs, self_closing });
                     }
                     "textarea" => {
-                        self.insert_element("textarea", Namespace::Html, attrs, true);
+                        self.insert_element_owned(name, Namespace::Html, attrs, true);
                         if !self_closing {
                             self.pending_tokenizer_state =
                                 Some(TokenizerState::RcData("textarea".to_string()));
                         } else {
-                            self.open_elements.pop();
+                            let _ = self.pop_open();
                         }
                     }
                     "svg" => {
                         self.reconstruct_active_formatting();
-                        let fixed = adjust_foreign_attrs(Namespace::Svg, attrs);
-                        self.insert_element("svg", Namespace::Svg, fixed, !self_closing);
+                        adjust_foreign_attrs(Namespace::Svg, &mut attrs);
+                        self.insert_element_owned(name, Namespace::Svg, attrs, !self_closing);
                     }
                     "math" => {
                         self.reconstruct_active_formatting();
-                        let fixed = adjust_foreign_attrs(Namespace::MathMl, attrs);
-                        self.insert_element("math", Namespace::MathMl, fixed, !self_closing);
+                        adjust_foreign_attrs(Namespace::MathMl, &mut attrs);
+                        self.insert_element_owned(name, Namespace::MathMl, attrs, !self_closing);
                     }
                     "table" => {
                         if !self.doc.quirks_mode {
                             self.close_p_if_in_button_scope();
                         }
-                        self.insert_element("table", Namespace::Html, attrs, true);
+                        self.insert_element_owned(name, Namespace::Html, attrs, true);
                         self.mode = InsertionMode::InTable;
                     }
                     "li" => {
-                        let mut idx = self.open_elements.len();
-                        while idx > 0 {
-                            idx -= 1;
-                            let id = self.open_elements[idx];
-                            let tag = self.node_tag(id).unwrap_or("");
-                            if tag == "li" {
-                                self.generate_implied_end_tags(Some("li"));
-                                self.pop_until_tag("li");
-                                break;
-                            }
-                            if is_special_tag(tag)
-                                && tag != "address"
-                                && tag != "div"
-                                && tag != "p"
-                            {
-                                break;
+                        if self.html_tag_counts[TagId::Li as usize] > 0 {
+                            let mut idx = self.open_meta.len();
+                            while idx > 0 {
+                                idx -= 1;
+                                let m = self.open_meta[idx];
+                                if m.tag == TagId::Li {
+                                    self.generate_implied_end_tags_id(Some(TagId::Li));
+                                    self.pop_until_tag_id(TagId::Li);
+                                    break;
+                                }
+                                if (m.flags & FLAG_SPECIAL) != 0
+                                    && !matches!(m.tag, TagId::Address | TagId::Div | TagId::P)
+                                {
+                                    break;
+                                }
                             }
                         }
                         self.close_p_if_in_button_scope();
-                        self.insert_element("li", Namespace::Html, attrs, true);
+                        self.insert_element_owned(name, Namespace::Html, attrs, true);
                     }
                     "dd" | "dt" => {
-                        let mut idx = self.open_elements.len();
-                        while idx > 0 {
-                            idx -= 1;
-                            let id = self.open_elements[idx];
-                            let tag = self.node_tag(id).unwrap_or("");
-                            if tag == "dd" || tag == "dt" {
-                                let t_owned = tag.to_string();
-                                self.generate_implied_end_tags(Some(&t_owned));
-                                self.pop_until_tag(&t_owned);
-                                break;
-                            }
-                            if is_special_tag(tag)
-                                && tag != "address"
-                                && tag != "div"
-                                && tag != "p"
-                            {
-                                break;
+                        if self.html_tag_counts[TagId::Dd as usize] > 0
+                            || self.html_tag_counts[TagId::Dt as usize] > 0
+                        {
+                            let mut idx = self.open_meta.len();
+                            while idx > 0 {
+                                idx -= 1;
+                                let m = self.open_meta[idx];
+                                if matches!(m.tag, TagId::Dd | TagId::Dt) {
+                                    self.generate_implied_end_tags_id(Some(m.tag));
+                                    self.pop_until_tag_id(m.tag);
+                                    break;
+                                }
+                                if (m.flags & FLAG_SPECIAL) != 0
+                                    && !matches!(m.tag, TagId::Address | TagId::Div | TagId::P)
+                                {
+                                    break;
+                                }
                             }
                         }
                         self.close_p_if_in_button_scope();
-                        self.insert_element(&name, Namespace::Html, attrs, true);
+                        self.insert_element_owned(name, Namespace::Html, attrs, true);
                     }
                     t if is_void_element(t) => {
                         if t == "hr" {
                             self.close_p_if_in_button_scope();
                         }
                         self.reconstruct_active_formatting();
-                        self.insert_element(t, Namespace::Html, attrs, false);
+                        self.insert_element_owned(name, Namespace::Html, attrs, false);
                     }
                     t if is_formatting_tag(t) => {
                         if t == "a" {
@@ -2047,37 +2757,47 @@ impl Html5TreeBuilder {
                             }
                         }
                         self.reconstruct_active_formatting();
-                        let id = self.insert_element(t, Namespace::Html, attrs.clone(), true);
-                        self.push_active_formatting(id, t, attrs);
+                        let tag_copy = name.clone();
+                        let id = self.insert_element_owned(name, Namespace::Html, attrs.clone(), true);
+                        self.push_active_formatting(id, &tag_copy, attrs);
                     }
                     t if is_p_closing_tag(t) => {
                         self.close_p_if_in_button_scope();
                         if matches!(t, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
-                            if let Some(cur) = self.current_node() {
-                                if matches!(
-                                    self.node_tag(cur),
-                                    Some("h1" | "h2" | "h3" | "h4" | "h5" | "h6")
-                                ) {
-                                    self.open_elements.pop();
-                                }
+                            if self
+                                .current_meta()
+                                .map(|m| {
+                                    matches!(
+                                        m.tag,
+                                        TagId::H1
+                                            | TagId::H2
+                                            | TagId::H3
+                                            | TagId::H4
+                                            | TagId::H5
+                                            | TagId::H6
+                                    )
+                                })
+                                .unwrap_or(false)
+                            {
+                                let _ = self.pop_open();
                             }
                         }
-                        self.insert_element(t, Namespace::Html, attrs, !self_closing);
+                        self.insert_element_owned(name, Namespace::Html, attrs, !self_closing);
                     }
                     _ => {
                         self.reconstruct_active_formatting();
-                        self.insert_element(&name, Namespace::Html, attrs, !self_closing);
+                        self.insert_element_owned(name, Namespace::Html, attrs, !self_closing);
                     }
                 }
             }
             Html5Token::EndTag { name } => match name.as_str() {
                 "body" => {
-                    if self.has_in_default_scope("body") {
+                    if self.has_in_default_scope_id(TagId::Body) {
                         self.mode = InsertionMode::AfterBody;
                     }
                 }
                 "html" => {
-                    if self.has_in_default_scope("body") {
+                    if self.has_in_default_scope_id(TagId::Body) {
                         self.mode = InsertionMode::AfterBody;
                         self.process_in_mode(self.mode, Html5Token::EndTag { name });
                     }
@@ -2086,33 +2806,33 @@ impl Html5TreeBuilder {
                     self.mode_in_head(Html5Token::EndTag { name });
                 }
                 "p" => {
-                    if !self.has_in_button_scope("p") {
+                    if !self.has_in_button_scope_id(TagId::P) {
                         self.insert_element("p", Namespace::Html, Vec::new(), true);
                     }
                     self.close_p_if_in_button_scope();
                 }
                 "li" => {
-                    if self.has_in_list_item_scope("li") {
-                        self.generate_implied_end_tags(Some("li"));
-                        self.pop_until_tag("li");
+                    if self.has_in_list_item_scope_id(TagId::Li) {
+                        self.generate_implied_end_tags_id(Some(TagId::Li));
+                        self.pop_until_tag_id(TagId::Li);
                     }
                 }
-                "dd" | "dt" => {
-                    if self.has_in_default_scope(&name) {
-                        self.generate_implied_end_tags(Some(&name));
-                        self.pop_until_tag(&name);
+                "dd" => {
+                    if self.has_in_default_scope_id(TagId::Dd) {
+                        self.generate_implied_end_tags_id(Some(TagId::Dd));
+                        self.pop_until_tag_id(TagId::Dd);
+                    }
+                }
+                "dt" => {
+                    if self.has_in_default_scope_id(TagId::Dt) {
+                        self.generate_implied_end_tags_id(Some(TagId::Dt));
+                        self.pop_until_tag_id(TagId::Dt);
                     }
                 }
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                    if self.has_in_default_scope("h1")
-                        || self.has_in_default_scope("h2")
-                        || self.has_in_default_scope("h3")
-                        || self.has_in_default_scope("h4")
-                        || self.has_in_default_scope("h5")
-                        || self.has_in_default_scope("h6")
-                    {
-                        self.generate_implied_end_tags(None);
-                        self.pop_until_any(&["h1", "h2", "h3", "h4", "h5", "h6"]);
+                    if self.has_any_heading_in_default_scope() {
+                        self.generate_implied_end_tags_id(None);
+                        self.pop_until_heading();
                     }
                 }
                 t if is_formatting_tag(t) => {
@@ -2120,7 +2840,7 @@ impl Html5TreeBuilder {
                 }
                 t if is_p_closing_tag(t) => {
                     if self.has_in_default_scope(t) {
-                        self.generate_implied_end_tags(None);
+                        self.generate_implied_end_tags_id(None);
                         self.pop_until_tag(t);
                     }
                 }
@@ -2136,19 +2856,19 @@ impl Html5TreeBuilder {
 
     fn mode_in_table(&mut self, token: Html5Token) {
         match token {
-            Html5Token::Text(ref t) if is_ascii_whitespace_only(t) => {
-                self.insert_text(t);
+            Html5Token::Text(t) if is_ascii_whitespace_only(&t) => {
+                self.insert_text_owned(t);
             }
             Html5Token::Comment(c) => self.insert_comment(c, None),
             Html5Token::Doctype { .. } => {}
             Html5Token::StartTag { name, attrs, self_closing } => match name.as_str() {
                 "tbody" | "tfoot" | "thead" => {
-                    self.clear_stack_back_to(&["table", "template", "html"]);
-                    self.insert_element(&name, Namespace::Html, attrs, true);
+                    self.clear_stack_back_to_table();
+                    self.insert_element_owned(name, Namespace::Html, attrs, true);
                     self.mode = InsertionMode::InTableBody;
                 }
                 "td" | "th" | "tr" => {
-                    self.clear_stack_back_to(&["table", "template", "html"]);
+                    self.clear_stack_back_to_table();
                     self.insert_element("tbody", Namespace::Html, Vec::new(), true);
                     self.mode = InsertionMode::InTableBody;
                     self.process_in_mode(
@@ -2157,8 +2877,8 @@ impl Html5TreeBuilder {
                     );
                 }
                 "table" => {
-                    if self.has_in_table_scope("table") {
-                        self.pop_until_tag("table");
+                    if self.has_in_table_scope_id(TagId::Table) {
+                        self.pop_until_tag_id(TagId::Table);
                         self.reset_insertion_mode();
                         self.process_in_mode(
                             self.mode,
@@ -2178,8 +2898,8 @@ impl Html5TreeBuilder {
             },
             Html5Token::EndTag { name } => match name.as_str() {
                 "table" => {
-                    if self.has_in_table_scope("table") {
-                        self.pop_until_tag("table");
+                    if self.has_in_table_scope_id(TagId::Table) {
+                        self.pop_until_tag_id(TagId::Table);
                         self.reset_insertion_mode();
                     }
                 }
@@ -2208,12 +2928,12 @@ impl Html5TreeBuilder {
         match token {
             Html5Token::StartTag { name, attrs, self_closing } => match name.as_str() {
                 "tr" => {
-                    self.clear_stack_back_to(&["tbody", "tfoot", "thead", "template", "html"]);
-                    self.insert_element("tr", Namespace::Html, attrs, true);
+                    self.clear_stack_back_to_table_body();
+                    self.insert_element_owned(name, Namespace::Html, attrs, true);
                     self.mode = InsertionMode::InRow;
                 }
                 "td" | "th" => {
-                    self.clear_stack_back_to(&["tbody", "tfoot", "thead", "template", "html"]);
+                    self.clear_stack_back_to_table_body();
                     self.insert_element("tr", Namespace::Html, Vec::new(), true);
                     self.mode = InsertionMode::InRow;
                     self.process_in_mode(
@@ -2222,12 +2942,12 @@ impl Html5TreeBuilder {
                     );
                 }
                 "tbody" | "tfoot" | "thead" | "table" => {
-                    if self.has_in_table_scope("tbody")
-                        || self.has_in_table_scope("thead")
-                        || self.has_in_table_scope("tfoot")
+                    if self.has_in_table_scope_id(TagId::Tbody)
+                        || self.has_in_table_scope_id(TagId::Thead)
+                        || self.has_in_table_scope_id(TagId::Tfoot)
                     {
-                        self.clear_stack_back_to(&["tbody", "tfoot", "thead", "template", "html"]);
-                        self.open_elements.pop();
+                        self.clear_stack_back_to_table_body();
+                        let _ = self.pop_open();
                         self.mode = InsertionMode::InTable;
                         self.process_in_mode(
                             self.mode,
@@ -2244,18 +2964,18 @@ impl Html5TreeBuilder {
             Html5Token::EndTag { name } => match name.as_str() {
                 "tbody" | "tfoot" | "thead" => {
                     if self.has_in_table_scope(&name) {
-                        self.clear_stack_back_to(&["tbody", "tfoot", "thead", "template", "html"]);
-                        self.open_elements.pop();
+                        self.clear_stack_back_to_table_body();
+                        let _ = self.pop_open();
                         self.mode = InsertionMode::InTable;
                     }
                 }
                 "table" => {
-                    if self.has_in_table_scope("tbody")
-                        || self.has_in_table_scope("thead")
-                        || self.has_in_table_scope("tfoot")
+                    if self.has_in_table_scope_id(TagId::Tbody)
+                        || self.has_in_table_scope_id(TagId::Thead)
+                        || self.has_in_table_scope_id(TagId::Tfoot)
                     {
-                        self.clear_stack_back_to(&["tbody", "tfoot", "thead", "template", "html"]);
-                        self.open_elements.pop();
+                        self.clear_stack_back_to_table_body();
+                        let _ = self.pop_open();
                         self.mode = InsertionMode::InTable;
                         self.process_in_mode(self.mode, Html5Token::EndTag { name });
                     }
@@ -2270,15 +2990,15 @@ impl Html5TreeBuilder {
         match token {
             Html5Token::StartTag { name, attrs, self_closing } => match name.as_str() {
                 "td" | "th" => {
-                    self.clear_stack_back_to(&["tr", "template", "html"]);
-                    self.insert_element(&name, Namespace::Html, attrs, true);
+                    self.clear_stack_back_to_row();
+                    self.insert_element_owned(name, Namespace::Html, attrs, true);
                     self.mode = InsertionMode::InCell;
                     self.active_formatting.push(FormattingEntry::Marker);
                 }
                 "tr" | "tbody" | "tfoot" | "thead" | "table" => {
-                    if self.has_in_table_scope("tr") {
-                        self.clear_stack_back_to(&["tr", "template", "html"]);
-                        self.open_elements.pop();
+                    if self.has_in_table_scope_id(TagId::Tr) {
+                        self.clear_stack_back_to_row();
+                        let _ = self.pop_open();
                         self.mode = InsertionMode::InTableBody;
                         self.process_in_mode(
                             self.mode,
@@ -2294,16 +3014,16 @@ impl Html5TreeBuilder {
             },
             Html5Token::EndTag { name } => match name.as_str() {
                 "tr" => {
-                    if self.has_in_table_scope("tr") {
-                        self.clear_stack_back_to(&["tr", "template", "html"]);
-                        self.open_elements.pop();
+                    if self.has_in_table_scope_id(TagId::Tr) {
+                        self.clear_stack_back_to_row();
+                        let _ = self.pop_open();
                         self.mode = InsertionMode::InTableBody;
                     }
                 }
                 "table" | "tbody" | "tfoot" | "thead" => {
-                    if self.has_in_table_scope("tr") {
-                        self.clear_stack_back_to(&["tr", "template", "html"]);
-                        self.open_elements.pop();
+                    if self.has_in_table_scope_id(TagId::Tr) {
+                        self.clear_stack_back_to_row();
+                        let _ = self.pop_open();
                         self.mode = InsertionMode::InTableBody;
                         self.process_in_mode(self.mode, Html5Token::EndTag { name });
                     }
@@ -2316,7 +3036,7 @@ impl Html5TreeBuilder {
 
     fn mode_in_cell(&mut self, token: Html5Token) {
         match token {
-            Html5Token::StartTag { ref name, ref attrs, self_closing } if matches!(
+            Html5Token::StartTag { name, attrs, self_closing } if matches!(
                 name.as_str(),
                 "td" | "th" | "tr" | "tbody" | "tfoot" | "thead" | "table"
             ) =>
@@ -2324,23 +3044,24 @@ impl Html5TreeBuilder {
                 self.close_cell();
                 self.process_in_mode(
                     self.mode,
-                    Html5Token::StartTag { name: name.clone(), attrs: attrs.clone(), self_closing },
+                    Html5Token::StartTag { name, attrs, self_closing },
                 );
             }
             Html5Token::EndTag { ref name } if name == "td" || name == "th" => {
-                if self.has_in_table_scope(name) {
-                    self.generate_implied_end_tags(None);
-                    self.pop_until_tag(name);
+                let tid = if name == "td" { TagId::Td } else { TagId::Th };
+                if self.has_in_table_scope_id(tid) {
+                    self.generate_implied_end_tags_id(None);
+                    self.pop_until_tag_id(tid);
                     self.clear_active_formatting_to_marker();
                     self.mode = InsertionMode::InRow;
                 }
             }
-            Html5Token::EndTag { ref name }
+            Html5Token::EndTag { name }
                 if matches!(name.as_str(), "table" | "tbody" | "tfoot" | "thead" | "tr") =>
             {
-                if self.has_in_table_scope(name) {
+                if self.has_in_table_scope(&name) {
                     self.close_cell();
-                    self.process_in_mode(self.mode, Html5Token::EndTag { name: name.clone() });
+                    self.process_in_mode(self.mode, Html5Token::EndTag { name });
                 }
             }
             other => self.mode_in_body(other),
@@ -2348,8 +3069,8 @@ impl Html5TreeBuilder {
     }
 
     fn close_cell(&mut self) {
-        self.generate_implied_end_tags(None);
-        self.pop_until_any(&["td", "th"]);
+        self.generate_implied_end_tags_id(None);
+        self.pop_until_cell();
         self.clear_active_formatting_to_marker();
         self.mode = InsertionMode::InRow;
     }
@@ -2359,10 +3080,10 @@ impl Html5TreeBuilder {
             Html5Token::Text(_) | Html5Token::Comment(_) | Html5Token::Doctype { .. } => {
                 self.mode_in_body(token);
             }
-            Html5Token::StartTag { ref name, ref attrs, self_closing } => {
+            Html5Token::StartTag { name, attrs, self_closing } => {
                 let next_mode = match name.as_str() {
                     "base" | "link" | "meta" | "script" | "style" | "template" | "title" => {
-                        self.mode_in_head(Html5Token::StartTag { name: name.clone(), attrs: attrs.clone(), self_closing });
+                        self.mode_in_head(Html5Token::StartTag { name, attrs, self_closing });
                         return;
                     }
                     "tbody" | "tfoot" | "thead" => InsertionMode::InTable,
@@ -2375,20 +3096,16 @@ impl Html5TreeBuilder {
                 self.mode = next_mode;
                 self.process_in_mode(
                     self.mode,
-                    Html5Token::StartTag { name: name.clone(), attrs: attrs.clone(), self_closing },
+                    Html5Token::StartTag { name, attrs, self_closing },
                 );
             }
-            Html5Token::EndTag { ref name } if name == "template" => {
-                self.mode_in_head(Html5Token::EndTag { name: name.clone() });
+            Html5Token::EndTag { name } if name == "template" => {
+                self.mode_in_head(Html5Token::EndTag { name });
             }
             Html5Token::EndTag { .. } => {}
             Html5Token::Eof => {
-                if self
-                    .open_elements
-                    .iter()
-                    .any(|&id| self.node_tag(id) == Some("template"))
-                {
-                    self.pop_until_tag("template");
+                if self.html_tag_counts[TagId::Template as usize] > 0 {
+                    self.pop_until_tag_id(TagId::Template);
                     self.clear_active_formatting_to_marker();
                     self.template_modes.pop();
                     self.reset_insertion_mode();
@@ -2465,136 +3182,268 @@ pub struct PreloadScanResult {
 pub struct PreloadScanner;
 
 impl PreloadScanner {
-    /// Scans `html` in a single streaming pass and returns discovered subresources
-    /// plus any `<base href>` encountered.
+    /// Scans `html` in a single zero-allocation byte-slice pass and returns
+    /// discovered subresources plus any `<base href>` encountered.
     ///
     /// - Respects `<base href>` (first occurrence wins per WHATWG HTML5).
     /// - Skips `<template>` subtrees because template contents are inert.
     /// - Skips `<img loading="lazy">` so lazy images are not eagerly preloaded.
     pub fn scan(html: &str) -> PreloadScanResult {
-        let mut tokenizer = Html5Tokenizer::new(html);
+        let bytes = html.as_bytes();
+        let len = bytes.len();
+        let mut pos = 0usize;
         let mut result = PreloadScanResult::default();
         let mut template_depth = 0usize;
+        let mut raw_end_tag: Option<&'static [u8]> = None;
 
-        loop {
-            let token = tokenizer.next_token();
-            match token {
-                Html5Token::Eof => break,
-                Html5Token::StartTag { name, attrs, self_closing } => {
-                    if !self_closing {
-                        if name == "script" || name == "style" {
-                            tokenizer.set_state(TokenizerState::RawText(name.clone()));
-                        } else if name == "title" || name == "textarea" {
-                            tokenizer.set_state(TokenizerState::RcData(name.clone()));
-                        }
-                    }
+        while pos < len {
+            if let Some(end_tag) = raw_end_tag {
+                let Some(rel) = bytes[pos..].iter().position(|&b| b == b'<') else {
+                    break;
+                };
+                pos += rel;
+                if pos + 1 < len
+                    && bytes[pos + 1] == b'/'
+                    && matches_end_tag_bytes(bytes, pos + 2, end_tag)
+                {
+                    raw_end_tag = None;
+                    pos = skip_to_gt_after(bytes, pos + 2);
+                } else {
+                    pos += 1;
+                }
+                continue;
+            }
 
-                    if name == "template" {
-                        if !self_closing {
-                            template_depth += 1;
-                        }
-                        continue;
+            let Some(rel) = bytes[pos..].iter().position(|&b| b == b'<') else {
+                break;
+            };
+            pos += rel;
+            if pos + 1 >= len {
+                break;
+            }
+            let b1 = bytes[pos + 1];
+            if b1 == b'!' {
+                if pos + 4 <= len && &bytes[pos + 2..pos + 4] == b"--" {
+                    pos += 4;
+                    if let Some(crel) = html[pos..].find("-->") {
+                        pos += crel + 3;
+                    } else {
+                        break;
                     }
-                    if template_depth > 0 {
-                        continue;
+                } else if pos + 9 <= len && bytes[pos..pos + 9].eq_ignore_ascii_case(b"<!doctype") {
+                    pos = skip_doctype_bytes(bytes, pos + 9);
+                } else {
+                    pos = skip_to_gt_after(bytes, pos + 2);
+                }
+                continue;
+            }
+            if b1 == b'?' {
+                pos = skip_to_gt_after(bytes, pos + 2);
+                continue;
+            }
+            if b1 == b'/' {
+                if pos + 2 < len && bytes[pos + 2].is_ascii_alphabetic() {
+                    let name_start = pos + 2;
+                    let mut name_end = name_start;
+                    while name_end < len
+                        && !bytes[name_end].is_ascii_whitespace()
+                        && bytes[name_end] != b'>'
+                        && bytes[name_end] != b'/'
+                    {
+                        name_end += 1;
                     }
+                    if template_depth > 0
+                        && bytes[name_start..name_end].eq_ignore_ascii_case(b"template")
+                    {
+                        template_depth -= 1;
+                    }
+                    pos = skip_to_gt_after(bytes, name_end);
+                } else {
+                    pos = skip_to_gt_after(bytes, pos + 2);
+                }
+                continue;
+            }
+            if !b1.is_ascii_alphabetic() {
+                pos += 1;
+                continue;
+            }
 
-                    match name.as_str() {
-                        "base" => {
-                            if result.base_href.is_none() {
-                                if let Some(href) = find_attr(&attrs, "href") {
-                                    let trimmed = href.trim();
-                                    if !trimmed.is_empty() {
-                                        result.base_href = Some(trimmed.to_string());
-                                    }
-                                }
-                            }
-                        }
-                        "script" => {
-                            if let Some(src) = find_attr(&attrs, "src") {
-                                let trimmed = src.trim();
-                                if !trimmed.is_empty() {
-                                    let type_attr = find_attr(&attrs, "type")
-                                        .map(|s| s.trim().to_ascii_lowercase());
-                                    let is_module = type_attr.as_deref() == Some("module");
-                                    let is_async = has_attr(&attrs, "async");
-                                    let is_defer = has_attr(&attrs, "defer");
-                                    let script_kind = if is_module {
-                                        ScriptLoadKind::Module
-                                    } else if is_async { ScriptLoadKind::Async } else if is_defer {
-                                        ScriptLoadKind::Defer
-                                    } else { ScriptLoadKind::Classic };
-                                    let resolved =
-                                        resolve_with_base(result.base_href.as_deref(), trimmed);
-                                    result.resources.push(PreloadResource {
-                                        kind: PreloadKind::Script,
-                                        raw_url: trimmed.to_string(),
-                                        resolved_url: resolved,
-                                        script_kind: Some(script_kind),
-                                        as_attr: None,
-                                    });
-                                }
-                            }
-                        }
-                        "link" => {
-                            let rel = find_attr(&attrs, "rel")
-                                .map(|s| s.to_ascii_lowercase())
-                                .unwrap_or_default();
-                            let href = find_attr(&attrs, "href").map(|s| s.trim()).unwrap_or("");
-                            if href.is_empty() {
-                                continue;
-                            }
-                            let rel_tokens: Vec<&str> = rel.split_ascii_whitespace().collect();
-                            let kind = if rel_tokens.contains(&"stylesheet") {
-                                Some(PreloadKind::Stylesheet)
-                            } else if rel_tokens.contains(&"modulepreload") {
-                                Some(PreloadKind::ModulePreload)
-                            } else if rel_tokens.contains(&"preload") { Some(PreloadKind::Preload) } else { None };
-                            if let Some(kind) = kind {
-                                let as_attr = find_attr(&attrs, "as")
-                                    .map(|s| s.trim().to_ascii_lowercase())
-                                    .filter(|s| !s.is_empty());
-                                let resolved =
-                                    resolve_with_base(result.base_href.as_deref(), href);
-                                result.resources.push(PreloadResource {
-                                    kind,
-                                    raw_url: href.to_string(),
-                                    resolved_url: resolved,
-                                    script_kind: None,
-                                    as_attr,
-                                });
-                            }
-                        }
-                        "img" => {
-                            let loading = find_attr(&attrs, "loading")
-                                .map(|s| s.trim().to_ascii_lowercase());
-                            if loading.as_deref() == Some("lazy") {
-                                continue;
-                            }
-                            if let Some(src) = find_attr(&attrs, "src") {
-                                let trimmed = src.trim();
-                                if !trimmed.is_empty() {
-                                    let resolved =
-                                        resolve_with_base(result.base_href.as_deref(), trimmed);
-                                    result.resources.push(PreloadResource {
-                                        kind: PreloadKind::Image,
-                                        raw_url: trimmed.to_string(),
-                                        resolved_url: resolved,
-                                        script_kind: None,
-                                        as_attr: None,
-                                    });
-                                }
-                            }
-                        }
+            // Start tag
+            let name_start = pos + 1;
+            let mut name_end = name_start;
+            while name_end < len
+                && !bytes[name_end].is_ascii_whitespace()
+                && bytes[name_end] != b'>'
+                && bytes[name_end] != b'/'
+            {
+                name_end += 1;
+            }
+            let tag_bytes = &bytes[name_start..name_end];
+            pos = name_end;
+
+            let tag_kind = classify_preload_tag(tag_bytes);
+            if matches!(tag_kind, PreloadTag::Ignore) {
+                pos = skip_tag_attrs(bytes, pos).0;
+                continue;
+            }
+
+            if matches!(
+                tag_kind,
+                PreloadTag::Template | PreloadTag::Style | PreloadTag::Title | PreloadTag::Textarea
+            ) {
+                let (next_pos, self_closing) = skip_tag_attrs(bytes, pos);
+                pos = next_pos;
+                if !self_closing {
+                    match tag_kind {
+                        PreloadTag::Template => template_depth += 1,
+                        PreloadTag::Style => raw_end_tag = Some(b"style"),
+                        PreloadTag::Title => raw_end_tag = Some(b"title"),
+                        PreloadTag::Textarea => raw_end_tag = Some(b"textarea"),
                         _ => {}
                     }
                 }
-                Html5Token::EndTag { name } => {
-                    if name == "template" && template_depth > 0 {
-                        template_depth -= 1;
+                continue;
+            }
+
+            // If inside an inert `<template>`, still track rawtext `<script>` closing.
+            if template_depth > 0 {
+                let (next_pos, self_closing) = skip_tag_attrs(bytes, pos);
+                pos = next_pos;
+                if matches!(tag_kind, PreloadTag::Script) && !self_closing {
+                    raw_end_tag = Some(b"script");
+                }
+                continue;
+            }
+
+            // Capture only the handful of attributes relevant to Base/Script/Link/Img.
+            let (next_pos, self_closing, attrs) = scan_preload_attrs(html, bytes, pos);
+            pos = next_pos;
+
+            match tag_kind {
+                PreloadTag::Base => {
+                    if result.base_href.is_none() {
+                        if let Some(raw_href) = attrs.href {
+                            let decoded = decode_entities_cow(raw_href);
+                            let trimmed = decoded.trim();
+                            if !trimmed.is_empty() {
+                                result.base_href = Some(trimmed.to_string());
+                            }
+                        }
                     }
                 }
-                Html5Token::Text(_) | Html5Token::Comment(_) | Html5Token::Doctype { .. } => {}
+                PreloadTag::Script => {
+                    if !self_closing {
+                        raw_end_tag = Some(b"script");
+                    }
+                    if let Some(raw_src) = attrs.src {
+                        let decoded = decode_entities_cow(raw_src);
+                        let trimmed = decoded.trim();
+                        if !trimmed.is_empty() {
+                            let is_module = attrs
+                                .type_attr
+                                .map(|s| decode_entities_cow(s).trim().eq_ignore_ascii_case("module"))
+                                .unwrap_or(false);
+                            let script_kind = if is_module {
+                                ScriptLoadKind::Module
+                            } else if attrs.has_async {
+                                ScriptLoadKind::Async
+                            } else if attrs.has_defer {
+                                ScriptLoadKind::Defer
+                            } else {
+                                ScriptLoadKind::Classic
+                            };
+                            let resolved =
+                                resolve_with_base(result.base_href.as_deref(), trimmed);
+                            result.resources.push(PreloadResource {
+                                kind: PreloadKind::Script,
+                                raw_url: trimmed.to_string(),
+                                resolved_url: resolved,
+                                script_kind: Some(script_kind),
+                                as_attr: None,
+                            });
+                        }
+                    }
+                }
+                PreloadTag::Link => {
+                    let Some(raw_href) = attrs.href else {
+                        continue;
+                    };
+                    let Some(raw_rel) = attrs.rel else {
+                        continue;
+                    };
+                    let rel_decoded = decode_entities_cow(raw_rel);
+                    let mut has_stylesheet = false;
+                    let mut has_modulepreload = false;
+                    let mut has_preload = false;
+                    for tok in rel_decoded.split_ascii_whitespace() {
+                        if tok.eq_ignore_ascii_case("stylesheet") {
+                            has_stylesheet = true;
+                            break;
+                        } else if tok.eq_ignore_ascii_case("modulepreload") {
+                            has_modulepreload = true;
+                        } else if tok.eq_ignore_ascii_case("preload") {
+                            has_preload = true;
+                        }
+                    }
+                    let kind = if has_stylesheet {
+                        Some(PreloadKind::Stylesheet)
+                    } else if has_modulepreload {
+                        Some(PreloadKind::ModulePreload)
+                    } else if has_preload {
+                        Some(PreloadKind::Preload)
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = kind {
+                        let href_decoded = decode_entities_cow(raw_href);
+                        let href = href_decoded.trim();
+                        if href.is_empty() {
+                            continue;
+                        }
+                        let as_attr = attrs.as_attr.and_then(|s| {
+                            let d = decode_entities_cow(s);
+                            let t = d.trim();
+                            if t.is_empty() {
+                                None
+                            } else {
+                                Some(ascii_lower_string(t))
+                            }
+                        });
+                        let resolved = resolve_with_base(result.base_href.as_deref(), href);
+                        result.resources.push(PreloadResource {
+                            kind,
+                            raw_url: href.to_string(),
+                            resolved_url: resolved,
+                            script_kind: None,
+                            as_attr,
+                        });
+                    }
+                }
+                PreloadTag::Img => {
+                    let is_lazy = attrs
+                        .loading
+                        .map(|s| decode_entities_cow(s).trim().eq_ignore_ascii_case("lazy"))
+                        .unwrap_or(false);
+                    if is_lazy {
+                        continue;
+                    }
+                    if let Some(raw_src) = attrs.src {
+                        let decoded = decode_entities_cow(raw_src);
+                        let trimmed = decoded.trim();
+                        if !trimmed.is_empty() {
+                            let resolved =
+                                resolve_with_base(result.base_href.as_deref(), trimmed);
+                            result.resources.push(PreloadResource {
+                                kind: PreloadKind::Image,
+                                raw_url: trimmed.to_string(),
+                                resolved_url: resolved,
+                                script_kind: None,
+                                as_attr: None,
+                            });
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -2602,15 +3451,271 @@ impl PreloadScanner {
     }
 }
 
-fn find_attr<'a>(attrs: &'a [Html5Attr], name: &str) -> Option<&'a str> {
-    attrs
-        .iter()
-        .find(|a| a.name == name)
-        .map(|a| a.value.as_str())
+#[derive(Clone, Copy)]
+enum PreloadTag {
+    Ignore,
+    Base,
+    Script,
+    Link,
+    Img,
+    Template,
+    Style,
+    Title,
+    Textarea,
 }
 
-fn has_attr(attrs: &[Html5Attr], name: &str) -> bool {
-    attrs.iter().any(|a| a.name == name)
+#[inline]
+fn classify_preload_tag(tag: &[u8]) -> PreloadTag {
+    match tag.len() {
+        3 if tag.eq_ignore_ascii_case(b"img") => PreloadTag::Img,
+        4 => {
+            if tag.eq_ignore_ascii_case(b"link") {
+                PreloadTag::Link
+            } else if tag.eq_ignore_ascii_case(b"base") {
+                PreloadTag::Base
+            } else {
+                PreloadTag::Ignore
+            }
+        }
+        5 => {
+            if tag.eq_ignore_ascii_case(b"style") {
+                PreloadTag::Style
+            } else if tag.eq_ignore_ascii_case(b"title") {
+                PreloadTag::Title
+            } else {
+                PreloadTag::Ignore
+            }
+        }
+        6 if tag.eq_ignore_ascii_case(b"script") => PreloadTag::Script,
+        8 => {
+            if tag.eq_ignore_ascii_case(b"template") {
+                PreloadTag::Template
+            } else if tag.eq_ignore_ascii_case(b"textarea") {
+                PreloadTag::Textarea
+            } else {
+                PreloadTag::Ignore
+            }
+        }
+        _ => PreloadTag::Ignore,
+    }
+}
+
+#[derive(Default)]
+struct PreloadAttrs<'a> {
+    href: Option<&'a str>,
+    src: Option<&'a str>,
+    rel: Option<&'a str>,
+    as_attr: Option<&'a str>,
+    type_attr: Option<&'a str>,
+    loading: Option<&'a str>,
+    has_async: bool,
+    has_defer: bool,
+}
+
+#[inline]
+fn skip_to_gt_after(bytes: &[u8], start: usize) -> usize {
+    match bytes[start..].iter().position(|&b| b == b'>') {
+        Some(rel) => start + rel + 1,
+        None => bytes.len(),
+    }
+}
+
+fn skip_doctype_bytes(bytes: &[u8], mut pos: usize) -> usize {
+    let len = bytes.len();
+    while pos < len && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    while pos < len && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'>' {
+        pos += 1;
+    }
+    while pos < len {
+        let b = bytes[pos];
+        if b == b'>' {
+            return pos + 1;
+        }
+        if b == b'"' || b == b'\'' {
+            pos += 1;
+            let rel = bytes[pos..]
+                .iter()
+                .position(|&x| x == b)
+                .unwrap_or(len - pos);
+            pos = (pos + rel + 1).min(len);
+        } else {
+            pos += 1;
+        }
+    }
+    len
+}
+
+fn skip_tag_attrs(bytes: &[u8], mut pos: usize) -> (usize, bool) {
+    let len = bytes.len();
+    let mut self_closing = false;
+    loop {
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+        let b = bytes[pos];
+        if b == b'>' {
+            pos += 1;
+            break;
+        }
+        if b == b'/' {
+            pos += 1;
+            if pos < len && bytes[pos] == b'>' {
+                self_closing = true;
+                pos += 1;
+                break;
+            }
+            continue;
+        }
+        while pos < len
+            && !bytes[pos].is_ascii_whitespace()
+            && bytes[pos] != b'='
+            && bytes[pos] != b'>'
+            && bytes[pos] != b'/'
+        {
+            pos += 1;
+        }
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < len && bytes[pos] == b'=' {
+            pos += 1;
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < len && (bytes[pos] == b'"' || bytes[pos] == b'\'') {
+                let quote = bytes[pos];
+                pos += 1;
+                let rel = bytes[pos..]
+                    .iter()
+                    .position(|&x| x == quote)
+                    .unwrap_or(len - pos);
+                pos = (pos + rel + 1).min(len);
+            } else {
+                while pos < len && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'>' {
+                    pos += 1;
+                }
+            }
+        }
+    }
+    (pos, self_closing)
+}
+
+fn scan_preload_attrs<'a>(html: &'a str, bytes: &'a [u8], mut pos: usize) -> (usize, bool, PreloadAttrs<'a>) {
+    let len = bytes.len();
+    let mut self_closing = false;
+    let mut out = PreloadAttrs::default();
+
+    loop {
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+        let b = bytes[pos];
+        if b == b'>' {
+            pos += 1;
+            break;
+        }
+        if b == b'/' {
+            pos += 1;
+            if pos < len && bytes[pos] == b'>' {
+                self_closing = true;
+                pos += 1;
+                break;
+            }
+            continue;
+        }
+        let attr_start = pos;
+        while pos < len
+            && !bytes[pos].is_ascii_whitespace()
+            && bytes[pos] != b'='
+            && bytes[pos] != b'>'
+            && bytes[pos] != b'/'
+        {
+            pos += 1;
+        }
+        let attr_name = &bytes[attr_start..pos];
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let val = if pos < len && bytes[pos] == b'=' {
+            pos += 1;
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < len && (bytes[pos] == b'"' || bytes[pos] == b'\'') {
+                let quote = bytes[pos];
+                pos += 1;
+                let vs = pos;
+                let rel = bytes[vs..]
+                    .iter()
+                    .position(|&x| x == quote)
+                    .unwrap_or(len - vs);
+                let ve = vs + rel;
+                pos = if ve < len { ve + 1 } else { len };
+                &html[vs..ve]
+            } else {
+                let vs = pos;
+                while pos < len && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'>' {
+                    pos += 1;
+                }
+                &html[vs..pos]
+            }
+        } else {
+            ""
+        };
+
+        // First attribute of a given name wins per HTML5 spec.
+        match attr_name.len() {
+            2 if attr_name.eq_ignore_ascii_case(b"as") => {
+                if out.as_attr.is_none() {
+                    out.as_attr = Some(val);
+                }
+            }
+            3 => {
+                if attr_name.eq_ignore_ascii_case(b"src") {
+                    if out.src.is_none() {
+                        out.src = Some(val);
+                    }
+                } else if attr_name.eq_ignore_ascii_case(b"rel") {
+                    if out.rel.is_none() {
+                        out.rel = Some(val);
+                    }
+                }
+            }
+            4 => {
+                if attr_name.eq_ignore_ascii_case(b"href") {
+                    if out.href.is_none() {
+                        out.href = Some(val);
+                    }
+                } else if attr_name.eq_ignore_ascii_case(b"type") {
+                    if out.type_attr.is_none() {
+                        out.type_attr = Some(val);
+                    }
+                }
+            }
+            5 => {
+                if attr_name.eq_ignore_ascii_case(b"async") {
+                    out.has_async = true;
+                } else if attr_name.eq_ignore_ascii_case(b"defer") {
+                    out.has_defer = true;
+                }
+            }
+            7 if attr_name.eq_ignore_ascii_case(b"loading") => {
+                if out.loading.is_none() {
+                    out.loading = Some(val);
+                }
+            }
+            _ => {}
+        }
+    }
+    (pos, self_closing, out)
 }
 
 /// Resolves `url` against an optional `base_href` using lightweight `no_std` URL joining.
