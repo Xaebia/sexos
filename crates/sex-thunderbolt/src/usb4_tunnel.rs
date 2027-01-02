@@ -4,12 +4,15 @@
 //! Manages USB4 router topologies addressed by [`RouterRouteString`], enforces
 //! Collar DMA security policy ([`SecurityLevel`]) to prevent Thunderclap DMA
 //! attacks while the screen is locked or before explicit user/key approval,
-//! allocates per-tunnel HopIDs, tracks 40 Gbps / 80 Gbps link bandwidth budgets
-//! across concurrent PCIe, USB3, DisplayPort, and Host-to-Host tunnels, and
-//! tears down affected tunnels cleanly on hot-unplug.
+//! allocates per-tunnel HopIDs via an O(1) 2048-bit bitset, tracks 40 Gbps /
+//! 80 Gbps link bandwidth budgets in O(1) per tunnel kind across concurrent
+//! PCIe, USB3, DisplayPort, and Host-to-Host tunnels, and tears down affected
+//! tunnels cleanly on hot-unplug.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+
+use crate::icm::route_depth_swar;
 
 /// Maximum router depth supported by USB4 (root = 0, up to 6 downstream hops).
 pub const MAX_ROUTER_DEPTH: u8 = 6;
@@ -19,6 +22,13 @@ pub const MAX_PORT_NUMBER: u8 = 63;
 pub const FIRST_DYNAMIC_HOP_ID: u16 = 8;
 /// Maximum 11-bit USB4 HopID.
 pub const MAX_HOP_ID: u16 = 2047;
+
+/// Number of `u64` words in the 2048-bit HopID allocation bitset (`32 * 64 = 2048`).
+const HOP_BITSET_WORDS: usize = (MAX_HOP_ID as usize + 1) / 64;
+/// Low 8 bits reserved for spec-reserved HopIDs `0..=7`.
+const RESERVED_HOP_MASK: u64 = (1u64 << FIRST_DYNAMIC_HOP_ID) - 1;
+/// Mask selecting bytes 6..7 (depth > 6) and upper 2 bits of bytes 0..5 (port > 63).
+const INVALID_ROUTE_BITS: u64 = 0xFFFF_C0C0_C0C0_C0C0;
 
 /// 64-bit USB4 Route String identifying a router in the fabric.
 ///
@@ -59,50 +69,82 @@ impl RouterRouteString {
         Ok(Self(raw))
     }
 
-    /// Validate that this route string has contiguous non-zero ports in `1..=63`
-    /// and depth `<= MAX_ROUTER_DEPTH` with all higher bytes zero.
-    pub fn validate(self) -> Result<(), TunnelError> {
+    /// O(1) SWAR validation returning the router depth (`0..=6`) iff the route
+    /// string is structurally well-formed.
+    #[inline(always)]
+    const fn validated_depth(self) -> Option<u8> {
+        if (self.0 & INVALID_ROUTE_BITS) != 0 {
+            return None;
+        }
+        let d = route_depth_swar(self.0);
+        // Because bytes 6..7 are zero, d <= 6 and d * 8 <= 48 < 64.
+        if (self.0 >> (d * 8)) != 0 {
+            return None;
+        }
+        Some(d as u8)
+    }
+
+    #[cold]
+    const fn classify_invalid(self) -> TunnelError {
         let mut ended = false;
-        for idx in 0..8u8 {
+        let mut idx = 0u8;
+        while idx < 8 {
             let port = ((self.0 >> (idx * 8)) & 0xff) as u8;
             if port == 0 {
                 ended = true;
             } else {
                 if ended {
-                    return Err(TunnelError::InvalidPort(0));
+                    return TunnelError::InvalidPort(0);
                 }
                 if idx >= MAX_ROUTER_DEPTH {
-                    return Err(TunnelError::RouteDepthExceeded);
+                    return TunnelError::RouteDepthExceeded;
                 }
                 if port > MAX_PORT_NUMBER {
-                    return Err(TunnelError::InvalidPort(port));
+                    return TunnelError::InvalidPort(port);
                 }
             }
+            idx += 1;
         }
-        Ok(())
+        TunnelError::InvalidPort(0)
+    }
+
+    /// Validate that this route string has contiguous non-zero ports in `1..=63`
+    /// and depth `<= MAX_ROUTER_DEPTH` with all higher bytes zero.
+    #[inline]
+    pub const fn validate(self) -> Result<(), TunnelError> {
+        if self.validated_depth().is_some() {
+            Ok(())
+        } else {
+            Err(self.classify_invalid())
+        }
     }
 
     /// True when this route string is structurally well-formed.
-    pub fn is_valid(self) -> bool {
-        self.validate().is_ok()
+    #[inline(always)]
+    pub const fn is_valid(self) -> bool {
+        self.validated_depth().is_some()
     }
 
     /// Depth of this router in the topology (`0` for root, `1..=6` for downstream).
-    pub fn depth(self) -> u8 {
-        let mut d = 0u8;
-        while d < MAX_ROUTER_DEPTH && ((self.0 >> (d * 8)) & 0xff) != 0 {
-            d += 1;
+    #[inline(always)]
+    pub const fn depth(self) -> u8 {
+        let d = route_depth_swar(self.0);
+        if d < MAX_ROUTER_DEPTH as u32 {
+            d as u8
+        } else {
+            MAX_ROUTER_DEPTH
         }
-        d
     }
 
     /// Return the child router reachable through `port` (1..=63).
-    pub fn child(self, port: u8) -> Result<Self, TunnelError> {
-        self.validate()?;
+    #[inline]
+    pub const fn child(self, port: u8) -> Result<Self, TunnelError> {
+        let Some(d) = self.validated_depth() else {
+            return Err(self.classify_invalid());
+        };
         if port == 0 || port > MAX_PORT_NUMBER {
             return Err(TunnelError::InvalidPort(port));
         }
-        let d = self.depth();
         if d >= MAX_ROUTER_DEPTH {
             return Err(TunnelError::RouteDepthExceeded);
         }
@@ -110,11 +152,11 @@ impl RouterRouteString {
     }
 
     /// Return the immediate upstream parent router, or `None` for the root router.
-    pub fn parent(self) -> Option<Self> {
-        if !self.is_valid() {
+    #[inline]
+    pub const fn parent(self) -> Option<Self> {
+        let Some(d) = self.validated_depth() else {
             return None;
-        }
-        let d = self.depth();
+        };
         if d == 0 {
             return None;
         }
@@ -124,19 +166,18 @@ impl RouterRouteString {
     }
 
     /// True if `self` is equal to `ancestor` or sits downstream of `ancestor`.
-    pub fn is_self_or_descendant_of(self, ancestor: Self) -> bool {
-        if !self.is_valid() || !ancestor.is_valid() {
+    #[inline]
+    pub const fn is_self_or_descendant_of(self, ancestor: Self) -> bool {
+        let (Some(sd), Some(ad)) = (self.validated_depth(), ancestor.validated_depth()) else {
             return false;
-        }
-        if ancestor.0 == 0 {
+        };
+        if ad == 0 {
             return true;
         }
-        let ad = ancestor.depth();
-        let sd = self.depth();
         if sd < ad {
             return false;
         }
-        let mask = if ad >= 8 { u64::MAX } else { (1u64 << (ad * 8)) - 1 };
+        let mask = (1u64 << (ad * 8)) - 1;
         (self.0 & mask) == ancestor.0
     }
 }
@@ -152,6 +193,18 @@ pub enum TunnelKind {
     DisplayPort,
     /// Inter-Domain (Thunderbolt Networking / Host-to-Host) tunnel.
     HostToHost,
+}
+
+impl TunnelKind {
+    #[inline(always)]
+    const fn as_index(self) -> usize {
+        match self {
+            Self::Pcie => 0,
+            Self::Usb3 => 1,
+            Self::DisplayPort => 2,
+            Self::HostToHost => 3,
+        }
+    }
 }
 
 /// Collar DMA security policy enforced by the USB4 Connection Manager.
@@ -259,6 +312,20 @@ pub enum TunnelError {
     InvalidDeviceKey,
 }
 
+/// Constant-time 32-byte key equality using 4 word-wide XOR-OR folds.
+#[inline]
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let w0 = u64::from_le_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]])
+        ^ u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let w1 = u64::from_le_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]])
+        ^ u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+    let w2 = u64::from_le_bytes([a[16], a[17], a[18], a[19], a[20], a[21], a[22], a[23]])
+        ^ u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
+    let w3 = u64::from_le_bytes([a[24], a[25], a[26], a[27], a[28], a[29], a[30], a[31]])
+        ^ u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
+    (w0 | w1 | w2 | w3) == 0
+}
+
 /// Software USB4 / Thunderbolt 4 Connection Manager.
 #[derive(Clone, Debug)]
 pub struct Usb4ConnectionManager {
@@ -268,14 +335,20 @@ pub struct Usb4ConnectionManager {
     routers: BTreeMap<RouterRouteString, RouterInfo>,
     trusted_keys: BTreeMap<[u8; 16], [u8; 32]>,
     tunnels: BTreeMap<TunnelId, Tunnel>,
-    allocated_hop_ids: Vec<u16>,
+    /// 2048-bit HopID allocation bitset (bit `h` = 1 iff HopID `h` is reserved or in use).
+    hop_bitset: [u64; HOP_BITSET_WORDS],
+    allocated_hop_count: u16,
+    first_free_hop_word: u8,
     next_tunnel_id: u32,
     allocated_bandwidth_mbps: u32,
+    bandwidth_by_kind: [u32; 4],
 }
 
 impl Usb4ConnectionManager {
     /// Create a new USB4 Connection Manager with the given Collar security level and link speed.
     pub fn new(security_level: SecurityLevel, link_bandwidth: LinkBandwidth) -> Self {
+        let mut hop_bitset = [0u64; HOP_BITSET_WORDS];
+        hop_bitset[0] = RESERVED_HOP_MASK;
         Self {
             security_level,
             link_bandwidth,
@@ -283,9 +356,12 @@ impl Usb4ConnectionManager {
             routers: BTreeMap::new(),
             trusted_keys: BTreeMap::new(),
             tunnels: BTreeMap::new(),
-            allocated_hop_ids: Vec::new(),
+            hop_bitset,
+            allocated_hop_count: 0,
+            first_free_hop_word: 0,
             next_tunnel_id: 1,
             allocated_bandwidth_mbps: 0,
+            bandwidth_by_kind: [0; 4],
         }
     }
 
@@ -316,12 +392,10 @@ impl Usb4ConnectionManager {
             .saturating_sub(self.allocated_bandwidth_mbps)
     }
 
-    /// Bandwidth currently allocated to a specific [`TunnelKind`] in Mbps.
-    pub fn bandwidth_by_kind(&self, kind: TunnelKind) -> u32 {
-        self.tunnels
-            .values()
-            .filter(|t| t.kind == kind)
-            .fold(0u32, |acc, t| acc.saturating_add(t.bandwidth_mbps))
+    /// Bandwidth currently allocated to a specific [`TunnelKind`] in Mbps (O(1)).
+    #[inline]
+    pub const fn bandwidth_by_kind(&self, kind: TunnelKind) -> u32 {
+        self.bandwidth_by_kind[kind.as_index()]
     }
 
     /// Update the screen-lock state reported by Collar.
@@ -380,6 +454,7 @@ impl Usb4ConnectionManager {
     }
 
     /// Inspect an attached router.
+    #[inline]
     pub fn router(&self, route: RouterRouteString) -> Option<&RouterInfo> {
         self.routers.get(&route)
     }
@@ -419,12 +494,7 @@ impl Usb4ConnectionManager {
             .trusted_keys
             .get(&router.uuid)
             .ok_or(TunnelError::InvalidDeviceKey)?;
-        // Constant-time comparison to avoid timing side-channels.
-        let mut diff = 0u8;
-        for (a, b) in expected.iter().zip(presented_key.iter()) {
-            diff |= a ^ b;
-        }
-        if diff != 0 {
+        if !ct_eq_32(expected, presented_key) {
             return Err(TunnelError::InvalidDeviceKey);
         }
         router.key_verified = true;
@@ -434,7 +504,7 @@ impl Usb4ConnectionManager {
     /// Establish a USB4 tunnel to `route` with the requested `kind` and `bandwidth_mbps`.
     ///
     /// Enforces Collar DMA security before creating PCIe tunnels, checks link
-    /// bandwidth capacity, and allocates a pair of unique HopIDs (`>= 8`).
+    /// bandwidth capacity, and allocates a pair of unique HopIDs (`>= 8`) in O(1).
     pub fn open_tunnel(
         &mut self,
         route: RouterRouteString,
@@ -489,7 +559,7 @@ impl Usb4ConnectionManager {
             });
         }
 
-        // Allocate ingress and egress HopIDs.
+        // Allocate ingress and egress HopIDs in O(1) via bitset.
         let ingress_hop_id = self.alloc_hop_id()?;
         let egress_hop_id = match self.alloc_hop_id() {
             Ok(h) => h,
@@ -518,6 +588,8 @@ impl Usb4ConnectionManager {
         self.allocated_bandwidth_mbps = self
             .allocated_bandwidth_mbps
             .saturating_add(bandwidth_mbps);
+        let kidx = kind.as_index();
+        self.bandwidth_by_kind[kidx] = self.bandwidth_by_kind[kidx].saturating_add(bandwidth_mbps);
         self.tunnels.insert(id, tunnel.clone());
         Ok(tunnel)
     }
@@ -531,6 +603,8 @@ impl Usb4ConnectionManager {
         self.allocated_bandwidth_mbps = self
             .allocated_bandwidth_mbps
             .saturating_sub(tunnel.bandwidth_mbps);
+        let kidx = tunnel.kind.as_index();
+        self.bandwidth_by_kind[kidx] = self.bandwidth_by_kind[kidx].saturating_sub(tunnel.bandwidth_mbps);
         self.free_hop_id(tunnel.ingress_hop_id);
         self.free_hop_id(tunnel.egress_hop_id);
         Ok(tunnel)
@@ -545,14 +619,20 @@ impl Usb4ConnectionManager {
             return Err(TunnelError::RouterNotFound(route));
         }
 
+        // `route` is attached (therefore valid and depth 1..=6); every attached router
+        // is valid, so subtree membership reduces to one masked equality check.
+        let ad = route.depth();
+        let ancestor_mask = (1u64 << (ad * 8)) - 1;
+        let target_raw = route.raw();
+
         // Collect the router and all descendants, deepest first.
         let mut removed_routers: Vec<RouterRouteString> = self
             .routers
             .keys()
             .copied()
-            .filter(|r| r.is_self_or_descendant_of(route))
+            .filter(|r| (r.raw() & ancestor_mask) == target_raw)
             .collect();
-        removed_routers.sort_by(|a, b| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
+        removed_routers.sort_unstable_by(|a, b| b.depth().cmp(&a.depth()).then_with(|| a.cmp(b)));
 
         for r in &removed_routers {
             self.routers.remove(r);
@@ -562,7 +642,7 @@ impl Usb4ConnectionManager {
         let affected_ids: Vec<TunnelId> = self
             .tunnels
             .values()
-            .filter(|t| t.route.is_self_or_descendant_of(route))
+            .filter(|t| (t.route.raw() & ancestor_mask) == target_raw)
             .map(|t| t.id)
             .collect();
 
@@ -575,6 +655,9 @@ impl Usb4ConnectionManager {
                 self.allocated_bandwidth_mbps = self
                     .allocated_bandwidth_mbps
                     .saturating_sub(t.bandwidth_mbps);
+                let kidx = t.kind.as_index();
+                self.bandwidth_by_kind[kidx] =
+                    self.bandwidth_by_kind[kidx].saturating_sub(t.bandwidth_mbps);
                 reclaimed_bandwidth_mbps = reclaimed_bandwidth_mbps.saturating_add(t.bandwidth_mbps);
                 self.free_hop_id(t.ingress_hop_id);
                 self.free_hop_id(t.egress_hop_id);
@@ -593,38 +676,63 @@ impl Usb4ConnectionManager {
     }
 
     /// Number of currently active tunnels.
+    #[inline]
     pub fn active_tunnel_count(&self) -> usize {
         self.tunnels.len()
     }
 
     /// Number of currently attached routers.
+    #[inline]
     pub fn attached_router_count(&self) -> usize {
         self.routers.len()
     }
 
     /// Look up an active tunnel by ID.
+    #[inline]
     pub fn tunnel(&self, id: TunnelId) -> Option<&Tunnel> {
         self.tunnels.get(&id)
     }
 
-    /// Number of HopIDs currently in use.
-    pub fn allocated_hop_id_count(&self) -> usize {
-        self.allocated_hop_ids.len()
+    /// Number of HopIDs currently in use (O(1)).
+    #[inline]
+    pub const fn allocated_hop_id_count(&self) -> usize {
+        self.allocated_hop_count as usize
     }
 
+    #[inline]
     fn alloc_hop_id(&mut self) -> Result<u16, TunnelError> {
-        for candidate in FIRST_DYNAMIC_HOP_ID..=MAX_HOP_ID {
-            if !self.allocated_hop_ids.contains(&candidate) {
-                self.allocated_hop_ids.push(candidate);
-                return Ok(candidate);
+        let start = self.first_free_hop_word as usize;
+        for w in start..HOP_BITSET_WORDS {
+            let free = !self.hop_bitset[w];
+            if free != 0 {
+                let bit = free.trailing_zeros();
+                self.hop_bitset[w] |= 1u64 << bit;
+                self.allocated_hop_count += 1;
+                if self.hop_bitset[w] == u64::MAX {
+                    self.first_free_hop_word = (w + 1).min(HOP_BITSET_WORDS) as u8;
+                } else {
+                    self.first_free_hop_word = w as u8;
+                }
+                return Ok((w as u16) * 64 + bit as u16);
             }
         }
+        self.first_free_hop_word = HOP_BITSET_WORDS as u8;
         Err(TunnelError::HopIdExhausted)
     }
 
+    #[inline]
     fn free_hop_id(&mut self, hop_id: u16) {
-        if let Some(pos) = self.allocated_hop_ids.iter().position(|&h| h == hop_id) {
-            self.allocated_hop_ids.swap_remove(pos);
+        if hop_id < FIRST_DYNAMIC_HOP_ID || hop_id > MAX_HOP_ID {
+            return;
+        }
+        let w = (hop_id as usize) >> 6;
+        let mask = 1u64 << (hop_id & 63);
+        if (self.hop_bitset[w] & mask) != 0 {
+            self.hop_bitset[w] &= !mask;
+            self.allocated_hop_count = self.allocated_hop_count.saturating_sub(1);
+            if (w as u8) < self.first_free_hop_word {
+                self.first_free_hop_word = w as u8;
+            }
         }
     }
 }
