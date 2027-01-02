@@ -31,15 +31,19 @@
 //! Numbers are lower-case hex without `0x`, except `t` (decimal milliseconds).
 //! [`crate::replay::Player`] plays a trace back to the same driver code on the
 //! host. See `docs/sdk/HARDWARE_REPLAY.md`.
+#![forbid(unsafe_code)]
 
 use core::cell::RefCell;
 use core::fmt::Write;
 
+use crate::error::Error;
 use crate::irq::Irq;
-use crate::record::{Record, Sink, MAX_LINE};
+use crate::record::{fmt_dec_u64, fmt_hex_u32, fmt_hex_u64, valid_tag, Record, Sink, HEX_LOWER, MAX_LINE};
 use crate::regs::Regs;
 use crate::wait::Clock;
-use crate::error::Error;
+
+/// Maximum read run length coalesced into a single `R` event (matches `replay::MAX_RUN`).
+pub(crate) const MAX_RUN: u32 = 4_000_000;
 
 /// One thing that happened between a driver and its device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,38 +68,167 @@ pub enum Event<'a> {
     Meta(&'a str, &'a str),
 }
 
-/// Characters a mark or meta word may not hold (they separate events and
-/// words); they become `_`.
-fn clean_char(c: char) -> char { if c == ';' || c == '"' || c.is_whitespace() || c.is_control() { '_' } else { c } }
-fn clean_text(c: char) -> char { if c == ';' || c == '"' || c.is_control() { '_' } else { c } }
+#[inline]
+fn write_ascii<W: Write>(w: &mut W, bytes: &[u8]) -> core::fmt::Result {
+    w.write_str(core::str::from_utf8(bytes).map_err(|_| core::fmt::Error)?)
+}
+
+fn write_clean<W: Write>(w: &mut W, s: &str, stop_space: bool) -> core::fmt::Result {
+    if s.is_ascii() {
+        let bytes = s.as_bytes();
+        let mut start = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            let bad = b == b';'
+                || b == b'"'
+                || b < 0x20
+                || b == 0x7F
+                || (stop_space && matches!(b, 0x09..=0x0D | 0x20));
+            if bad {
+                if start < i {
+                    w.write_str(&s[start..i])?;
+                }
+                w.write_str("_")?;
+                start = i + 1;
+            }
+        }
+        if start < bytes.len() {
+            w.write_str(&s[start..])?;
+        }
+        return Ok(());
+    }
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        let bad = if stop_space {
+            c == ';' || c == '"' || c.is_whitespace() || c.is_control()
+        } else {
+            c == ';' || c == '"' || c.is_control()
+        };
+        if bad {
+            if start < i {
+                w.write_str(&s[start..i])?;
+            }
+            w.write_str("_")?;
+            start = i + c.len_utf8();
+        }
+    }
+    if start < s.len() {
+        w.write_str(&s[start..])?;
+    }
+    Ok(())
+}
+
+#[inline]
+fn write_pair_u32<W: Write>(w: &mut W, tag: u8, off: u32, val: u32) -> core::fmt::Result {
+    // Max: "r " (2) + 8 + " " (1) + 8 = 19 bytes.
+    let mut out = [0u8; 20];
+    let mut n = 0;
+    out[n] = tag;
+    out[n + 1] = b' ';
+    n += 2;
+    let mut b1 = [0u8; 8];
+    let s1 = fmt_hex_u32(off, &mut b1);
+    out[n..n + s1.len()].copy_from_slice(s1);
+    n += s1.len();
+    out[n] = b' ';
+    n += 1;
+    let mut b2 = [0u8; 8];
+    let s2 = fmt_hex_u32(val, &mut b2);
+    out[n..n + s2.len()].copy_from_slice(s2);
+    n += s2.len();
+    write_ascii(w, &out[..n])
+}
 
 /// Writes one event in trace words (no line end).
 pub fn write_event<W: Write>(w: &mut W, e: &Event) -> core::fmt::Result {
     match *e {
-        Event::Read { off, val } => write!(w, "r {off:x} {val:x}"),
-        Event::ReadRun { off, val, n } => write!(w, "R {off:x} {val:x} {n:x}"),
-        Event::Write { off, val } => write!(w, "w {off:x} {val:x}"),
-        Event::CfgRead { off, val } => write!(w, "c {off:x} {val:x}"),
-        Event::CfgWrite { off, val } => write!(w, "C {off:x} {val:x}"),
-        Event::Irq(bits) => write!(w, "i {bits:x}"),
-        Event::Time(ms) => write!(w, "t {ms}"),
+        Event::Read { off, val } => write_pair_u32(w, b'r', off, val),
+        Event::ReadRun { off, val, n } => {
+            // Max: "R " (2) + 8 + 1 + 8 + 1 + 8 = 28 bytes.
+            let mut out = [0u8; 32];
+            let mut len = 0;
+            out[0] = b'R';
+            out[1] = b' ';
+            len += 2;
+            let mut b1 = [0u8; 8];
+            let s1 = fmt_hex_u32(off, &mut b1);
+            out[len..len + s1.len()].copy_from_slice(s1);
+            len += s1.len();
+            out[len] = b' ';
+            len += 1;
+            let mut b2 = [0u8; 8];
+            let s2 = fmt_hex_u32(val, &mut b2);
+            out[len..len + s2.len()].copy_from_slice(s2);
+            len += s2.len();
+            out[len] = b' ';
+            len += 1;
+            let mut b3 = [0u8; 8];
+            let s3 = fmt_hex_u32(n, &mut b3);
+            out[len..len + s3.len()].copy_from_slice(s3);
+            len += s3.len();
+            write_ascii(w, &out[..len])
+        }
+        Event::Write { off, val } => write_pair_u32(w, b'w', off, val),
+        Event::CfgRead { off, val } => write_pair_u32(w, b'c', off, val),
+        Event::CfgWrite { off, val } => write_pair_u32(w, b'C', off, val),
+        Event::Irq(bits) => {
+            let mut out = [0u8; 20];
+            out[0] = b'i';
+            out[1] = b' ';
+            let mut b = [0u8; 16];
+            let s = fmt_hex_u64(bits, &mut b);
+            out[2..2 + s.len()].copy_from_slice(s);
+            write_ascii(w, &out[..2 + s.len()])
+        }
+        Event::Time(ms) => {
+            let mut out = [0u8; 24];
+            out[0] = b't';
+            out[1] = b' ';
+            let mut b = [0u8; 20];
+            let s = fmt_dec_u64(ms, &mut b);
+            out[2..2 + s.len()].copy_from_slice(s);
+            write_ascii(w, &out[..2 + s.len()])
+        }
         Event::Dma { off, bytes } | Event::DmaMore { off, bytes } => {
-            w.write_str(if matches!(e, Event::Dma { .. }) { "d " } else { "d+ " })?;
-            write!(w, "{off:x} ")?;
-            for b in bytes { write!(w, "{b:02x}")?; }
+            let mut hdr = [0u8; 24];
+            let mut hlen = if matches!(e, Event::Dma { .. }) {
+                hdr[0] = b'd';
+                hdr[1] = b' ';
+                2
+            } else {
+                hdr[0] = b'd';
+                hdr[1] = b'+';
+                hdr[2] = b' ';
+                3
+            };
+            let mut ob = [0u8; 16];
+            let os = fmt_hex_u64(off, &mut ob);
+            hdr[hlen..hlen + os.len()].copy_from_slice(os);
+            hlen += os.len();
+            hdr[hlen] = b' ';
+            hlen += 1;
+            write_ascii(w, &hdr[..hlen])?;
+
+            let mut hex_chunk = [0u8; 128];
+            for chunk in bytes.chunks(64) {
+                let mut j = 0;
+                for &byte in chunk {
+                    hex_chunk[j] = HEX_LOWER[(byte >> 4) as usize];
+                    hex_chunk[j + 1] = HEX_LOWER[(byte & 0xf) as usize];
+                    j += 2;
+                }
+                write_ascii(w, &hex_chunk[..j])?;
+            }
             Ok(())
         }
         Event::Mark(text) => {
             w.write_str("m ")?;
-            for c in text.chars() { w.write_char(clean_text(c))?; }
-            Ok(())
+            write_clean(w, text, false)
         }
         Event::Meta(key, value) => {
             w.write_str("@ ")?;
-            for c in key.chars() { w.write_char(clean_char(c))?; }
-            w.write_char(' ')?;
-            for c in value.chars() { w.write_char(clean_text(c))?; }
-            Ok(())
+            write_clean(w, key, true)?;
+            w.write_str(" ")?;
+            write_clean(w, value, false)
         }
     }
 }
@@ -113,18 +246,16 @@ impl<T: TraceSink + ?Sized> TraceSink for &mut T {
 pub struct Off;
 impl TraceSink for Off { fn event(&mut self, _: &Event) {} }
 
-/// Counts the bytes an event takes in trace words.
-struct Count(usize);
-impl Write for Count { fn write_str(&mut self, s: &str) -> core::fmt::Result { self.0 += s.len(); Ok(()) } }
-
-/// Fixed buffer of one batch's events, `;`-separated.
-struct Buf { b: [u8; MAX_LINE], n: usize }
+/// Fixed buffer of one batch's events, `;`-separated, capped at `limit`.
+struct Buf { b: [u8; MAX_LINE], n: usize, limit: usize }
 impl Write for Buf {
+    #[inline]
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         let bytes = s.as_bytes();
-        if self.n + bytes.len() > self.b.len() { return Err(core::fmt::Error); }
-        self.b[self.n..self.n + bytes.len()].copy_from_slice(bytes);
-        self.n += bytes.len();
+        let next = self.n.checked_add(bytes.len()).ok_or(core::fmt::Error)?;
+        if next > self.limit { return Err(core::fmt::Error); }
+        self.b[self.n..next].copy_from_slice(bytes);
+        self.n = next;
         Ok(())
     }
 }
@@ -152,8 +283,20 @@ impl<'t, S: Sink> LineBatcher<'t, S> {
     /// `tag` is the record tag, `trace.` and the driver's name (`trace.wifi`).
     pub fn new(sink: S, tag: &'t str, budget: u32) -> Self {
         // [tag] s=4294967295 e="..."
-        let room = MAX_LINE.saturating_sub(tag.len() + 2 + 1 + 2 + 10 + 3 + 2);
-        LineBatcher { sink, tag, buf: Buf { b: [0; MAX_LINE], n: 0 }, room: room.min(MAX_LINE), seq: 0, sent: 0, dropped: 0, budget, done: false, run: None }
+        let tag_len = if valid_tag(tag) { tag.len() } else { "harness.bad_tag".len() };
+        let room = MAX_LINE.saturating_sub(tag_len.saturating_add(2 + 1 + 2 + 10 + 3 + 2)).min(MAX_LINE);
+        LineBatcher {
+            sink,
+            tag,
+            buf: Buf { b: [0; MAX_LINE], n: 0, limit: room },
+            room,
+            seq: 0,
+            sent: 0,
+            dropped: 0,
+            budget,
+            done: false,
+            run: None,
+        }
     }
     pub fn sent(&self) -> u32 { self.sent }
     pub fn dropped(&self) -> u32 { self.dropped }
@@ -178,19 +321,36 @@ impl<'t, S: Sink> LineBatcher<'t, S> {
         if self.done { return; }
         self.end_run();
         self.flush();
-        Record::new(self.tag).flag("end", true).num("events", self.sent as u64).num("dropped", self.dropped as u64).emit(&mut self.sink);
+        Record::new(self.tag)
+            .flag("end", true)
+            .num("events", self.sent as u64)
+            .num("dropped", self.dropped as u64)
+            .emit(&mut self.sink);
         self.done = true;
     }
+    /// Single-pass append: tries writing directly into `self.buf`, rolling back
+    /// and flushing once only if the current batch runs out of room.
     fn push(&mut self, e: &Event) -> bool {
-        let mut c = Count(0);
-        let _ = write_event(&mut c, e);
-        let sep = usize::from(self.buf.n > 0);
-        if self.buf.n + sep + c.0 > self.room { self.flush(); }
-        if c.0 > self.room { return false; }
         let mark = self.buf.n;
-        if self.buf.n > 0 && self.buf.write_char(';').is_err() { self.buf.n = mark; return false; }
-        if write_event(&mut self.buf, e).is_err() { self.buf.n = mark; return false; }
-        true
+        let ok = if mark > 0 {
+            self.buf.write_str(";").is_ok() && write_event(&mut self.buf, e).is_ok()
+        } else {
+            write_event(&mut self.buf, e).is_ok()
+        };
+        if ok {
+            return true;
+        }
+        self.buf.n = mark;
+        if mark == 0 {
+            return false;
+        }
+        self.flush();
+        if write_event(&mut self.buf, e).is_ok() {
+            true
+        } else {
+            self.buf.n = 0;
+            false
+        }
     }
 }
 
@@ -198,10 +358,10 @@ impl<S: Sink> TraceSink for LineBatcher<'_, S> {
     fn event(&mut self, e: &Event) {
         if self.done { self.dropped = self.dropped.saturating_add(1); return; }
         // Poll loops: the same register answering the same value again and
-        // again is one `R` event, however long the loop.
+        // again is one `R` event, capped at MAX_RUN so traces always parse back.
         if let Event::Read { off, val } = *e {
             match &mut self.run {
-                Some((o, v, n)) if *o == off && *v == val && *n < u32::MAX => { *n += 1; return; }
+                Some((o, v, n)) if *o == off && *v == val && *n < MAX_RUN => { *n += 1; return; }
                 _ => { self.end_run(); self.run = Some((off, val, 1)); return; }
             }
         }
@@ -222,17 +382,38 @@ impl<S: Sink> LineBatcher<'_, S> {
                 let per = (self.room.saturating_sub(20) / 2).max(1);
                 let mut at = 0;
                 while at < bytes.len() || (at == 0 && bytes.is_empty()) {
-                    let end = (at + per).min(bytes.len());
+                    let end = (at.saturating_add(per)).min(bytes.len());
                     let piece = &bytes[at..end];
-                    let ev = if at == 0 && head { Event::Dma { off, bytes: piece } } else { Event::DmaMore { off: off + at as u64, bytes: piece } };
+                    let ev = if at == 0 && head {
+                        Event::Dma { off, bytes: piece }
+                    } else {
+                        let Some(piece_off) = off.checked_add(at as u64) else {
+                            self.dropped = self.dropped.saturating_add(1);
+                            return;
+                        };
+                        Event::DmaMore { off: piece_off, bytes: piece }
+                    };
                     if !self.push(&ev) { self.dropped = self.dropped.saturating_add(1); return; }
                     if bytes.is_empty() { break; }
                     at = end;
                 }
-                self.sent += 1;
+                self.sent = self.sent.saturating_add(1);
             }
-            Event::Mark(t) => { let t = &t[..floor_char(t, self.room.saturating_sub(4))]; if self.push(&Event::Mark(t)) { self.sent += 1 } else { self.dropped += 1 } }
-            _ => { if self.push(e) { self.sent += 1 } else { self.dropped = self.dropped.saturating_add(1) } }
+            Event::Mark(t) => {
+                let t = &t[..floor_char(t, self.room.saturating_sub(4))];
+                if self.push(&Event::Mark(t)) {
+                    self.sent = self.sent.saturating_add(1);
+                } else {
+                    self.dropped = self.dropped.saturating_add(1);
+                }
+            }
+            _ => {
+                if self.push(e) {
+                    self.sent = self.sent.saturating_add(1);
+                } else {
+                    self.dropped = self.dropped.saturating_add(1);
+                }
+            }
         }
     }
 }
@@ -270,9 +451,9 @@ impl<'a, T: TraceSink> Tap<'a, T> {
     pub fn meta(&self, key: &str, value: &str) { self.event(&Event::Meta(key, value)) }
     /// Logs a fact whose value is a number (hex).
     pub fn meta_hex(&self, key: &str, value: u64) {
-        let mut b = Buf { b: [0; MAX_LINE], n: 0 };
-        let _ = write!(b, "{value:x}");
-        self.meta(key, core::str::from_utf8(&b.b[..b.n]).unwrap_or("0"));
+        let mut b = [0u8; 16];
+        let s = fmt_hex_u64(value, &mut b);
+        self.meta(key, core::str::from_utf8(s).unwrap_or("0"));
     }
 }
 
