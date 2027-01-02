@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 //! Vendor-neutral DisplayPort 1.2/1.4/2.1 Multi-Stream Transport (MST) sideband
 //! messaging, topology discovery, PBN bandwidth/slot budgeting, and VCPI allocator
-//! (`#![no_std]`, zero heap).
+//! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap).
 //!
 //! Shared between `sex-gpu-intel` and `sex-gpu-amd` so sideband message parsing,
 //! DPCD payload programming, and bandwidth fallback never drift across GPU drivers.
@@ -14,6 +14,7 @@
 //!   `ENUM_PATH_RESOURCES`, `ALLOCATE_PAYLOAD`, `CLEAR_PAYLOAD_ID_TABLE`, `REMOTE_I2C_READ`).
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 pub const MAX_MST_STREAMS: usize = 4;
 pub const MAX_MST_PORTS: usize = 16;
@@ -151,7 +152,7 @@ impl MstRad {
     }
 
     pub const fn lct(self) -> u8 {
-        self.len + 1
+        self.len.saturating_add(1)
     }
 
     pub const fn lcr(self) -> u8 {
@@ -160,6 +161,34 @@ impl MstRad {
 
     pub const fn rad_bytes(self) -> usize {
         (self.len as usize).div_ceil(2)
+    }
+
+    /// Returns `true` iff `self.len <= MAX_RAD_HOPS`.
+    pub const fn is_valid(self) -> bool {
+        (self.len as usize) <= MAX_RAD_HOPS
+    }
+
+    /// Packs `(len, hops[0..len])` into a canonical `u64` key for O(1) RAD comparisons.
+    ///
+    /// Ignores unused trailing `hops[len..]` bytes and masks each hop to 4 bits.
+    pub const fn to_packed_key(self) -> u64 {
+        let len = if (self.len as usize) <= MAX_RAD_HOPS {
+            self.len as usize
+        } else {
+            MAX_RAD_HOPS
+        };
+        let mut key = len as u64;
+        let mut i = 0;
+        while i < len {
+            key |= ((self.hops[i] & 0x0F) as u64) << (8 + i * 4);
+            i += 1;
+        }
+        key
+    }
+
+    /// Packs `(self, port_number)` into a single `u64` topology lookup key.
+    pub const fn port_key(self, port_number: u8) -> u64 {
+        self.to_packed_key() | (((port_number & 0x0F) as u64) << 40)
     }
 }
 
@@ -263,59 +292,94 @@ pub const STANDARD_FALLBACK_MODES: [MstMode; 3] = [
     MstMode::F1280X720_60,
 ];
 
-/// VESA DP 1.4 §2.11.6.1 4-bit header CRC (`x^4 + x + 1`).
-pub fn dp_msg_header_crc4(data: &[u8], num_nibbles: usize) -> u8 {
-    let mut bitmask = 0x80u8;
-    let mut bitshift = 7usize;
-    let mut array_index = 0usize;
-    let mut number_of_bits = num_nibbles * 4;
-    let mut remainder = 0u8;
-
-    while number_of_bits != 0 {
-        number_of_bits -= 1;
-        remainder <<= 1;
-        remainder |= (data[array_index] & bitmask) >> bitshift;
-        bitmask >>= 1;
-        bitshift = bitshift.wrapping_sub(1);
-        if bitmask == 0 {
-            bitmask = 0x80;
-            bitshift = 7;
-            array_index += 1;
+/// Compile-time 256-entry LUT for VESA DP 1.4 §2.11.6.1 4-bit header CRC (`x^4 + x + 1`).
+///
+/// Entry `v` holds `(v * x^4) mod (x^4 + x + 1)`.
+/// Because `CRC4` is linear over GF(2) and `crc < 16`, feeding a full byte `b`
+/// after state `crc` is `CRC4_LUT[(b ^ (crc << 4)) as usize]`, and feeding a
+/// single trailing high nibble `hi` is `CRC4_LUT[(crc ^ hi) as usize]`.
+const CRC4_LUT: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut v = 0usize;
+    while v < 256 {
+        let mut rem = 0u8;
+        let b = v as u8;
+        let mut bit = 7i32;
+        while bit >= 0 {
+            rem = (rem << 1) | ((b >> (bit as u32)) & 1);
+            if (rem & 0x10) != 0 {
+                rem ^= 0x13;
+            }
+            bit -= 1;
         }
-        if (remainder & 0x10) == 0x10 {
-            remainder ^= 0x13;
+        let mut pad = 0;
+        while pad < 4 {
+            rem <<= 1;
+            if (rem & 0x10) != 0 {
+                rem ^= 0x13;
+            }
+            pad += 1;
         }
+        table[v] = rem & 0x0F;
+        v += 1;
     }
+    table
+};
 
-    let mut pad = 4;
-    while pad != 0 {
-        pad -= 1;
-        remainder <<= 1;
-        if (remainder & 0x10) != 0 {
-            remainder ^= 0x13;
-        }
-    }
-    remainder & 0x0F
-}
-
-/// VESA DP 1.4 §2.11.6.1 8-bit sideband data CRC (`x^8 + x^2 + x + 1`).
-pub fn dp_msg_data_crc8(data: &[u8]) -> u8 {
-    let mut crc = 0u16;
-    for &b in data {
-        for bit in (0..8).rev() {
-            crc = (crc << 1) | (((b >> bit) & 1) as u16);
+/// Compile-time 256-entry LUT for VESA DP 1.4 §2.11.6.1 8-bit sideband data CRC (`x^8 + x^2 + x + 1`).
+const CRC8_LUT: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut v = 0usize;
+    while v < 256 {
+        let mut crc = v as u16;
+        let mut bit = 0;
+        while bit < 8 {
+            crc <<= 1;
             if (crc & 0x100) != 0 {
                 crc ^= 0x107;
             }
+            bit += 1;
         }
+        table[v] = (crc & 0xFF) as u8;
+        v += 1;
     }
-    for _ in 0..8 {
-        crc <<= 1;
-        if (crc & 0x100) != 0 {
-            crc ^= 0x107;
-        }
+    table
+};
+
+/// VESA DP 1.4 §2.11.6.1 4-bit header CRC (`x^4 + x + 1`) via 256-entry LUT.
+///
+/// Safe on untrusted/truncated lengths: clamps `num_nibbles` to `data.len() * 2`.
+#[inline]
+pub const fn dp_msg_header_crc4(data: &[u8], num_nibbles: usize) -> u8 {
+    let max_nibbles = data.len().saturating_mul(2);
+    let nibbles = if num_nibbles < max_nibbles {
+        num_nibbles
+    } else {
+        max_nibbles
+    };
+    let full_bytes = nibbles >> 1;
+    let mut crc = 0u8;
+    let mut i = 0;
+    while i < full_bytes {
+        crc = CRC4_LUT[(data[i] ^ (crc << 4)) as usize];
+        i += 1;
     }
-    (crc & 0xFF) as u8
+    if (nibbles & 1) != 0 {
+        crc = CRC4_LUT[(crc ^ (data[full_bytes] >> 4)) as usize];
+    }
+    crc
+}
+
+/// VESA DP 1.4 §2.11.6.1 8-bit sideband data CRC (`x^8 + x^2 + x + 1`) via 256-entry LUT.
+#[inline]
+pub const fn dp_msg_data_crc8(data: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    let mut i = 0;
+    while i < data.len() {
+        crc = CRC8_LUT[(crc ^ data[i]) as usize];
+        i += 1;
+    }
+    crc
 }
 
 /// Encodes a single-packet (`SOT=1, EOT=1`) DP MST sideband message into `out`.
@@ -327,7 +391,7 @@ pub fn encode_sideband_packet(
     body: &[u8],
     out: &mut [u8; 64],
 ) -> Result<usize, MstError> {
-    if body.is_empty() || body.len() > 48 {
+    if body.is_empty() || body.len() > 48 || !rad.is_valid() {
         return Err(MstError::BadArgument);
     }
     let rad_bytes = rad.rad_bytes();
@@ -338,9 +402,10 @@ pub fn encode_sideband_packet(
     }
 
     out[0] = ((rad.lct() & 0x0F) << 4) | (rad.lcr() & 0x0F);
+    let rad_len = rad.len as usize;
     for i in 0..rad_bytes {
         let hi = rad.hops[i * 2] & 0x0F;
-        let lo = if i * 2 + 1 < rad.len as usize {
+        let lo = if i * 2 + 1 < rad_len {
             rad.hops[i * 2 + 1] & 0x0F
         } else {
             0
@@ -359,38 +424,53 @@ pub fn encode_sideband_packet(
     Ok(total)
 }
 
+/// Zero-copy decode and CRC validation of one DP MST sideband packet chunk,
+/// returning `(sot, eot, body_slice)`.
+///
+/// Hardened against untrusted/truncated/oversized packets: rejects `LCT == 0`,
+/// `LCR >= LCT`, truncated headers, invalid body lengths (`< 1` or `> 48`),
+/// and CRC-4 / CRC-8 mismatches with [`MstError::Garbled`].
+#[inline]
+pub fn decode_sideband_chunk_ref(pkt: &[u8]) -> Result<(bool, bool, &[u8]), MstError> {
+    if pkt.len() < 5 {
+        return Err(MstError::Garbled);
+    }
+    let lct = (pkt[0] >> 4) & 0x0F;
+    let lcr = pkt[0] & 0x0F;
+    if lct == 0 || lcr >= lct {
+        return Err(MstError::Garbled);
+    }
+    let rad_bytes = ((lct - 1) as usize).div_ceil(2);
+    let hdr_fixed = 3 + rad_bytes;
+    if pkt.len() < hdr_fixed + 2 {
+        return Err(MstError::Garbled);
+    }
+    let body_len_with_crc = (pkt[1 + rad_bytes] & 0x3F) as usize;
+    if !(2..=49).contains(&body_len_with_crc) || hdr_fixed + body_len_with_crc > pkt.len() {
+        return Err(MstError::Garbled);
+    }
+    let expected_crc4 = dp_msg_header_crc4(&pkt[..hdr_fixed], hdr_fixed * 2 - 1);
+    let ctrl = pkt[hdr_fixed - 1];
+    if (ctrl & 0x0F) != expected_crc4 {
+        return Err(MstError::Garbled);
+    }
+    let sot = (ctrl & 0x80) != 0;
+    let eot = (ctrl & 0x40) != 0;
+    let body_len = body_len_with_crc - 1;
+    let body = &pkt[hdr_fixed..hdr_fixed + body_len];
+    if dp_msg_data_crc8(body) != pkt[hdr_fixed + body_len] {
+        return Err(MstError::Garbled);
+    }
+    Ok((sot, eot, body))
+}
+
 /// Decodes and CRC-checks one DP MST sideband packet chunk, returning `(sot, eot, body_len)`.
 pub fn decode_sideband_chunk(
     pkt: &[u8],
     payload_out: &mut [u8; 48],
 ) -> Result<(bool, bool, usize), MstError> {
-    if pkt.len() < 5 {
-        return Err(MstError::Garbled);
-    }
-    let lct = (pkt[0] >> 4) & 0x0F;
-    let rad_bytes = (lct.saturating_sub(1) as usize).div_ceil(2);
-    let hdr_fixed = 3 + rad_bytes;
-    if pkt.len() < hdr_fixed + 2 {
-        return Err(MstError::Garbled);
-    }
-    let expected_crc4 = dp_msg_header_crc4(&pkt[..hdr_fixed], hdr_fixed * 2 - 1);
-    if (pkt[hdr_fixed - 1] & 0x0F) != expected_crc4 {
-        return Err(MstError::Garbled);
-    }
-    let sot = (pkt[hdr_fixed - 1] & 0x80) != 0;
-    let eot = (pkt[hdr_fixed - 1] & 0x40) != 0;
-    let body_len_with_crc = (pkt[1 + rad_bytes] & 0x3F) as usize;
-    if body_len_with_crc < 2 || hdr_fixed + body_len_with_crc > pkt.len() {
-        return Err(MstError::Garbled);
-    }
-    let body_len = body_len_with_crc - 1;
-    if body_len > payload_out.len() {
-        return Err(MstError::Garbled);
-    }
-    let body = &pkt[hdr_fixed..hdr_fixed + body_len];
-    if dp_msg_data_crc8(body) != pkt[hdr_fixed + body_len] {
-        return Err(MstError::Garbled);
-    }
+    let (sot, eot, body) = decode_sideband_chunk_ref(pkt)?;
+    let body_len = body.len();
     payload_out[..body_len].copy_from_slice(body);
     Ok((sot, eot, body_len))
 }
@@ -400,11 +480,13 @@ pub fn decode_sideband_packet(
     pkt: &[u8],
     payload_out: &mut [u8; 48],
 ) -> Result<(u8, usize), MstError> {
-    let (sot, eot, len) = decode_sideband_chunk(pkt, payload_out)?;
-    if !sot || !eot || len == 0 {
+    let (sot, eot, body) = decode_sideband_chunk_ref(pkt)?;
+    if !sot || !eot || body.is_empty() {
         return Err(MstError::Garbled);
     }
-    Ok((payload_out[0], len))
+    let len = body.len();
+    payload_out[..len].copy_from_slice(body);
+    Ok((body[0], len))
 }
 
 /// Reads `DPCD 0x0021` (`MSTM_CAP`).
@@ -481,11 +563,16 @@ pub fn send_sideband(
         let mut rep = [0u8; 64];
         read_mailbox(aux, dpcd::DOWN_REP, &mut rep[..16])?;
         let lct = (rep[0] >> 4) & 0x0F;
-        let rad_bytes = (lct.saturating_sub(1) as usize).div_ceil(2);
+        let lcr = rep[0] & 0x0F;
+        if lct == 0 || lcr >= lct {
+            let _ = aux.dpcd_write(dpcd::DEVICE_SERVICE_IRQ_VECTOR, &[dpcd::DOWN_REP_MSG_RDY]);
+            return Err(MstError::Garbled);
+        }
+        let rad_bytes = ((lct - 1) as usize).div_ceil(2);
         let hdr_fixed = 3 + rad_bytes;
         let body_len_with_crc = (rep[1 + rad_bytes] & 0x3F) as usize;
         let total = hdr_fixed + body_len_with_crc;
-        if total > rep.len() || total < 5 {
+        if !(2..=49).contains(&body_len_with_crc) || total > rep.len() {
             let _ = aux.dpcd_write(dpcd::DEVICE_SERVICE_IRQ_VECTOR, &[dpcd::DOWN_REP_MSG_RDY]);
             return Err(MstError::Garbled);
         }
@@ -494,16 +581,19 @@ pub fn send_sideband(
         }
         let _ = aux.dpcd_write(dpcd::DEVICE_SERVICE_IRQ_VECTOR, &[dpcd::DOWN_REP_MSG_RDY]);
 
-        let mut chunk_body = [0u8; 48];
-        let (sot, eot, chunk_len) = decode_sideband_chunk(&rep[..total], &mut chunk_body)?;
+        let (sot, eot, chunk_body) = decode_sideband_chunk_ref(&rep[..total])?;
+        let chunk_len = chunk_body.len();
         if (chunk_idx == 0 && !sot) || (chunk_idx > 0 && sot) {
             return Err(MstError::Garbled);
         }
-        if assembled + chunk_len > reply_out.len() {
+        let Some(next_assembled) = assembled.checked_add(chunk_len) else {
+            return Err(MstError::Garbled);
+        };
+        if next_assembled > reply_out.len() {
             return Err(MstError::Garbled);
         }
-        reply_out[assembled..assembled + chunk_len].copy_from_slice(&chunk_body[..chunk_len]);
-        assembled += chunk_len;
+        reply_out[assembled..next_assembled].copy_from_slice(chunk_body);
+        assembled = next_assembled;
         if eot {
             break;
         }
@@ -543,7 +633,10 @@ pub fn link_address(
     let mut ports = [MstPortDesc::EMPTY; MAX_MST_PORTS];
     let mut off = 18usize;
     let mut parsed = 0usize;
-    while parsed < port_count && parsed < MAX_MST_PORTS && off + 2 <= len {
+    while parsed < port_count {
+        if parsed >= MAX_MST_PORTS || off + 2 > len {
+            return Err(MstError::Garbled);
+        }
         let b0 = rep[off];
         let b1 = rep[off + 1];
         let input_port = (b0 & 0x80) != 0;
@@ -689,7 +782,10 @@ pub fn remote_i2c_read_edid(
         if len < 3 + chunk {
             return Err(MstError::Garbled);
         }
-        let n = (rep[2] as usize).min(chunk);
+        let n = rep[2] as usize;
+        if n != chunk || 3 + n > len {
+            return Err(MstError::Garbled);
+        }
         out[off..off + n].copy_from_slice(&rep[3..3 + n]);
         off += chunk;
         if off == 128 && out[126] > 0 {
@@ -708,12 +804,28 @@ pub fn poll_connection_status_notify(
     if (irq[0] & dpcd::UP_REQ_MSG_RDY) == 0 {
         return Ok(None);
     }
-    let mut raw = [0u8; 32];
-    read_mailbox(aux, dpcd::UP_REQ, &mut raw[..32])?;
+    let mut raw = [0u8; 64];
+    read_mailbox(aux, dpcd::UP_REQ, &mut raw[..16])?;
+    let lct = (raw[0] >> 4) & 0x0F;
+    let lcr = raw[0] & 0x0F;
+    if lct == 0 || lcr >= lct {
+        let _ = aux.dpcd_write(dpcd::DEVICE_SERVICE_IRQ_VECTOR, &[dpcd::UP_REQ_MSG_RDY]);
+        return Err(MstError::Garbled);
+    }
+    let rad_bytes = ((lct - 1) as usize).div_ceil(2);
+    let hdr_fixed = 3 + rad_bytes;
+    let body_len_with_crc = (raw[1 + rad_bytes] & 0x3F) as usize;
+    let total = hdr_fixed + body_len_with_crc;
+    if !(2..=49).contains(&body_len_with_crc) || total > raw.len() {
+        let _ = aux.dpcd_write(dpcd::DEVICE_SERVICE_IRQ_VECTOR, &[dpcd::UP_REQ_MSG_RDY]);
+        return Err(MstError::Garbled);
+    }
+    if total > 16 {
+        read_mailbox(aux, dpcd::UP_REQ + 16, &mut raw[16..total])?;
+    }
     let _ = aux.dpcd_write(dpcd::DEVICE_SERVICE_IRQ_VECTOR, &[dpcd::UP_REQ_MSG_RDY]);
-    let mut body = [0u8; 48];
-    let (hdr, len) = decode_sideband_packet(&raw, &mut body)?;
-    if (hdr & 0x7F) != ReqId::ConnectionStatusNotify as u8 || len < 19 {
+    let (sot, eot, body) = decode_sideband_chunk_ref(&raw[..total])?;
+    if !sot || !eot || body.len() < 19 || (body[0] & 0x7F) != ReqId::ConnectionStatusNotify as u8 {
         return Err(MstError::Garbled);
     }
     let mut ack = [0u8; 64];
@@ -743,13 +855,11 @@ pub fn poll_connection_status_notify(
 
 /// Computes Payload Bandwidth Number (PBN) per VESA DP 1.4 §2.6.4.1 (1 PBN = 6.75 Mbps, +0.6% margin).
 pub const fn pbn_for_mode(pixel_khz: u32, bpp: u32) -> u16 {
-    let scaled = (pixel_khz as u64)
-        .saturating_mul(bpp as u64)
-        .saturating_mul(1006);
-    let pbn = scaled.div_ceil(6_750_000);
-    if pbn > u16::MAX as u64 {
+    let scaled = (pixel_khz as u128) * (bpp as u128) * 1006u128;
+    let pbn = scaled.div_ceil(6_750_000u128);
+    if pbn > u16::MAX as u128 {
         u16::MAX
-    } else if pbn == 0 && pixel_khz > 0 {
+    } else if pbn == 0 && pixel_khz > 0 && bpp > 0 {
         1
     } else {
         pbn as u16
@@ -901,10 +1011,18 @@ impl VcpiEntry {
 }
 
 /// Zero-heap 64-slot VCPI allocator synchronized with sink DPCD `0x01C0` & `0x02C0`.
+///
+/// Maintains O(1) incremental slot counts, bitmask VC-ID allocation, direct
+/// `vc_id -> entry` table lookups, and packed `u64` `(MstRad, port_number)` keys.
 #[derive(Clone, Copy, Debug)]
 pub struct VcpiTable {
     slots: [u8; TOTAL_VC_SLOTS],
     entries: [VcpiEntry; MAX_MST_STREAMS],
+    vc_id_to_entry: [u8; TOTAL_VC_SLOTS],
+    rad_port_keys: [u64; MAX_MST_STREAMS],
+    vc_id_mask: u64,
+    active_mask: u8,
+    used_slots: u8,
 }
 
 impl Default for VcpiTable {
@@ -918,31 +1036,86 @@ impl VcpiTable {
         Self {
             slots: [0; TOTAL_VC_SLOTS],
             entries: [VcpiEntry::EMPTY; MAX_MST_STREAMS],
+            vc_id_to_entry: [u8::MAX; TOTAL_VC_SLOTS],
+            rad_port_keys: [0; MAX_MST_STREAMS],
+            vc_id_mask: 0,
+            active_mask: 0,
+            used_slots: 0,
         }
     }
 
-    pub fn used_slots(&self) -> u8 {
-        self.entries
-            .iter()
-            .filter(|e| e.active)
-            .map(|e| e.slot_count)
-            .sum()
+    #[inline]
+    pub const fn used_slots(&self) -> u8 {
+        self.used_slots
     }
 
-    pub fn free_slots(&self) -> u8 {
-        USABLE_VC_SLOTS.saturating_sub(self.used_slots())
+    #[inline]
+    pub const fn free_slots(&self) -> u8 {
+        USABLE_VC_SLOTS.saturating_sub(self.used_slots)
     }
 
-    pub fn active_count(&self) -> usize {
-        self.entries.iter().filter(|e| e.active).count()
+    #[inline]
+    pub const fn active_count(&self) -> usize {
+        self.active_mask.count_ones() as usize
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &VcpiEntry> {
         self.entries.iter().filter(|e| e.active)
     }
 
-    fn next_vc_id(&self) -> Option<u8> {
-        (1..=USABLE_VC_SLOTS).find(|&id| !self.entries.iter().any(|e| e.active && e.vc_id == id))
+    /// O(1) lookup of an active VCPI allocation by `vc_id` (`1..=63`).
+    #[inline]
+    pub const fn get_by_vc_id(&self, vc_id: u8) -> Option<&VcpiEntry> {
+        if vc_id == 0 || (vc_id as usize) >= TOTAL_VC_SLOTS {
+            return None;
+        }
+        let idx = self.vc_id_to_entry[vc_id as usize] as usize;
+        if idx < MAX_MST_STREAMS && self.entries[idx].active {
+            Some(&self.entries[idx])
+        } else {
+            None
+        }
+    }
+
+    /// O(1) lookup of the `vc_id` assigned to MTP time slot `slot` (`0` if unassigned/out-of-range).
+    #[inline]
+    pub const fn vc_id_at_slot(&self, slot: u8) -> u8 {
+        if (slot as usize) < TOTAL_VC_SLOTS {
+            self.slots[slot as usize]
+        } else {
+            0
+        }
+    }
+
+    /// Direct read-only view of the 64-slot MTP payload map.
+    #[inline]
+    pub const fn slot_map(&self) -> &[u8; TOTAL_VC_SLOTS] {
+        &self.slots
+    }
+
+    /// O(1) packed-key lookup of an active stream by `(rad, port_number)`.
+    #[inline]
+    pub fn find_by_rad_port(&self, rad: MstRad, port_number: u8) -> Option<&VcpiEntry> {
+        let key = rad.port_key(port_number);
+        let mut mask = self.active_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.rad_port_keys[idx] == key {
+                return Some(&self.entries[idx]);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    const fn next_vc_id(&self) -> Option<u8> {
+        let free = (!self.vc_id_mask) & !1u64;
+        if free == 0 {
+            None
+        } else {
+            Some(free.trailing_zeros() as u8)
+        }
     }
 
     /// Allocates VCPI slots for a stream and updates DPCD `0x01C0`.
@@ -977,21 +1150,23 @@ impl VcpiTable {
         pipe: Option<u32>,
         mode: MstMode,
     ) -> Result<VcpiEntry, MstError> {
-        if slot_count == 0 || self.used_slots().saturating_add(slot_count) > USABLE_VC_SLOTS {
+        if slot_count == 0
+            || slot_count > USABLE_VC_SLOTS
+            || self.used_slots.saturating_add(slot_count) > USABLE_VC_SLOTS
+        {
             return Err(MstError::BandwidthExceeded);
         }
-        let slot_idx = self
-            .entries
-            .iter()
-            .position(|e| !e.active)
-            .ok_or(MstError::NotSupported)?;
+        let all_entries_mask = ((1u16 << MAX_MST_STREAMS) - 1) as u8;
+        let free_entries = (!self.active_mask) & all_entries_mask;
+        if free_entries == 0 {
+            return Err(MstError::NotSupported);
+        }
+        let slot_idx = free_entries.trailing_zeros() as usize;
         let vc_id = self.next_vc_id().ok_or(MstError::NotSupported)?;
-        let start_slot = 1 + self.used_slots();
+        let start_slot = 1 + self.used_slots;
 
         write_dpcd_payload(aux, vc_id, start_slot, slot_count)?;
-        for s in start_slot..(start_slot + slot_count) {
-            self.slots[s as usize] = vc_id;
-        }
+        self.slots[start_slot as usize..(start_slot + slot_count) as usize].fill(vc_id);
         let entry = VcpiEntry {
             active: true,
             vc_id,
@@ -1004,18 +1179,30 @@ impl VcpiTable {
             mode,
         };
         self.entries[slot_idx] = entry;
+        self.rad_port_keys[slot_idx] = rad.port_key(port_number);
+        self.vc_id_to_entry[vc_id as usize] = slot_idx as u8;
+        self.vc_id_mask |= 1u64 << vc_id;
+        self.active_mask |= 1u8 << slot_idx;
+        self.used_slots += slot_count;
         Ok(entry)
     }
 
     pub fn deallocate(&mut self, aux: &mut impl DpcdAux, vc_id: u8) -> Result<VcpiEntry, MstError> {
-        let idx = self
-            .entries
-            .iter()
-            .position(|e| e.active && e.vc_id == vc_id)
-            .ok_or(MstError::BadArgument)?;
+        if vc_id == 0 || (vc_id as usize) >= TOTAL_VC_SLOTS {
+            return Err(MstError::BadArgument);
+        }
+        let idx = self.vc_id_to_entry[vc_id as usize] as usize;
+        if idx >= MAX_MST_STREAMS || !self.entries[idx].active || self.entries[idx].vc_id != vc_id {
+            return Err(MstError::BadArgument);
+        }
         let removed = self.entries[idx];
         write_dpcd_payload(aux, vc_id, removed.start_slot, 0)?;
         self.entries[idx] = VcpiEntry::EMPTY;
+        self.rad_port_keys[idx] = 0;
+        self.vc_id_to_entry[vc_id as usize] = u8::MAX;
+        self.vc_id_mask &= !(1u64 << vc_id);
+        self.active_mask &= !(1u8 << idx);
+        self.used_slots = self.used_slots.saturating_sub(removed.slot_count);
         self.compact(aux)?;
         Ok(removed)
     }
@@ -1023,26 +1210,34 @@ impl VcpiTable {
     fn compact(&mut self, aux: &mut impl DpcdAux) -> Result<(), MstError> {
         self.slots = [0; TOTAL_VC_SLOTS];
         let mut cursor = 1u8;
+        let mut res = Ok(());
         for entry in &mut self.entries {
             if !entry.active {
                 continue;
             }
-            if entry.start_slot != cursor {
-                write_dpcd_payload(aux, entry.vc_id, cursor, entry.slot_count)?;
-                entry.start_slot = cursor;
+            if res.is_ok() && entry.start_slot != cursor {
+                match write_dpcd_payload(aux, entry.vc_id, cursor, entry.slot_count) {
+                    Ok(()) => entry.start_slot = cursor,
+                    Err(e) => res = Err(e),
+                }
             }
-            for s in cursor..(cursor + entry.slot_count) {
-                self.slots[s as usize] = entry.vc_id;
-            }
-            cursor += entry.slot_count;
+            let start = entry.start_slot as usize;
+            let end = (start + entry.slot_count as usize).min(TOTAL_VC_SLOTS);
+            self.slots[start..end].fill(entry.vc_id);
+            cursor = cursor.saturating_add(entry.slot_count);
         }
-        Ok(())
+        res
     }
 
     pub fn clear_all(&mut self, aux: &mut impl DpcdAux) -> Result<(), MstError> {
         let res = write_dpcd_payload(aux, 0, 0, USABLE_VC_SLOTS);
         self.slots = [0; TOTAL_VC_SLOTS];
         self.entries = [VcpiEntry::EMPTY; MAX_MST_STREAMS];
+        self.vc_id_to_entry = [u8::MAX; TOTAL_VC_SLOTS];
+        self.rad_port_keys = [0; MAX_MST_STREAMS];
+        self.vc_id_mask = 0;
+        self.active_mask = 0;
+        self.used_slots = 0;
         res
     }
 }
