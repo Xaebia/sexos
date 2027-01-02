@@ -53,11 +53,12 @@ mod area;
 mod post;
 mod probe;
 
-use super::bsdf::{fresnel_dielectric, ClosureBsdf, LobeKind};
+use super::bsdf::{fresnel_dielectric, thin_film_rgb, ClosureBsdf, Fresnel, Lobe, LobeKind, ThinFilm};
 use super::bvh::TriGeom;
 use super::camera::MotionChain;
 use super::prepare::{LightShape, PreparedScene, TriShade};
-use super::raster::{raster_tile, split_ranges, Bins, Layout, RasterCamera, NO_ID, TILE, TILE_PX};
+use super::raster::{raster_tile, raster_tile_visibility, split_ranges, Bins, Layout, RasterCamera, NO_ID, TILE, TILE_PX};
+use super::sampling::onb;
 use super::shader::surface::{run, surface_ctx};
 use super::shader::RayState;
 use super::shadow::ShadowMap;
@@ -66,7 +67,7 @@ use super::workbench::jitter;
 use super::{luminance, parallel_for_each, resolve_threads};
 use crate::math::{Aabb, Mat4, Vec3};
 use crate::scene::{Image, ObjectData, RenderMethod, Scene};
-use core::f32::consts::{FRAC_1_PI, PI, TAU};
+use core::f32::consts::{FRAC_1_PI, FRAC_PI_2, PI, TAU};
 use post::{SpecPx, SssPx};
 pub(crate) use probe::Probe;
 
@@ -234,6 +235,17 @@ impl Default for EeveeSettings {
 
 pub use probe::STUDIO_WORLDS;
 
+/// Precomputed outline & inverse-length factors for an area light (constant per scene).
+#[derive(Clone, Copy, Debug)]
+struct AreaPrecomp {
+    poly: [Vec3; 16],
+    count: usize,
+    size_scale: f32,
+    inv_u2: f32,
+    inv_v2: f32,
+    max_uv: f32,
+}
+
 /// A light as the rasterizer lights with it.
 #[derive(Clone, Debug)]
 struct RLight {
@@ -243,6 +255,8 @@ struct RLight {
     size: f32,
     /// Contact shadow distance and thickness.
     contact: Option<(f32, f32)>,
+    /// Precomputed area-light geometry (None for non-area lights).
+    area: Option<AreaPrecomp>,
 }
 
 /// How a material's surfaces go through the passes.
@@ -371,7 +385,25 @@ impl EeveeScene {
                 };
                 let contact = li.filter(|li| li.contact_shadow && li.contact_shadow_distance > 0.0).map(|li| (li.contact_shadow_distance, li.contact_shadow_thickness.max(1e-4)));
                 if matches!(l, LightShape::Point { .. } | LightShape::Sun { .. } | LightShape::Area { .. }) {
-                    lights.push(RLight { shape: l.clone(), shadow: info.is_none_or(|i| i.cast_shadow), size, contact });
+                    let area = match l {
+                        LightShape::Area { center, u, v, ellipse, .. } => {
+                            let mut poly = [Vec3::ZERO; 16];
+                            let count = area::outline(*center, *u, *v, *ellipse, &mut poly);
+                            let ul = u.length().max(1e-8);
+                            let vl = v.length().max(1e-8);
+                            let max_uv = ul.max(vl);
+                            Some(AreaPrecomp {
+                                poly,
+                                count,
+                                size_scale: max_uv * 40.0,
+                                inv_u2: 1.0 / (ul * ul),
+                                inv_v2: 1.0 / (vl * vl),
+                                max_uv,
+                            })
+                        }
+                        _ => None,
+                    };
+                    lights.push(RLight { shape: l.clone(), shadow: info.is_none_or(|i| i.cast_shadow), size, contact, area });
                 }
             }
         }
@@ -507,8 +539,8 @@ fn radical_inverse2(i: u32) -> f32 {
 #[derive(Clone, Debug)]
 enum LightShadow {
     None,
-    /// Cascades: (far view depth, map).
-    Sun(Vec<(f32, ShadowMap)>),
+    /// Cascades: (far view depth, precomputed soft-shadow PCF radius, map).
+    Sun(Vec<(f32, f32, ShadowMap)>),
     Spot(ShadowMap),
     Cube(Box<[ShadowMap; 6]>),
 }
@@ -520,6 +552,9 @@ struct Scratch {
     tbins: Bins<u32>,
     vbins: Bins<u32>,
     shadow_bins: Bins<u32>,
+    shadow_bins_plain: Bins<()>,
+    visible: Vec<(usize, usize)>,
+    shadow_prefix: Vec<(usize, usize)>,
     depth: Vec<f32>,
     ids: Vec<u32>,
     normals: Vec<Vec3>,
@@ -644,12 +679,18 @@ impl Eevee {
         }
         self.render_sample(&view, s);
         if self.accum.len() != layout.len() {
-            self.accum = vec![[0.0; 4]; layout.len()];
+            self.accum.resize(layout.len(), [0.0; 4]);
+            self.accum.fill([0.0; 4]);
             self.weight = 0.0;
         }
-        for (a, c) in self.accum.iter_mut().zip(&self.scratch.color) {
-            for k in 0..4 {
-                a[k] += c[k] * wgt;
+        if self.weight == 0.0 && wgt == 1.0 {
+            self.accum.copy_from_slice(&self.scratch.color);
+        } else {
+            for (a, c) in self.accum.iter_mut().zip(&self.scratch.color) {
+                a[0] += c[0] * wgt;
+                a[1] += c[1] * wgt;
+                a[2] += c[2] * wgt;
+                a[3] += c[3] * wgt;
             }
         }
         self.weight += wgt;
@@ -663,11 +704,24 @@ impl Eevee {
         let (w, h) = (cam.width as usize, cam.height as usize);
         let layout = Layout::new(w, h);
         let inv = if self.weight > 0.0 { 1.0 / self.weight } else { 0.0 };
-        let mut pixels = Vec::with_capacity(w * h);
-        for y in 0..h {
-            for x in 0..w {
-                let a = self.accum.get(layout.index(x, y)).copied().unwrap_or([0.0; 4]);
-                pixels.push([a[0] * inv, a[1] * inv, a[2] * inv, a[3] * inv]);
+        let mut pixels = vec![[0.0f32; 4]; w * h];
+        if self.accum.len() >= layout.len() && w > 0 && h > 0 {
+            for ty in 0..layout.ty {
+                let y0 = ty * TILE;
+                let y1 = (y0 + TILE).min(h);
+                for tx in 0..layout.tx {
+                    let x0 = tx * TILE;
+                    let x1 = (x0 + TILE).min(w);
+                    let tile = &self.accum[(ty * layout.tx + tx) * TILE_PX..][..TILE_PX];
+                    let span = x1 - x0;
+                    for y in y0..y1 {
+                        let src = &tile[(y - y0) * TILE..][..span];
+                        let dst = &mut pixels[y * w + x0..][..span];
+                        for (d, a) in dst.iter_mut().zip(src) {
+                            *d = [a[0] * inv, a[1] * inv, a[2] * inv, a[3] * inv];
+                        }
+                    }
+                }
             }
         }
         Image { name: "Render".into(), width: w as u32, height: h as u32, pixels }
@@ -691,7 +745,7 @@ impl Eevee {
             self.cascade_view = None;
         }
         // Triangles that cast for a light camera: (corners, hashed).
-        let tri = |c: &RasterCamera, i: usize| {
+        let tri_masked = |c: &RasterCamera, i: usize| {
             let g = &sc.tris[i];
             let f = sc.flags(i);
             if f.shadow == 0 {
@@ -706,15 +760,62 @@ impl Eevee {
             }
             Some(([g.v0, g.v0 + g.e1, g.v0 + g.e2], f.shadow == 2))
         };
-        let keep = |c: &RasterCamera, src: u32, b: [f32; 3], x: usize, y: usize| {
+        let tri_plain = |c: &RasterCamera, i: usize| {
+            let g = &sc.tris[i];
+            let f = sc.flags(i);
+            if f.shadow == 0 {
+                return None;
+            }
+            if f.cull_shadow {
+                let ng = g.e1.cross(g.e2);
+                let to_light = if c.ortho { c.back } else { c.eye - g.v0 };
+                if ng.dot(to_light) < 0.0 {
+                    return None;
+                }
+            }
+            Some([g.v0, g.v0 + g.e1, g.v0 + g.e2])
+        };
+        let keep = |c: &RasterCamera, src: usize, b: [f32; 3], x: usize, y: usize| {
             let dir = if c.ortho { -c.back } else { c.view_dir(x, y) };
             let dir = c.right * dir.x + c.up * dir.y + c.back * dir.z;
-            let seed = hash2(x as u32, y as u32, sample.wrapping_mul(0x9e37_79b9) ^ sc.shade[src as usize].object);
-            sc.opacity(src as usize, b, dir, seed) > unit(seed)
+            let seed = hash2(x as u32, y as u32, sample.wrapping_mul(0x9e37_79b9) ^ sc.shade[src].object);
+            sc.opacity(src, b, dir, seed) > unit(seed)
         };
-        let render = |c: RasterCamera, bins: &mut Bins<u32>| ShadowMap::render_masked(c, threads, sc.tris.len(), bins, |i| tri(&c, i), |src, b, x, y| keep(&c, src, b, x, y));
+        let render = |c: RasterCamera, scr: &mut Scratch| {
+            // Cull objects outside the shadow camera's frustum before transforming triangles.
+            scr.shadow_prefix.clear();
+            let mut total = 0usize;
+            for &(a, b, bb) in &sc.objects {
+                if b > a && c.sees_box(bb.min, bb.max) {
+                    total += b - a;
+                    scr.shadow_prefix.push((total, a));
+                }
+            }
+            let prefix = &scr.shadow_prefix[..];
+            let direct = prefix.len() == 1 && prefix[0].1 == 0;
+            let map_idx = |idx: usize| -> usize {
+                if direct {
+                    return idx;
+                }
+                let r = prefix.partition_point(|&(end, _)| end <= idx);
+                let prev = if r == 0 { 0 } else { prefix[r - 1].0 };
+                prefix[r].1 + (idx - prev)
+            };
+            if !sc.any_hashed_shadow {
+                ShadowMap::render(c, threads, total, &mut scr.shadow_bins_plain, |idx| tri_plain(&c, map_idx(idx)))
+            } else {
+                ShadowMap::render_masked(
+                    c,
+                    threads,
+                    total,
+                    &mut scr.shadow_bins,
+                    |idx| tri_masked(&c, map_idx(idx)),
+                    |src, b, x, y| keep(&c, map_idx(src as usize), b, x, y),
+                )
+            }
+        };
         if !self.static_shadows || self.shadows.len() != sc.lights.len() {
-            let bins = &mut self.scratch.shadow_bins;
+            let scr = &mut self.scratch;
             self.shadows = sc
                 .lights
                 .iter()
@@ -725,11 +826,11 @@ impl Eevee {
                     match &l.shape {
                         LightShape::Point { pos, spot: Some((axis, cos_half, _)), .. } if *cos_half > 0.5 => {
                             let fov = 2.0 * cos_half.clamp(-1.0, 1.0).acos() + 0.1;
-                            LightShadow::Spot(render(persp_camera(*pos, *axis, fov.min(3.0), res, sc.bounds), bins))
+                            LightShadow::Spot(render(persp_camera(*pos, *axis, fov.min(3.0), res, sc.bounds), scr))
                         }
                         LightShape::Point { pos, .. } | LightShape::Area { center: pos, .. } => {
                             let faces = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
-                            let maps: [ShadowMap; 6] = core::array::from_fn(|k| render(persp_camera(*pos, faces[k], PI * 0.5, res / 2, sc.bounds), bins));
+                            let maps: [ShadowMap; 6] = core::array::from_fn(|k| render(persp_camera(*pos, faces[k], PI * 0.5, res / 2, sc.bounds), scr));
                             LightShadow::Cube(Box::new(maps))
                         }
                         _ => LightShadow::None,
@@ -744,7 +845,13 @@ impl Eevee {
             for (k, l) in sc.lights.iter().enumerate() {
                 if let (LightShape::Sun { to_light, .. }, true) = (&l.shape, l.shadow) {
                     let cascades = sun_cascades(cam, *to_light, sc.bounds, st.shadow_cascades.clamp(1, 4) as usize, res);
-                    let maps = cascades.into_iter().map(|(far, c)| (far, render(c, &mut self.scratch.shadow_bins))).collect();
+                    let maps = cascades
+                        .into_iter()
+                        .map(|(far, c)| {
+                            let soft_r = (1.5 + l.size * 0.25 * c.scale).min(12.0);
+                            (far, soft_r, render(c, &mut self.scratch))
+                        })
+                        .collect();
                     self.shadows[k] = LightShadow::Sun(maps);
                 }
             }
@@ -766,9 +873,15 @@ impl Eevee {
         let scr = &mut self.scratch;
 
         // 1. Visibility of the opaque (and dithered) triangles.
-        let visible: Vec<(usize, usize)> = sc.objects.iter().filter(|o| o.1 > o.0 && cam.sees_box(o.2.min, o.2.max)).map(|o| (o.0, o.1)).collect();
+        scr.visible.clear();
+        for o in &sc.objects {
+            if o.1 > o.0 && cam.sees_box(o.2.min, o.2.max) {
+                scr.visible.push((o.0, o.1));
+            }
+        }
+        let visible = &scr.visible[..];
         let total: usize = visible.iter().map(|r| r.1 - r.0).sum();
-        let parts = split_ranges(&visible, (threads * 2).min(total.div_ceil(2048)).clamp(1, 250));
+        let parts = split_ranges(visible, (threads * 2).min(total.div_ceil(2048)).clamp(1, 250));
         scr.bins.begin(layout, parts.len());
         scr.bins.setup(threads, |k, piece| {
             for &(a, b) in &parts[k] {
@@ -797,66 +910,93 @@ impl Eevee {
                 id.fill(NO_ID);
                 let rect = layout.tile_rect(t);
                 bins.for_tile(t, |tid, tri, &src| {
-                    let dithered = sc.flags(src as usize).dithered;
-                    raster_tile(tri, rect, |k, x, y| {
-                        let z = tri.z.at(x, y);
-                        if z > d[k] {
-                            if dithered {
-                                let seed = hash2(x as u32, y as u32, sample.wrapping_mul(0x9e37_79b9) ^ sc.shade[src as usize].object);
+                    if !sc.flags(src as usize).dithered {
+                        raster_tile_visibility(tri, rect, tid, d, id);
+                    } else {
+                        let obj_seed = sample.wrapping_mul(0x9e37_79b9) ^ sc.shade[src as usize].object;
+                        raster_tile(tri, rect, |k, x, y| {
+                            let z = tri.z.at(x, y);
+                            if z > d[k] {
+                                let seed = hash2(x as u32, y as u32, obj_seed);
                                 let dir = cam.view_dir(x, y);
                                 if sc.opacity(src as usize, tri.bary(x, y), cam.right * dir.x + cam.up * dir.y + cam.back * dir.z, seed) <= unit(seed) {
                                     return;
                                 }
+                                d[k] = z;
+                                id[k] = tid;
                             }
-                            d[k] = z;
-                            id[k] = tid;
-                        }
-                    });
+                        });
+                    }
                 });
             });
         }
 
         // 2. Normals (view space, facing the viewer) and ambient occlusion.
-        scr.normals.resize(layout.len(), Vec3::ZERO);
-        {
-            let (bins, ids) = (&scr.bins, &scr.ids);
+        let use_ao = st.ao && st.ao_distance > 0.0;
+        let inv_scale = 1.0 / cam.scale;
+        if use_ao || st.ssr {
+            scr.normals.resize(layout.len(), Vec3::ZERO);
+            let (bins, ids, depth) = (&scr.bins, &scr.ids, &scr.depth);
             parallel_for_each(scr.normals.chunks_mut(TILE_PX).enumerate(), threads, |(t, nrm)| {
                 let (x0, y0, x1, y1) = layout.tile_rect(t);
+                let tile_ids = &ids[t * TILE_PX..(t + 1) * TILE_PX];
+                let tile_depth = &depth[t * TILE_PX..(t + 1) * TILE_PX];
+                let mut cached_id = NO_ID;
+                let mut cached_tri = None;
+                let mut cached_src = 0usize;
+                let mut cached_ng_view = Vec3::ZERO;
                 for y in y0..y1 {
+                    let row_off = (y - y0) * TILE;
+                    let py = (cam.cy - (y as f32 + 0.5)) * inv_scale;
                     for x in x0..x1 {
-                        let k = (y % TILE) * TILE + x % TILE;
-                        let id = ids[t * TILE_PX + k];
-                        nrm[k] = if id == NO_ID {
-                            Vec3::ZERO
-                        } else {
+                        let k = row_off + (x - x0);
+                        let id = tile_ids[k];
+                        if id == NO_ID {
+                            nrm[k] = Vec3::ZERO;
+                            continue;
+                        }
+                        if id != cached_id {
                             let (tri, &src) = bins.get(id);
-                            let b = tri.bary(x, y);
-                            let s = &sc.shade[src as usize];
-                            let g = &sc.tris[src as usize];
-                            let n = (s.n[0] * b[0] + s.n[1] * b[1] + s.n[2] * b[2]).normalize();
-                            let ng = g.e1.cross(g.e2);
-                            let d = cam.to_world(cam.unproject(x, y, tri.z.at(x, y))) - cam.eye;
-                            let n = if ng.dot(d) > 0.0 { -n } else { n };
-                            cam.rotate(n)
+                            cached_id = id;
+                            cached_tri = Some(tri);
+                            cached_src = src as usize;
+                            let g = &sc.tris[cached_src];
+                            cached_ng_view = cam.rotate(g.e1.cross(g.e2));
+                        }
+                        let tri = cached_tri.unwrap();
+                        let b = tri.bary(x, y);
+                        let s = &sc.shade[cached_src];
+                        let n = (s.n[0] * b[0] + s.n[1] * b[1] + s.n[2] * b[2]).normalize();
+                        let px = (x as f32 + 0.5 - cam.cx) * inv_scale;
+                        // ng.dot(to_world(pv) - eye) == cam.rotate(ng).dot(pv), and in
+                        // perspective key > 0 scales pv positively without changing its sign.
+                        let dot_view = if cam.ortho {
+                            cached_ng_view.x * px + cached_ng_view.y * py + cached_ng_view.z * tile_depth[k]
+                        } else {
+                            cached_ng_view.x * px + cached_ng_view.y * py - cached_ng_view.z
                         };
+                        let n = if dot_view > 0.0 { -n } else { n };
+                        nrm[k] = cam.rotate(n);
                     }
                 }
             });
         }
-        scr.ao.resize(layout.len(), 1.0);
-        if st.ao && st.ao_distance > 0.0 {
+        if use_ao {
+            scr.ao.resize(layout.len(), 1.0);
             let (depth, normals) = (&scr.depth, &scr.normals);
+            let r2 = st.ao_distance * st.ao_distance;
+            let inv_r2 = 1.0 / r2;
             parallel_for_each(scr.ao.chunks_mut(TILE_PX).enumerate(), threads, |(t, ao)| {
                 let (x0, y0, x1, y1) = layout.tile_rect(t);
+                let base_i = t * TILE_PX;
                 for y in y0..y1 {
+                    let row_off = (y - y0) * TILE;
                     for x in x0..x1 {
-                        let k = (y % TILE) * TILE + x % TILE;
-                        ao[k] = gtao(depth, normals, &layout, cam, x, y, st.ao_distance, hash2(x as u32, y as u32, sample));
+                        let k = row_off + (x - x0);
+                        ao[k] = gtao(depth, normals, &layout, cam, inv_scale, x, y, base_i + k, st.ao_distance, r2, inv_r2, hash2(x as u32, y as u32, sample));
                     }
                 }
             });
-        } else {
-            scr.ao.fill(1.0);
         }
 
         // 3. Deferred shading (and the background).
@@ -871,18 +1011,46 @@ impl Eevee {
         if want_sss {
             scr.sss.resize(layout.len(), SssPx::default());
         }
+        let cam_orthonormal = cam.right.dot(cam.up).abs() < 1e-5
+            && cam.right.dot(cam.back).abs() < 1e-5
+            && cam.up.dot(cam.back).abs() < 1e-5;
+        let const_bg = if st.film_transparent {
+            Some([0.0; 4])
+        } else if !sc.lookdev && sc.background.is_none() {
+            let c = sc.prep.env.eval_ray(Vec3::Z, RayState::camera());
+            Some([c.x, c.y, c.z, 1.0])
+        } else {
+            None
+        };
         {
-            let fr = Frame { sc, cam, st: &st, shadows: &self.shadows, sample, depth: &scr.depth, layout, spec: want_spec, sss: want_sss, opaque: None };
+            let fr = Frame { sc, cam, inv_scale, cam_orthonormal, st: &st, shadows: &self.shadows, sample, depth: &scr.depth, layout, spec: want_spec, sss: want_sss, opaque: None };
             let (bins, ids, depth, ao) = (&scr.bins, &scr.ids, &scr.depth, &scr.ao);
             let mut spec_it = scr.spec.chunks_mut(TILE_PX);
             let mut sss_it = scr.sss.chunks_mut(TILE_PX);
             let items = scr.color.chunks_mut(TILE_PX).enumerate().map(move |(t, c)| (t, c, spec_it.next(), sss_it.next()));
             parallel_for_each(items, threads, |(t, col, mut spec, mut sss)| {
                 let (x0, y0, x1, y1) = layout.tile_rect(t);
+                let tile_ids = &ids[t * TILE_PX..(t + 1) * TILE_PX];
+                let tile_depth = &depth[t * TILE_PX..(t + 1) * TILE_PX];
+                let tile_ao = if use_ao { &ao[t * TILE_PX..(t + 1) * TILE_PX] } else { &[] };
+                // Fast path for empty background tiles with a constant background colour.
+                if let Some(bg) = const_bg {
+                    if tile_ids.iter().all(|&id| id == NO_ID) {
+                        col.fill(bg);
+                        if let Some(s) = spec.as_deref_mut() {
+                            s.fill(SpecPx::default());
+                        }
+                        if let Some(s) = sss.as_deref_mut() {
+                            s.fill(SssPx::default());
+                        }
+                        return;
+                    }
+                }
                 for y in y0..y1 {
+                    let row_off = (y - y0) * TILE;
                     for x in x0..x1 {
-                        let k = (y % TILE) * TILE + x % TILE;
-                        let id = ids[t * TILE_PX + k];
+                        let k = row_off + (x - x0);
+                        let id = tile_ids[k];
                         col[k] = if id == NO_ID {
                             if let Some(s) = spec.as_deref_mut() {
                                 s[k] = SpecPx::default();
@@ -890,11 +1058,16 @@ impl Eevee {
                             if let Some(s) = sss.as_deref_mut() {
                                 s[k] = SssPx::default();
                             }
-                            fr.background(cam.view_dir(x, y))
+                            if let Some(bg) = const_bg {
+                                bg
+                            } else {
+                                fr.background(cam.view_dir(x, y))
+                            }
                         } else {
                             let (tri, &src) = bins.get(id);
-                            let key = depth[t * TILE_PX + k];
-                            let s = fr.shade(src as usize, tri.bary(x, y), x, y, key, ao[t * TILE_PX + k], false);
+                            let key = tile_depth[k];
+                            let ao_v = if use_ao { tile_ao[k] } else { 1.0 };
+                            let s = fr.shade(src as usize, tri.bary(x, y), x, y, key, ao_v, false);
                             if let Some(sp) = spec.as_deref_mut() {
                                 sp[k] = s.spec;
                             }
@@ -920,27 +1093,32 @@ impl Eevee {
 
         // 5. Volumes: objects, then the world.
         if st.volumetrics && !sc.lookdev && !sc.volumes.is_empty() {
-            let fr = Frame { sc, cam, st: &st, shadows: &self.shadows, sample, depth: &scr.depth, layout, spec: false, sss: false, opaque: None };
+            let fr = Frame { sc, cam, inv_scale, cam_orthonormal, st: &st, shadows: &self.shadows, sample, depth: &scr.depth, layout, spec: false, sss: false, opaque: None };
             fr.object_volumes(&mut scr.color, &mut scr.vbins, threads);
         }
-        if st.volumetrics && !sc.lookdev && sc.prep.world_volume.is_some() {
-            let fr = Frame { sc, cam, st: &st, shadows: &self.shadows, sample, depth: &scr.depth, layout, spec: false, sss: false, opaque: None };
-            let (ids, depth) = (&scr.ids, &scr.depth);
-            parallel_for_each(scr.color.chunks_mut(TILE_PX).enumerate(), threads, |(t, col)| {
-                let (x0, y0, x1, y1) = layout.tile_rect(t);
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        let k = (y % TILE) * TILE + x % TILE;
-                        let i = t * TILE_PX + k;
-                        fr.fog(&mut col[k], x, y, if ids[i] == NO_ID { None } else { Some(depth[i]) });
+        if st.volumetrics && !sc.lookdev {
+            if let Some(vol) = sc.prep.world_volume {
+                let fr = Frame { sc, cam, inv_scale, cam_orthonormal, st: &st, shadows: &self.shadows, sample, depth: &scr.depth, layout, spec: false, sss: false, opaque: None };
+                let fog_ctx = FogPrecomp::new(&fr, vol);
+                let (ids, depth) = (&scr.ids, &scr.depth);
+                parallel_for_each(scr.color.chunks_mut(TILE_PX).enumerate(), threads, |(t, col)| {
+                    let (x0, y0, x1, y1) = layout.tile_rect(t);
+                    let tile_ids = &ids[t * TILE_PX..(t + 1) * TILE_PX];
+                    let tile_depth = &depth[t * TILE_PX..(t + 1) * TILE_PX];
+                    for y in y0..y1 {
+                        let row_off = (y - y0) * TILE;
+                        for x in x0..x1 {
+                            let k = row_off + (x - x0);
+                            fog_ctx.apply(&mut col[k], cam, inv_scale, st.film_transparent, x, y, if tile_ids[k] == NO_ID { None } else { Some(tile_depth[k]) });
+                        }
                     }
-                }
-            });
+                });
+            }
         }
 
         // 6. Blended transparency, back to front.
         scr.transparent_order.clear();
-        for &(a, b) in &visible {
+        for &(a, b) in &scr.visible {
             for i in a..b {
                 if sc.flags(i).blended {
                     let g = &sc.tris[i];
@@ -974,7 +1152,7 @@ impl Eevee {
             if refracting {
                 scr.lit.clone_from(&scr.color);
             }
-            let fr = Frame { sc, cam, st: &st, shadows: &self.shadows, sample, depth: &scr.depth, layout, spec: false, sss: false, opaque: refracting.then_some(&scr.lit[..]) };
+            let fr = Frame { sc, cam, inv_scale, cam_orthonormal, st: &st, shadows: &self.shadows, sample, depth: &scr.depth, layout, spec: false, sss: false, opaque: refracting.then_some(&scr.lit[..]) };
             let (tbins, depth) = (&scr.tbins, &scr.depth);
             parallel_for_each(scr.color.chunks_mut(TILE_PX).enumerate(), threads, |(t, col)| {
                 let rect = layout.tile_rect(t);
@@ -987,10 +1165,10 @@ impl Eevee {
                         }
                         let s = fr.shade(src as usize, tri.bary(x, y), x, y, z, 1.0, true);
                         let c = &mut col[k];
-                        for (ch, (v, tr)) in [(s.color.x, s.transmit.x), (s.color.y, s.transmit.y), (s.color.z, s.transmit.z)].into_iter().enumerate() {
-                            c[ch] = c[ch] * tr + v;
-                        }
-                        let ta = (s.transmit.x + s.transmit.y + s.transmit.z) / 3.0;
+                        c[0] = c[0] * s.transmit.x + s.color.x;
+                        c[1] = c[1] * s.transmit.y + s.color.y;
+                        c[2] = c[2] * s.transmit.z + s.color.z;
+                        let ta = (s.transmit.x + s.transmit.y + s.transmit.z) * (1.0 / 3.0);
                         c[3] = c[3] * ta + s.alpha;
                     });
                 });
@@ -1034,6 +1212,8 @@ struct Shaded {
 struct Frame<'a> {
     sc: &'a EeveeScene,
     cam: &'a RasterCamera,
+    inv_scale: f32,
+    cam_orthonormal: bool,
     st: &'a EeveeSettings,
     shadows: &'a [LightShadow],
     sample: u32,
@@ -1045,6 +1225,499 @@ struct Frame<'a> {
     sss: bool,
     /// The opaque image (screen-space refraction).
     opaque: Option<&'a [[f32; 4]]>,
+}
+
+/// Frame-hoisted parameters for the homogeneous world fog pass.
+struct FogPrecomp {
+    sigma_t: Vec3,
+    sigma_s: Vec3,
+    emission: Vec3,
+    anisotropy: f32,
+    inv_sigma_t: Vec3,
+    ambient: Vec3,
+    bg_tr: Vec3,
+    suns: Vec<(Vec3, Vec3)>,
+    /// Precomputed `(sigma_s * li + emission) * inv_sigma_t` when `li` is constant across the frame.
+    const_scatter: Option<Vec3>,
+}
+
+impl FogPrecomp {
+    fn new(fr: &Frame<'_>, vol: VolumeCoeffs) -> FogPrecomp {
+        let sigma_t = vol.sigma_a + vol.sigma_s;
+        let safe = |s: f32| if s > 1e-8 { 1.0 / s } else { 0.0 };
+        let inv_sigma_t = Vec3::new(safe(sigma_t.x), safe(sigma_t.y), safe(sigma_t.z));
+        let ambient = fr.ambient();
+        let bg_dist = fr.st.volumetric_end.max(0.0);
+        let bg_tr = Vec3::new((-sigma_t.x * bg_dist).exp(), (-sigma_t.y * bg_dist).exp(), (-sigma_t.z * bg_dist).exp());
+        let mut suns = Vec::new();
+        for l in &fr.sc.lights {
+            if let LightShape::Sun { to_light, irradiance, .. } = &l.shape {
+                suns.push((*to_light, *irradiance));
+            }
+        }
+        let const_scatter = if suns.is_empty() || vol.anisotropy == 0.0 || fr.cam.ortho {
+            let mut li = ambient;
+            let dir = -fr.cam.back;
+            for &(to_light, irr) in &suns {
+                li += irr * hg(vol.anisotropy, dir.dot(to_light));
+            }
+            Some((vol.sigma_s.mul_elem(li) + vol.emission).mul_elem(inv_sigma_t))
+        } else {
+            None
+        };
+        FogPrecomp { sigma_t, sigma_s: vol.sigma_s, emission: vol.emission, anisotropy: vol.anisotropy, inv_sigma_t, ambient, bg_tr, suns, const_scatter }
+    }
+
+    #[inline]
+    fn apply(&self, c: &mut [f32; 4], cam: &RasterCamera, inv_scale: f32, film_transparent: bool, x: usize, y: usize, key: Option<f32>) {
+        let (tr, scatter_base) = match (key, self.const_scatter) {
+            (None, Some(sb)) => (self.bg_tr, sb),
+            (Some(k), Some(sb)) => {
+                let dist = cam.unproject_fast(x, y, k, inv_scale).length();
+                let tr = Vec3::new((-self.sigma_t.x * dist).exp(), (-self.sigma_t.y * dist).exp(), (-self.sigma_t.z * dist).exp());
+                (tr, sb)
+            }
+            (key, None) => {
+                let pv = cam.unproject_fast(x, y, key.unwrap_or(1.0), inv_scale);
+                let tr = match key {
+                    Some(_) => {
+                        let dist = pv.length();
+                        Vec3::new((-self.sigma_t.x * dist).exp(), (-self.sigma_t.y * dist).exp(), (-self.sigma_t.z * dist).exp())
+                    }
+                    None => self.bg_tr,
+                };
+                let wv = cam.right * pv.x + cam.up * pv.y + cam.back * pv.z;
+                let dir = wv.normalize();
+                let mut li = self.ambient;
+                for &(to_light, irr) in &self.suns {
+                    li += irr * hg(self.anisotropy, dir.dot(to_light));
+                }
+                let sb = (self.sigma_s.mul_elem(li) + self.emission).mul_elem(self.inv_sigma_t);
+                (tr, sb)
+            }
+        };
+        let scatter = scatter_base.mul_elem(Vec3::ONE - tr);
+        let alpha = if film_transparent { 1.0 } else { c[3].max(1.0) };
+        c[0] = c[0] * tr.x + scatter.x * alpha;
+        c[1] = c[1] * tr.y + scatter.y * alpha;
+        c[2] = c[2] * tr.z + scatter.z * alpha;
+    }
+}
+
+/// Below this alpha a glass lobe is a singular (delta) interface.
+const SINGULAR_ALPHA: f32 = 2e-3;
+
+#[inline(always)]
+fn lobe_frame(n: Vec3, tangent: Option<Vec3>) -> (Vec3, Vec3, Vec3) {
+    if let Some(t) = tangent {
+        let t = t - n * n.dot(t);
+        if t.length_squared() > 1e-12 {
+            let t = t.normalize();
+            return (t, n.cross(t), n);
+        }
+    }
+    let (t, b) = onb(n);
+    (t, b, n)
+}
+
+#[inline(always)]
+fn lambda_aniso(w: Vec3, ax: f32, ay: f32) -> f32 {
+    let z2 = w.z * w.z;
+    if z2 <= 0.0 {
+        return f32::INFINITY;
+    }
+    let wx = ax * w.x;
+    let wy = ay * w.y;
+    0.5 * ((1.0 + (wx * wx + wy * wy) / z2).sqrt() - 1.0)
+}
+
+#[inline(always)]
+fn schlick_f82(cos: f32, f0: Vec3, b: Vec3) -> Vec3 {
+    let m = (1.0 - cos).clamp(0.0, 1.0);
+    let m2 = m * m;
+    let m5 = m2 * m2 * m;
+    let fs = f0 + (Vec3::ONE - f0) * m5;
+    let v = fs - b * (cos * m5 * m);
+    Vec3::new(v.x.clamp(0.0, 1.0), v.y.clamp(0.0, 1.0), v.z.clamp(0.0, 1.0))
+}
+
+#[inline(always)]
+fn ior_from_f0(f0: f32) -> f32 {
+    let s = f0.clamp(0.0, 0.99).sqrt();
+    (1.0 + s) / (1.0 - s)
+}
+
+#[inline(always)]
+fn reflection_fresnel(fresnel: Fresnel, film: Option<ThinFilm>, cos: f32) -> Vec3 {
+    match (fresnel, film) {
+        (Fresnel::Constant, _) => Vec3::ONE,
+        (Fresnel::Dielectric { eta, tint }, None) => tint * fresnel_dielectric(cos, eta),
+        (Fresnel::Dielectric { eta, tint }, Some(f)) => tint.mul_elem(thin_film_rgb(cos, &f, Vec3::splat(eta))),
+        (Fresnel::Conductor { f0, b }, None) => schlick_f82(cos, f0, b),
+        (Fresnel::Conductor { f0, b }, Some(f)) => {
+            let sub = Vec3::new(ior_from_f0(f0.x), ior_from_f0(f0.y), ior_from_f0(f0.z));
+            let base = schlick_f82(cos, f0, b);
+            let filmed = thin_film_rgb(cos, &f, sub);
+            let plain = Vec3::new(fresnel_dielectric(cos, sub.x), fresnel_dielectric(cos, sub.y), fresnel_dielectric(cos, sub.z));
+            let r = |a: f32, p: f32, q: f32| if p > 1e-4 { (a * q / p).clamp(0.0, 1.0) } else { q };
+            Vec3::new(r(base.x, plain.x, filmed.x), r(base.y, plain.y, filmed.y), r(base.z, plain.z, filmed.z))
+        }
+    }
+}
+
+/// Precomputed smooth lobe evaluated directly on the stack (zero per-pixel
+/// heap allocation, hoisted tangent frames and `lambda(wo)` across all lights,
+/// and no discarded PDF calculation).
+#[derive(Clone, Copy)]
+enum FastLobe {
+    Empty,
+    Lambert {
+        n: Vec3,
+        wa: Vec3,
+    },
+    OrenNayar {
+        n: Vec3,
+        weight: Vec3,
+        oz: f32,
+        a: f32,
+        b: f32,
+    },
+    Translucent {
+        n: Vec3,
+        w_pi: Vec3,
+    },
+    Reflection {
+        ft: Vec3,
+        fb: Vec3,
+        n: Vec3,
+        o: Vec3,
+        ax: f32,
+        ay: f32,
+        inv_ax: f32,
+        inv_ay: f32,
+        lambda_o: f32,
+        weight_scale: Vec3,
+        fresnel: Fresnel,
+        film: Option<ThinFilm>,
+    },
+    Glass {
+        ft: Vec3,
+        fb: Vec3,
+        n: Vec3,
+        o: Vec3,
+        alpha: f32,
+        inv_alpha: f32,
+        inv_pi_a2: f32,
+        lambda_o: f32,
+        eta: f32,
+        weight_r: Vec3,
+        weight_t: Vec3,
+        refract_only: bool,
+    },
+    Sheen {
+        n: Vec3,
+        weight: Vec3,
+        oz: f32,
+        coeff: f32,
+        half_inv_r: f32,
+    },
+    Toon {
+        n: Vec3,
+        axis: Vec3,
+        w_pdf: Vec3,
+        max_angle: f32,
+        smooth: f32,
+    },
+}
+
+struct FastBsdf {
+    inline: [FastLobe; 8],
+    len: usize,
+    fallback: Option<Box<ClosureBsdf>>,
+    ng: Vec3,
+    has_transmissive: bool,
+    has_non_lambert: bool,
+}
+
+impl FastBsdf {
+    #[inline]
+    fn new(lobes: &[Lobe], ng: Vec3, wo: Vec3) -> FastBsdf {
+        if lobes.len() > 8 {
+            return Self::new_fallback(lobes, ng, wo);
+        }
+        let mut inline = [FastLobe::Empty; 8];
+        let mut len = 0usize;
+        let mut has_transmissive = false;
+        let mut has_non_lambert = false;
+
+        let mut push = |fl: FastLobe| {
+            inline[len] = fl;
+            len += 1;
+        };
+
+        for l in lobes {
+            if l.weight.max_elem() <= 0.0 {
+                continue;
+            }
+            let n = l.n;
+            let oz = wo.dot(n);
+            if oz <= 0.0 {
+                continue;
+            }
+            match l.kind {
+                LobeKind::Diffuse { a, b } => {
+                    if b == 0.0 {
+                        push(FastLobe::Lambert { n, wa: l.weight * a });
+                    } else {
+                        push(FastLobe::OrenNayar { n, weight: l.weight, oz, a, b });
+                    }
+                }
+                LobeKind::Translucent => {
+                    has_transmissive = true;
+                    push(FastLobe::Translucent { n, w_pi: l.weight * FRAC_1_PI });
+                }
+                LobeKind::Reflection { t, ax, ay, fresnel, film, energy } => {
+                    has_non_lambert = true;
+                    let (ft, fb, n) = lobe_frame(n, Some(t));
+                    let o = Vec3::new(wo.dot(ft), wo.dot(fb), oz);
+                    let lambda_o = lambda_aniso(o, ax, ay);
+                    let inv_ax = 1.0 / ax;
+                    let inv_ay = 1.0 / ay;
+                    let scale = 1.0 / (4.0 * PI * ax * ay * oz);
+                    let weight_scale = l.weight.mul_elem(energy) * scale;
+                    push(FastLobe::Reflection { ft, fb, n, o, ax, ay, inv_ax, inv_ay, lambda_o, weight_scale, fresnel, film });
+                }
+                LobeKind::Glass { alpha, eta, tint_r, tint_t, refract_only } => {
+                    if alpha < SINGULAR_ALPHA {
+                        continue;
+                    }
+                    has_transmissive = true;
+                    has_non_lambert = true;
+                    let (ft, fb, n) = lobe_frame(n, None);
+                    let o = Vec3::new(wo.dot(ft), wo.dot(fb), oz);
+                    let lambda_o = lambda_aniso(o, alpha, alpha);
+                    let inv_alpha = 1.0 / alpha;
+                    let inv_pi_a2 = 1.0 / (PI * alpha * alpha);
+                    push(FastLobe::Glass {
+                        ft,
+                        fb,
+                        n,
+                        o,
+                        alpha,
+                        inv_alpha,
+                        inv_pi_a2,
+                        lambda_o,
+                        eta,
+                        weight_r: l.weight.mul_elem(tint_r),
+                        weight_t: l.weight.mul_elem(tint_t),
+                        refract_only,
+                    });
+                }
+                LobeKind::Sheen { r } => {
+                    has_non_lambert = true;
+                    let inv_r = 1.0 / r.max(1e-3);
+                    push(FastLobe::Sheen { n, weight: l.weight, oz, coeff: (2.0 + inv_r) / TAU, half_inv_r: 0.5 * inv_r });
+                }
+                LobeKind::Toon { max_angle, smooth, glossy } => {
+                    has_non_lambert = true;
+                    let sa = (max_angle + smooth).min(FRAC_PI_2);
+                    let pdf = 0.5 * FRAC_1_PI / (1.0 - sa.cos()).max(1e-6);
+                    let axis = if glossy { n * (2.0 * oz) - wo } else { n };
+                    push(FastLobe::Toon { n, axis, w_pdf: l.weight * pdf, max_angle, smooth });
+                }
+            }
+        }
+        FastBsdf { inline, len, fallback: None, ng, has_transmissive, has_non_lambert }
+    }
+
+    #[cold]
+    fn new_fallback(lobes: &[Lobe], ng: Vec3, wo: Vec3) -> FastBsdf {
+        let has_transmissive = lobes.iter().any(|l| matches!(l.kind, LobeKind::Translucent | LobeKind::Glass { .. }));
+        let has_non_lambert = lobes.iter().any(|l| !matches!(l.kind, LobeKind::Diffuse { .. } | LobeKind::Translucent));
+        let cb = ClosureBsdf::new(lobes.to_vec(), Vec3::ZERO, ng, wo);
+        FastBsdf { inline: [FastLobe::Empty; 8], len: 0, fallback: Some(Box::new(cb)), ng, has_transmissive, has_non_lambert }
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.len == 0 && self.fallback.is_none()
+    }
+
+    #[inline]
+    fn eval(&self, wo: Vec3, wi: Vec3) -> Vec3 {
+        if let Some(cb) = &self.fallback {
+            return cb.eval_split(wo, wi).0;
+        }
+        let above = wi.dot(self.ng) > 0.0;
+        if !above && !self.has_transmissive {
+            return Vec3::ZERO;
+        }
+        let mut f = Vec3::ZERO;
+        for l in &self.inline[..self.len] {
+            f += eval_fast_lobe(l, wo, wi, above, false);
+        }
+        f
+    }
+
+    #[inline]
+    fn eval_non_lambert(&self, wo: Vec3, wi: Vec3) -> Vec3 {
+        if let Some(cb) = &self.fallback {
+            return cb.eval_non_lambert(wo, wi);
+        }
+        let above = wi.dot(self.ng) > 0.0;
+        if !above && !self.has_transmissive {
+            return Vec3::ZERO;
+        }
+        let mut f = Vec3::ZERO;
+        for l in &self.inline[..self.len] {
+            f += eval_fast_lobe(l, wo, wi, above, true);
+        }
+        f
+    }
+}
+
+#[inline(always)]
+fn eval_fast_lobe(l: &FastLobe, wo: Vec3, wi: Vec3, above: bool, non_lambert_only: bool) -> Vec3 {
+    match *l {
+        FastLobe::Empty => Vec3::ZERO,
+        FastLobe::Lambert { n, wa } => {
+            if non_lambert_only || !above {
+                return Vec3::ZERO;
+            }
+            let iz = wi.dot(n);
+            if iz <= 0.0 {
+                return Vec3::ZERO;
+            }
+            wa * iz
+        }
+        FastLobe::OrenNayar { n, weight, oz, a, b } => {
+            if non_lambert_only || !above {
+                return Vec3::ZERO;
+            }
+            let iz = wi.dot(n);
+            if iz <= 0.0 {
+                return Vec3::ZERO;
+            }
+            let mut s = wi.dot(wo) - iz * oz;
+            if s > 0.0 {
+                s /= iz.max(oz) + f32::MIN_POSITIVE;
+            }
+            weight * (iz * (a + b * s))
+        }
+        FastLobe::Translucent { n, w_pi } => {
+            if non_lambert_only || above {
+                return Vec3::ZERO;
+            }
+            let iz = wi.dot(n);
+            if iz >= 0.0 {
+                return Vec3::ZERO;
+            }
+            w_pi * (-iz)
+        }
+        FastLobe::Reflection { ft, fb, n, o, ax, ay, inv_ax, inv_ay, lambda_o, weight_scale, fresnel, film } => {
+            if !above {
+                return Vec3::ZERO;
+            }
+            let iz = wi.dot(n);
+            if iz <= 0.0 {
+                return Vec3::ZERO;
+            }
+            let i = Vec3::new(wi.dot(ft), wi.dot(fb), iz);
+            let h = (o + i).normalize();
+            if h.z <= 0.0 {
+                return Vec3::ZERO;
+            }
+            let hx = h.x * inv_ax;
+            let hy = h.y * inv_ay;
+            let tt = hx * hx + hy * hy + h.z * h.z;
+            let d_norm = 1.0 / (tt * tt);
+            let g = 1.0 / (1.0 + lambda_o + lambda_aniso(i, ax, ay));
+            let fr = reflection_fresnel(fresnel, film, i.dot(h).max(0.0));
+            weight_scale.mul_elem(fr) * (d_norm * g)
+        }
+        FastLobe::Glass { ft, fb, n, o, alpha, inv_alpha, inv_pi_a2, lambda_o, eta, weight_r, weight_t, refract_only } => {
+            let iz = wi.dot(n);
+            if iz == 0.0 || (iz > 0.0) != above {
+                return Vec3::ZERO;
+            }
+            let reflect = iz > 0.0;
+            if reflect && refract_only {
+                return Vec3::ZERO;
+            }
+            let i = Vec3::new(wi.dot(ft), wi.dot(fb), iz);
+            let etap = if reflect { 1.0 } else { eta };
+            let mut h = i * etap + o;
+            if h.length_squared() == 0.0 {
+                return Vec3::ZERO;
+            }
+            h = h.normalize();
+            if h.z < 0.0 {
+                h = -h;
+            }
+            if h.dot(i) * iz < 0.0 || h.dot(o) * o.z < 0.0 {
+                return Vec3::ZERO;
+            }
+            if h.z <= 0.0 {
+                return Vec3::ZERO;
+            }
+            let fr = fresnel_dielectric(o.dot(h), eta);
+            let hx = h.x * inv_alpha;
+            let hy = h.y * inv_alpha;
+            let tt = hx * hx + hy * hy + h.z * h.z;
+            let d = inv_pi_a2 / (tt * tt);
+            let g = 1.0 / (1.0 + lambda_o + lambda_aniso(Vec3::new(i.x, i.y, iz.abs()), alpha, alpha));
+            if reflect {
+                weight_r * (d * g * fr / (4.0 * o.z))
+            } else {
+                let ih = i.dot(h);
+                let oh = o.dot(h);
+                let denom = ih + oh / etap;
+                let denom = denom * denom;
+                if !(denom > 1e-30) || !denom.is_finite() {
+                    return Vec3::ZERO;
+                }
+                let ft_val = d * (1.0 - fr) * g * (ih * oh).abs() / (denom * o.z);
+                let t = if refract_only { ft_val / (1.0 - fr).max(1e-6) } else { ft_val };
+                weight_t * t
+            }
+        }
+        FastLobe::Sheen { n, weight, oz, coeff, half_inv_r } => {
+            if !above {
+                return Vec3::ZERO;
+            }
+            let iz = wi.dot(n);
+            if iz <= 0.0 {
+                return Vec3::ZERO;
+            }
+            let h_len = (wo + wi).length();
+            let hz = if h_len > 0.0 { (oz + iz) / h_len } else { 0.0 };
+            let sin2 = (1.0 - hz * hz).max(0.0);
+            let d = coeff * sin2.powf(half_inv_r);
+            let v = 1.0 / (4.0 * (iz + oz - iz * oz));
+            weight * (d * v * iz)
+        }
+        FastLobe::Toon { n, axis, w_pdf, max_angle, smooth } => {
+            if !above {
+                return Vec3::ZERO;
+            }
+            if wi.dot(n) <= 0.0 {
+                return Vec3::ZERO;
+            }
+            let angle = axis.dot(wi).clamp(-1.0, 1.0).acos();
+            let is = if angle < max_angle {
+                1.0
+            } else if angle < max_angle + smooth && smooth != 0.0 {
+                1.0 - (angle - max_angle) / smooth
+            } else {
+                0.0
+            };
+            if is <= 0.0 {
+                Vec3::ZERO
+            } else {
+                w_pdf * is
+            }
+        }
+    }
 }
 
 impl Frame<'_> {
@@ -1077,36 +1750,6 @@ impl Frame<'_> {
         li * 0.5
     }
 
-    /// Homogeneous world volume between the eye and the surface (or the
-    /// volumetric end for the background).
-    fn fog(&self, c: &mut [f32; 4], x: usize, y: usize, key: Option<f32>) {
-        let Some(vol) = &self.sc.prep.world_volume else { return };
-        if self.sc.lookdev {
-            return;
-        }
-        let dist = match key {
-            Some(k) => self.cam.unproject(x, y, k).length(),
-            None => self.st.volumetric_end.max(0.0),
-        };
-        let sigma_t = vol.sigma_a + vol.sigma_s;
-        let tr = Vec3::new((-sigma_t.x * dist).exp(), (-sigma_t.y * dist).exp(), (-sigma_t.z * dist).exp());
-        let dir = self.cam.to_world(self.cam.unproject(x, y, key.unwrap_or(1.0))) - self.cam.eye;
-        let dir = if self.cam.ortho { -self.cam.back } else { dir.normalize() };
-        // In-scattered light: the probe's ambient plus sun lights (phase HG).
-        let mut li = self.ambient();
-        for l in &self.sc.lights {
-            if let LightShape::Sun { to_light, irradiance, .. } = &l.shape {
-                li += *irradiance * hg(vol.anisotropy, dir.dot(*to_light));
-            }
-        }
-        let safe = |s: f32| if s > 1e-8 { 1.0 / s } else { 0.0 };
-        let inv = Vec3::new(safe(sigma_t.x), safe(sigma_t.y), safe(sigma_t.z));
-        let scatter = (vol.sigma_s.mul_elem(li) + vol.emission).mul_elem(inv).mul_elem(Vec3::ONE - tr);
-        for k in 0..3 {
-            c[k] = c[k] * tr[k] + scatter[k] * if self.st.film_transparent { 1.0 } else { c[3].max(1.0) };
-        }
-    }
-
     /// Integrate the volume objects (farthest first) over the image: each
     /// pixel's ray between the object's front and back faces (or the
     /// opaque surface in between) is ray marched.
@@ -1115,6 +1758,7 @@ impl Frame<'_> {
         let mut order: Vec<&VolumeObject> = self.sc.volumes.iter().filter(|v| cam.sees_box(v.bounds.min, v.bounds.max)).collect();
         order.sort_by(|a, b| cam.to_view(a.bounds.center()).z.total_cmp(&cam.to_view(b.bounds.center()).z));
         let steps = self.st.volumetric_steps.clamp(1, 512) as usize;
+        let ambient = self.ambient();
         for v in order {
             let (a, b) = v.range;
             let parts = split_ranges(&[(a, b)], (threads * 2).min((b - a).div_ceil(2048)).clamp(1, 250));
@@ -1139,29 +1783,31 @@ impl Frame<'_> {
                 let mut exit = [f32::INFINITY; TILE_PX];
                 let mut any = false;
                 bins.for_tile(t, |_, tri, &src| {
+                    let is_back = src >> 31 != 0;
                     raster_tile(tri, rect, |k, x, y| {
                         let z = tri.z.at(x, y);
-                        if src >> 31 == 0 {
+                        if !is_back {
                             enter[k] = enter[k].max(z);
                         } else {
                             exit[k] = exit[k].min(z);
                             any = true;
                         }
-                        let _ = (x, y);
                     });
                 });
                 if !any {
                     return;
                 }
                 let (x0, y0, x1, y1) = rect;
+                let tile_depth = &self.depth[t * TILE_PX..(t + 1) * TILE_PX];
                 for y in y0..y1 {
+                    let row_off = (y - y0) * TILE;
                     for x in x0..x1 {
-                        let k = (y % TILE) * TILE + x % TILE;
+                        let k = row_off + (x - x0);
                         if exit[k] == f32::INFINITY {
                             continue;
                         }
-                        let opaque = self.depth[t * TILE_PX + k];
-                        let dist = |key: f32| if cam.ortho { -key } else { cam.unproject(x, y, key).length() };
+                        let opaque = tile_depth[k];
+                        let dist = |key: f32| if cam.ortho { -key } else { cam.unproject_fast(x, y, key, self.inv_scale).length() };
                         let t_in = if enter[k] == f32::NEG_INFINITY || enter[k] < exit[k] { 0.0 } else { dist(enter[k]) };
                         let mut t_out = dist(exit[k]);
                         if opaque != f32::NEG_INFINITY {
@@ -1171,7 +1817,7 @@ impl Frame<'_> {
                         if !(t_out > t_in) {
                             continue;
                         }
-                        self.march_volume(&mut col[k], &vol, x, y, t_in, t_out, steps);
+                        self.march_volume(&mut col[k], &vol, ambient, x, y, t_in, t_out, steps);
                     }
                 }
             });
@@ -1181,44 +1827,52 @@ impl Frame<'_> {
     /// Ray march a homogeneous medium along pixel (`x`, `y`) from `t0` to
     /// `t1` (distances from the eye; view depths in ortho) and composite it.
     #[allow(clippy::too_many_arguments)]
-    fn march_volume(&self, c: &mut [f32; 4], vol: &VolumeCoeffs, x: usize, y: usize, t0: f32, t1: f32, steps: usize) {
+    fn march_volume(&self, c: &mut [f32; 4], vol: &VolumeCoeffs, ambient: Vec3, x: usize, y: usize, t0: f32, t1: f32, steps: usize) {
         let cam = self.cam;
         let dir_v = cam.view_dir(x, y);
         let dir = cam.right * dir_v.x + cam.up * dir_v.y + cam.back * dir_v.z;
-        let origin = if cam.ortho { cam.to_world(Vec3::new(cam.unproject(x, y, 0.0).x, cam.unproject(x, y, 0.0).y, 0.0)) } else { cam.eye };
+        let origin = if cam.ortho {
+            let u = cam.unproject_fast(x, y, 0.0, self.inv_scale);
+            cam.to_world(Vec3::new(u.x, u.y, 0.0))
+        } else {
+            cam.eye
+        };
         let sigma_t = vol.sigma_a + vol.sigma_s;
         let ds = (t1 - t0) / steps as f32;
         let step_tr = Vec3::new((-sigma_t.x * ds).exp(), (-sigma_t.y * ds).exp(), (-sigma_t.z * ds).exp());
         let safe = |s: f32| if s > 1e-8 { 1.0 / s } else { ds };
         let inv = Vec3::new(safe(sigma_t.x), safe(sigma_t.y), safe(sigma_t.z));
-        let ambient = self.ambient();
+        let inv_one_minus_tr = inv.mul_elem(Vec3::ONE - step_tr);
         let h = hash2(x as u32, y as u32, self.sample.wrapping_mul(0x1b87_3593));
         let jit = unit(h);
         let rot = unit(h.wrapping_mul(0x85eb_ca6b)) * TAU;
         let mut tr = Vec3::ONE;
         let mut scatter = Vec3::ZERO;
+        let has_scatter = vol.sigma_s != Vec3::ZERO;
         for i in 0..steps {
             let t = t0 + (i as f32 + jit) * ds;
             let p = origin + dir * t;
             let mut li = ambient;
-            if vol.sigma_s != Vec3::ZERO {
+            if has_scatter {
                 for (k, l) in self.sc.lights.iter().enumerate() {
-                    let Some((wi, l_in, size)) = light_incidence(&l.shape, p) else { continue };
+                    let Some((wi, l_in, size)) = light_incidence(l, p) else { continue };
                     if l_in == Vec3::ZERO {
                         continue;
                     }
                     let vis = if self.st.volumetric_shadows { self.shadow(k, l, p, wi, rot, size) } else { 1.0 };
-                    li += l_in * (hg(vol.anisotropy, dir.dot(wi)) * vis);
+                    if vis > 0.0 {
+                        li += l_in * (hg(vol.anisotropy, dir.dot(wi)) * vis);
+                    }
                 }
             }
-            let s = (vol.sigma_s.mul_elem(li) + vol.emission).mul_elem(inv).mul_elem(Vec3::ONE - step_tr);
+            let s = (vol.sigma_s.mul_elem(li) + vol.emission).mul_elem(inv_one_minus_tr);
             scatter += tr.mul_elem(s);
             tr = tr.mul_elem(step_tr);
         }
-        for k in 0..3 {
-            c[k] = c[k] * tr[k] + finite(scatter[k]);
-        }
-        let ta = (tr.x + tr.y + tr.z) / 3.0;
+        c[0] = c[0] * tr.x + finite(scatter.x);
+        c[1] = c[1] * tr.y + finite(scatter.y);
+        c[2] = c[2] * tr.z + finite(scatter.z);
+        let ta = (tr.x + tr.y + tr.z) * (1.0 / 3.0);
         c[3] = c[3] * ta + (1.0 - ta);
     }
 
@@ -1230,9 +1884,16 @@ impl Frame<'_> {
         let g = &sc.tris[src];
         let sh = &sc.shade[src];
         let cam = self.cam;
-        let pv = cam.unproject(x, y, key);
-        let eye_dir = if cam.ortho { -cam.back } else { (cam.to_world(pv) - cam.eye).normalize() };
-        let dist = if cam.ortho { (cam.to_world(pv) - cam.eye).dot(-cam.back).abs() } else { pv.length() };
+        let pv = cam.unproject_fast(x, y, key, self.inv_scale);
+        let (eye_dir, dist) = if cam.ortho {
+            let wv = cam.right * pv.x + cam.up * pv.y + cam.back * pv.z;
+            (-cam.back, wv.dot(-cam.back).abs())
+        } else {
+            let dist = pv.length();
+            let wv = cam.right * pv.x + cam.up * pv.y + cam.back * pv.z;
+            let ed = if self.cam_orthonormal && dist > 0.0 { wv * (1.0 / dist) } else { wv.normalize() };
+            (ed, dist)
+        };
         let mats = &sc.prep.materials;
         let flags = sc.flags(src);
         let prog = mats.get(sh.material as usize).and_then(|m| m.program.as_ref()).or_else(|| mats.last().and_then(|m| m.program.as_ref()));
@@ -1253,39 +1914,45 @@ impl Frame<'_> {
         let want_sss = self.sss && !blended && c.sss_weight != Vec3::ZERO;
         let sss_weight = c.sss_weight;
         let sss_radius = c.sss_radius;
-        let bsdf = ClosureBsdf::new(c.lobes, Vec3::ZERO, ng, wo);
+        let fast = FastBsdf::new(&c.lobes, ng, wo);
         let mut col = c.emission;
         // Diffuse irradiance at the shading normal (for subsurface).
         let mut irr = Vec3::ZERO;
         // Lights.
-        let rot = (hash2(x as u32, y as u32, self.sample.wrapping_mul(7919)) & 0xffff) as f32 / 65536.0 * TAU;
-        for (k, l) in sc.lights.iter().enumerate() {
-            if let LightShape::Area { .. } = &l.shape {
-                col += self.area_light(k, l, &bsdf, wo, p, ng, ns, rot, x, y, want_sss.then_some(&mut irr));
-                continue;
-            }
-            let Some((wi, li, size_texels)) = light_incidence(&l.shape, p) else { continue };
-            if li == Vec3::ZERO {
-                continue;
-            }
-            let (f, _, _) = bsdf.eval_split(wo, wi);
-            if f == Vec3::ZERO {
-                continue;
-            }
-            let vis = self.shadow(k, l, p, ng, rot, size_texels) * self.contact(l, p, ng, wi, x, y);
-            if vis <= 0.0 {
-                continue;
-            }
-            col += f.mul_elem(li) * vis;
-            if want_sss {
-                irr += li * (vis * ns.dot(wi).max(0.0));
+        if !sc.lights.is_empty() && !fast.is_empty() {
+            let rot = (hash2(x as u32, y as u32, self.sample.wrapping_mul(7919)) & 0xffff) as f32 * (TAU / 65536.0);
+            for (k, l) in sc.lights.iter().enumerate() {
+                if let LightShape::Area { .. } = &l.shape {
+                    col += self.area_light(k, l, &c.lobes, &fast, wo, p, ng, ns, rot, x, y, want_sss.then_some(&mut irr));
+                    continue;
+                }
+                let Some((wi, li, size_texels)) = light_incidence(l, p) else { continue };
+                if li == Vec3::ZERO {
+                    continue;
+                }
+                let f = fast.eval(wo, wi);
+                if f == Vec3::ZERO {
+                    continue;
+                }
+                let vis = self.shadow(k, l, p, ng, rot, size_texels) * self.contact(l, p, ng, wi, x, y);
+                if vis <= 0.0 {
+                    continue;
+                }
+                col += f.mul_elem(li) * vis;
+                if want_sss {
+                    irr += li * (vis * ns.dot(wi).max(0.0));
+                }
             }
         }
         // World: split sum per lobe, occluded by AO.
         let ndv = ns.dot(wo).clamp(0.0, 1.0);
         let mut spec = SpecPx::default();
         let mut best = -1.0f32;
+        let record_spec = self.spec;
         let mut note_spec = |w: Vec3, pr: Vec3, n: Vec3, rough: f32| {
+            if !record_spec {
+                return;
+            }
             spec.weight += w;
             spec.probe += pr;
             let l = luminance(w);
@@ -1295,20 +1962,37 @@ impl Frame<'_> {
                 spec.rough = rough;
             }
         };
-        for lobe in &bsdf.lobes {
+        let mut cached_irr: Option<(Vec3, Vec3)> = None;
+        for lobe in &c.lobes {
             let n = lobe.n;
             match lobe.kind {
                 LobeKind::Diffuse { .. } | LobeKind::Toon { glossy: false, .. } => {
-                    col += lobe.weight.mul_elem(sc.probe.irradiance(self.probe_dir(n))) * (FRAC_1_PI * ao);
+                    let e = match cached_irr {
+                        Some((cn, ce)) if cn == n => ce,
+                        _ => {
+                            let ce = sc.probe.irradiance(self.probe_dir(n));
+                            cached_irr = Some((n, ce));
+                            ce
+                        }
+                    };
+                    col += lobe.weight.mul_elem(e) * (FRAC_1_PI * ao);
                 }
                 LobeKind::Translucent => {
                     col += lobe.weight.mul_elem(sc.probe.irradiance(self.probe_dir(-n))) * FRAC_1_PI;
                 }
                 LobeKind::Sheen { .. } => {
-                    col += lobe.weight.mul_elem(lobe.albedo(wo)).mul_elem(sc.probe.irradiance(self.probe_dir(n))) * (FRAC_1_PI * ao);
+                    let e = match cached_irr {
+                        Some((cn, ce)) if cn == n => ce,
+                        _ => {
+                            let ce = sc.probe.irradiance(self.probe_dir(n));
+                            cached_irr = Some((n, ce));
+                            ce
+                        }
+                    };
+                    col += lobe.weight.mul_elem(lobe.albedo(wo)).mul_elem(e) * (FRAC_1_PI * ao);
                 }
                 LobeKind::Reflection { ax, ay, .. } => {
-                    let rough = (ax * ay).sqrt().sqrt();
+                    let rough = if ax == ay { ax.sqrt() } else { (ax * ay).sqrt().sqrt() };
                     let r = n * (2.0 * n.dot(wo)) - wo;
                     let so = spec_occlusion(ndv, ao, rough);
                     let w = lobe.weight.mul_elem(lobe.albedo(wo));
@@ -1344,14 +2028,18 @@ impl Frame<'_> {
                 }
             }
         }
-        let opacity = 1.0 - (transmit.x + transmit.y + transmit.z) / 3.0;
+        let opacity = 1.0 - (transmit.x + transmit.y + transmit.z) * (1.0 / 3.0);
         let mut alpha = (opacity * (1.0 - c.holdout.clamp(0.0, 1.0))).clamp(0.0, 1.0);
         let mut transmit = transmit;
         // Subsurface: take its share of the diffuse light out; the blur
         // pass puts it back spread over the surface.
         let mut sss = SssPx::default();
         if want_sss {
-            irr += sc.probe.irradiance(self.probe_dir(ns)) * ao;
+            let probe_irr = match cached_irr {
+                Some((cn, ce)) if cn == ns => ce,
+                _ => sc.probe.irradiance(self.probe_dir(ns)),
+            };
+            irr += probe_irr * ao;
             let e = irr * FRAC_1_PI;
             col = (col - sss_weight.mul_elem(e)).max(Vec3::ZERO);
             sss = SssPx { irr: e, albedo: sss_weight, radius: sss_radius.max(Vec3::ZERO) };
@@ -1369,14 +2057,15 @@ impl Frame<'_> {
         }
         if scale != 1.0 {
             col = col * scale;
-            spec.weight = spec.weight * scale;
-            spec.probe = spec.probe * scale;
-            sss.albedo = sss.albedo * scale;
+            if record_spec {
+                spec.weight = spec.weight * scale;
+                spec.probe = spec.probe * scale;
+            }
+            if want_sss {
+                sss.albedo = sss.albedo * scale;
+            }
         }
         let col = Vec3::new(finite(col.x), finite(col.y), finite(col.z));
-        if !self.spec {
-            spec = SpecPx::default();
-        }
         Shaded { color: col, transmit, alpha, spec, sss }
     }
 
@@ -1410,15 +2099,36 @@ impl Frame<'_> {
     /// (polygon form factor), the others by stratified samples. Adds the
     /// irradiance at the shading normal to `irr` when given.
     #[allow(clippy::too_many_arguments)]
-    fn area_light(&self, k: usize, l: &RLight, bsdf: &ClosureBsdf, wo: Vec3, p: Vec3, ng: Vec3, ns: Vec3, rot: f32, x: usize, y: usize, irr: Option<&mut Vec3>) -> Vec3 {
+    fn area_light(&self, k: usize, l: &RLight, lobes: &[Lobe], bsdf: &FastBsdf, wo: Vec3, p: Vec3, ng: Vec3, ns: Vec3, rot: f32, x: usize, y: usize, irr: Option<&mut Vec3>) -> Vec3 {
         let LightShape::Area { center, u, v, normal, area: light_area, radiance, ellipse, spread } = &l.shape else { return Vec3::ZERO };
         let to_c = *center - p;
         if normal.dot(to_c) >= 0.0 {
             return Vec3::ZERO; // behind the emitting side
         }
+        // Conservative early horizon cull before paying for 12-tap PCF shadow lookup:
+        // every point on the rectangle / 16-gon lies within center ± 1.05*(u, v).
+        if !bsdf.has_transmissive && !lobes.iter().any(|l| matches!(l.kind, LobeKind::Translucent)) {
+            let above_horizon = |n: Vec3| to_c.dot(n) + (u.dot(n).abs() + v.dot(n).abs()) * 1.05 > 0.0;
+            let mut any_facing = above_horizon(ng) && bsdf.has_non_lambert;
+            if !any_facing {
+                for lobe in lobes {
+                    if matches!(lobe.kind, LobeKind::Diffuse { .. }) && above_horizon(lobe.n) {
+                        any_facing = true;
+                        break;
+                    }
+                }
+            }
+            if !any_facing && (irr.is_none() || !above_horizon(ns)) {
+                return Vec3::ZERO;
+            }
+        }
         let d = to_c.length().max(1e-6);
         let wc = to_c / d;
-        let size_texels = u.length().max(v.length()) / d * 40.0;
+        let pre = l.area.as_ref();
+        let size_texels = match pre {
+            Some(ap) => ap.size_scale / d,
+            None => u.length().max(v.length()) / d * 40.0,
+        };
         let vis = self.shadow(k, l, p, ng, rot, size_texels) * self.contact(l, p, ng, wc, x, y);
         if vis <= 0.0 {
             return Vec3::ZERO;
@@ -1427,26 +2137,46 @@ impl Frame<'_> {
         let exact = spread.is_none();
         let mut e = Vec3::ZERO;
         if exact {
-            let mut poly = [Vec3::ZERO; 16];
-            let n = area::outline(*center, *u, *v, *ellipse, &mut poly);
-            for lobe in &bsdf.lobes {
-                let ff = match lobe.kind {
-                    LobeKind::Diffuse { .. } => area::form_factor(p, lobe.n, &poly[..n]),
-                    LobeKind::Translucent => area::form_factor(p, -lobe.n, &poly[..n]),
+            let mut fallback_poly = [Vec3::ZERO; 16];
+            let poly: &[Vec3] = match pre {
+                Some(ap) => &ap.poly[..ap.count],
+                None => {
+                    let n = area::outline(*center, *u, *v, *ellipse, &mut fallback_poly);
+                    &fallback_poly[..n]
+                }
+            };
+            let mut cached_ff: Option<(Vec3, f32)> = None;
+            for lobe in lobes {
+                let target_n = match lobe.kind {
+                    LobeKind::Diffuse { .. } => lobe.n,
+                    LobeKind::Translucent => -lobe.n,
                     _ => continue,
+                };
+                let ff = match cached_ff {
+                    Some((cn, cff)) if cn == target_n => cff,
+                    _ => {
+                        let cff = area::form_factor(p, target_n, poly);
+                        cached_ff = Some((target_n, cff));
+                        cff
+                    }
                 };
                 out += lobe.weight.mul_elem(*radiance) * ff;
             }
             if irr.is_some() {
-                e = *radiance * (PI * area::form_factor(p, ns, &poly[..n]));
+                let ff = match cached_ff {
+                    Some((cn, cff)) if cn == ns => cff,
+                    _ => area::form_factor(p, ns, poly),
+                };
+                e = *radiance * (PI * ff);
             }
         }
         // Stratified samples over the area for everything else.
-        let needs_mc = !exact || bsdf.lobes.iter().any(|l| !matches!(l.kind, LobeKind::Diffuse { .. } | LobeKind::Translucent));
+        let needs_mc = !exact || bsdf.has_non_lambert;
         if needs_mc {
             const N: usize = 4;
             let h = hash2(x as u32, y as u32, self.sample.wrapping_mul(0x632b_e5ab) ^ k as u32);
             let (ru, rv) = (unit(h), unit(h.wrapping_mul(0x9e37_79b9) ^ 0x7f4a_7c15));
+            let area_over_n = *light_area * (1.0 / N as f32);
             for j in 0..N {
                 let q = area::sample_point(*center, *u, *v, *ellipse, j, N, ru, rv);
                 let to = q - p;
@@ -1457,8 +2187,8 @@ impl Frame<'_> {
                     continue;
                 }
                 let att = super::prepare::spread_attenuation(*spread, cos_l);
-                let g = *light_area * cos_l * att / (d2 * N as f32);
-                let f = if exact { bsdf.eval_non_lambert(wo, wi) } else { bsdf.eval_split(wo, wi).0 };
+                let g = area_over_n * cos_l * att / d2;
+                let f = if exact { bsdf.eval_non_lambert(wo, wi) } else { bsdf.eval(wo, wi) };
                 out += f.mul_elem(*radiance) * g;
                 if !exact {
                     e += *radiance * (g * ns.dot(wi).max(0.0));
@@ -1496,13 +2226,13 @@ impl Frame<'_> {
         match self.shadows.get(k) {
             Some(LightShadow::Sun(cascades)) => {
                 let depth = (p - self.cam.eye).dot(-self.cam.back);
-                let Some((_, m)) = cascades.iter().find(|(far, _)| depth <= *far).or(cascades.last()) else { return 1.0 };
-                let radius = if soft { 1.5 + l.size * 0.5 * m.cam.scale * 0.5 } else { 1.0 };
-                m.lit(p, ng, radius.min(12.0), rot)
+                let Some((_, soft_r, m)) = cascades.iter().find(|(far, _, _)| depth <= *far).or(cascades.last()) else { return 1.0 };
+                let radius = if soft { *soft_r } else { 1.0 };
+                m.lit(p, ng, radius, rot)
             }
             Some(LightShadow::Spot(m)) => {
-                let r = if soft { 1.5 + size } else { 1.0 };
-                m.lit(p, ng, r.min(12.0), rot)
+                let r = if soft { (1.5 + size).min(12.0) } else { 1.0 };
+                m.lit(p, ng, r, rot)
             }
             Some(LightShadow::Cube(maps)) => {
                 let (LightShape::Point { pos, .. } | LightShape::Area { center: pos, .. }) = &l.shape else { return 1.0 };
@@ -1517,8 +2247,8 @@ impl Frame<'_> {
                 } else {
                     5
                 };
-                let r = if soft { 1.5 + size } else { 1.0 };
-                maps[face].lit(p, ng, r.min(12.0), rot)
+                let r = if soft { (1.5 + size).min(12.0) } else { 1.0 };
+                maps[face].lit(p, ng, r, rot)
             }
             _ => 1.0,
         }
@@ -1526,16 +2256,27 @@ impl Frame<'_> {
 }
 
 /// Henyey-Greenstein phase function.
+#[inline(always)]
 fn hg(g: f32, cos: f32) -> f32 {
-    (1.0 - g * g) / (4.0 * PI * (1.0 + g * g - 2.0 * g * cos).max(1e-6).powf(1.5))
+    if g == 0.0 {
+        return 0.25 * FRAC_1_PI;
+    }
+    let g2 = g * g;
+    let d = (1.0 + g2 - 2.0 * g * cos).max(1e-6);
+    (1.0 - g2) / (4.0 * PI * d * d.sqrt())
 }
 
+#[inline(always)]
 fn finite(v: f32) -> f32 {
     if v.is_finite() { v.max(0.0) } else { 0.0 }
 }
 
 /// Lagarde's specular occlusion from AO.
+#[inline(always)]
 fn spec_occlusion(ndv: f32, ao: f32, rough: f32) -> f32 {
+    if ao >= 1.0 {
+        return 1.0;
+    }
     ((ndv + ao).powf((-16.0 * rough - 1.0).exp2()) - 1.0 + ao).clamp(0.0, 1.0)
 }
 
@@ -1549,42 +2290,60 @@ fn refract(i: Vec3, n: Vec3, eta: f32) -> Option<Vec3> {
 /// surface facing it) and the PCF growth in texels for its size. Area
 /// lights come as their representative point (volumes use this; surfaces
 /// integrate them in [`Frame::area_light`]).
-fn light_incidence(l: &LightShape, p: Vec3) -> Option<(Vec3, Vec3, f32)> {
-    match l {
+#[inline]
+fn light_incidence(rl: &RLight, p: Vec3) -> Option<(Vec3, Vec3, f32)> {
+    match &rl.shape {
         LightShape::Point { pos, radius, intensity, spot } => {
             let to = *pos - p;
+            if let Some((axis, cos_half, _)) = spot {
+                if *cos_half > 0.0 && axis.dot(to) >= 0.0 {
+                    return None;
+                }
+            }
             let d2 = to.length_squared().max(1e-8);
-            let dist = d2.sqrt();
-            let wi = to / dist;
+            let inv_dist = 1.0 / d2.sqrt();
+            let wi = to * inv_dist;
             let mut li = *intensity / d2;
             if let Some((axis, cos_half, blend)) = spot {
                 let c = axis.dot(-wi);
-                let x = if *blend > 0.0 { ((c - cos_half) / blend).clamp(0.0, 1.0) } else if c >= *cos_half { 1.0 } else { 0.0 };
-                li *= x * x * (3.0 - 2.0 * x);
+                if c < *cos_half || (*blend > 0.0 && c <= *cos_half) {
+                    return None;
+                }
+                if *blend > 0.0 {
+                    let x = ((c - cos_half) / blend).min(1.0);
+                    li *= x * x * (3.0 - 2.0 * x);
+                }
             }
-            Some((wi, li, radius / dist * 40.0))
+            Some((wi, li, radius * inv_dist * 40.0))
         }
         LightShape::Sun { to_light, irradiance, .. } => Some((*to_light, *irradiance, 0.0)),
         LightShape::Area { center, u, v, normal, area, radiance, spread, .. } => {
+            let to_center = *center - p;
+            let d2c_raw = to_center.length_squared();
+            if d2c_raw <= 0.0 {
+                return None;
+            }
+            let cos_l = -normal.dot(to_center) / d2c_raw.sqrt();
+            if cos_l <= 0.0 {
+                return None;
+            }
             // Representative point: the closest point of the rectangle.
-            let to_c = p - *center;
-            let (ul, vl) = (u.length().max(1e-8), v.length().max(1e-8));
-            let su = (to_c.dot(*u) / ul).clamp(-ul, ul) / ul;
-            let sv = (to_c.dot(*v) / vl).clamp(-vl, vl) / vl;
+            let to_c = -to_center;
+            let (su, sv, max_uv) = match &rl.area {
+                Some(ap) => ((to_c.dot(*u) * ap.inv_u2).clamp(-1.0, 1.0), (to_c.dot(*v) * ap.inv_v2).clamp(-1.0, 1.0), ap.max_uv),
+                None => {
+                    let (ul, vl) = (u.length().max(1e-8), v.length().max(1e-8));
+                    ((to_c.dot(*u) / (ul * ul)).clamp(-1.0, 1.0), (to_c.dot(*v) / (vl * vl)).clamp(-1.0, 1.0), ul.max(vl))
+                }
+            };
             let q = *center + *u * su + *v * sv;
             let to = q - p;
-            let d2 = (to.length_squared()).max(1e-8);
-            let dist = d2.sqrt();
-            let wi = to / dist;
-            // Cosine at the light, from its centre (keeps the total power).
-            let tc = (*center - p).normalize();
-            let cos_l = -normal.dot(tc);
-            if cos_l <= 0.0 {
-                return Some((wi, Vec3::ZERO, 0.0));
-            }
-            let d2c = (*center - p).length_squared().max(d2);
+            let d2 = to.length_squared().max(1e-8);
+            let inv_dist = 1.0 / d2.sqrt();
+            let wi = to * inv_dist;
+            let d2c = d2c_raw.max(d2);
             let att = super::prepare::spread_attenuation(*spread, cos_l);
-            Some((wi, *radiance * (*area * cos_l * att / d2c), (ul.max(vl)) / dist * 40.0))
+            Some((wi, *radiance * (*area * cos_l * att / d2c), max_uv * inv_dist * 40.0))
         }
         _ => None,
     }
@@ -1594,33 +2353,52 @@ fn light_incidence(l: &LightShape, p: Vec3) -> Option<(Vec3, Vec3, f32)> {
 /// rotated per pixel and per sample (the accumulation averages the
 /// rotations, as EEVEE's does); returns visibility (1 = open).
 #[allow(clippy::too_many_arguments)]
-fn gtao(depth: &[f32], normals: &[Vec3], l: &Layout, cam: &RasterCamera, x: usize, y: usize, radius: f32, h: u32) -> f32 {
-    let i = l.index(x, y);
+fn gtao(
+    depth: &[f32],
+    normals: &[Vec3],
+    l: &Layout,
+    cam: &RasterCamera,
+    inv_scale: f32,
+    x: usize,
+    y: usize,
+    i: usize,
+    radius: f32,
+    r2: f32,
+    inv_r2: f32,
+    h: u32,
+) -> f32 {
     let key = depth[i];
     let n = normals[i];
     if key == f32::NEG_INFINITY || n == Vec3::ZERO {
         return 1.0;
     }
-    let p = cam.unproject(x, y, key);
+    let p = cam.unproject_fast(x, y, key, inv_scale);
     let r_px = if cam.ortho { radius * cam.scale } else { radius * cam.scale / (-p.z).max(1e-4) };
     if r_px < 1.0 {
         return 1.0;
     }
     let r_px = r_px.min(64.0);
-    let rot = (h & 0xffff) as f32 / 65536.0 * PI;
-    let jit = ((h >> 16) & 0xff) as f32 / 256.0;
+    let rot = (h & 0xffff) as f32 * (PI / 65536.0);
+    let jit = ((h >> 16) & 0xff) as f32 * (1.0 / 256.0);
     const DIRS: usize = 2;
     const STEPS: usize = 6;
+    let (sin_r, cos_r) = rot.sin_cos();
+    let dirs = [(cos_r, sin_r), (-sin_r, cos_r)];
+    let dt = r_px * (1.0 / STEPS as f32);
+    let cx = x as f32 + 0.5;
+    let cy = y as f32 + 0.5;
+    let wf = l.w as f32;
+    let hf = l.h as f32;
     let mut occ = 0.0;
-    for d in 0..DIRS {
-        let a = rot + d as f32 * (PI / DIRS as f32);
-        let (dx, dy) = (a.cos(), a.sin());
+    for &(dx, dy) in &dirs {
         for sgn in [1.0f32, -1.0] {
+            let (sdx, sdy) = (dx * sgn, dy * sgn);
             let mut best = 0.0f32;
             for s in 0..STEPS {
-                let t = (s as f32 + jit) / STEPS as f32 * r_px + 1.0;
-                let (sx, sy) = (x as f32 + 0.5 + dx * t * sgn, y as f32 + 0.5 + dy * t * sgn);
-                if !(sx >= 0.0 && sy >= 0.0 && sx < l.w as f32 && sy < l.h as f32) {
+                let t = (s as f32 + jit) * dt + 1.0;
+                let sx = cx + sdx * t;
+                let sy = cy + sdy * t;
+                if !(sx >= 0.0 && sy >= 0.0 && sx < wf && sy < hf) {
                     break;
                 }
                 let (qx, qy) = (sx as usize, sy as usize);
@@ -1628,19 +2406,23 @@ fn gtao(depth: &[f32], normals: &[Vec3], l: &Layout, cam: &RasterCamera, x: usiz
                 if qk == f32::NEG_INFINITY {
                     continue;
                 }
-                let v = cam.unproject(qx, qy, qk) - p;
-                let len = v.length();
-                if !(len > 1e-6) {
+                let v = cam.unproject_fast(qx, qy, qk, inv_scale) - p;
+                let len2 = v.length_squared();
+                if !(len2 > 1e-12 && len2 < r2) {
                     continue;
                 }
-                let cos = n.dot(v) / len;
-                let fall = (1.0 - (len / radius) * (len / radius)).clamp(0.0, 1.0);
+                let nv = n.dot(v);
+                if nv <= 0.0 {
+                    continue;
+                }
+                let cos = nv / len2.sqrt();
+                let fall = 1.0 - len2 * inv_r2;
                 best = best.max(cos * fall);
             }
-            occ += best.max(0.0);
+            occ += best;
         }
     }
-    (1.0 - occ / (2 * DIRS) as f32).clamp(0.0, 1.0)
+    (1.0 - occ * (1.0 / (2 * DIRS) as f32)).clamp(0.0, 1.0)
 }
 
 /// A perspective light camera at `pos` looking along `dir`.
@@ -1758,5 +2540,84 @@ mod tests {
         assert!(c[0].0 < c[1].0 && c[1].0 < c[2].0);
         // Later cascades cover more (fewer pixels per unit).
         assert!(c[0].1.scale >= c[2].1.scale);
+    }
+
+    #[test]
+    fn fast_bsdf_matches_closure_bsdf_across_all_lobes() {
+        use super::super::bsdf::f82_tint_b;
+        let n = Vec3::new(0.15, -0.25, 0.95).normalize();
+        let ng = Vec3::new(0.1, -0.2, 0.97).normalize();
+        let wo = Vec3::new(0.4, 0.2, 0.89).normalize();
+        let lobes = vec![
+            Lobe { weight: Vec3::new(0.5, 0.3, 0.2), n, kind: LobeKind::Diffuse { a: FRAC_1_PI, b: 0.0 } },
+            Lobe { weight: Vec3::new(0.2, 0.4, 0.3), n, kind: LobeKind::Diffuse { a: 0.25, b: 0.12 } },
+            Lobe { weight: Vec3::new(0.1, 0.2, 0.15), n, kind: LobeKind::Translucent },
+            Lobe {
+                weight: Vec3::new(0.8, 0.7, 0.6),
+                n,
+                kind: LobeKind::Reflection {
+                    t: Vec3::X,
+                    ax: 0.18,
+                    ay: 0.35,
+                    fresnel: Fresnel::Dielectric { eta: 1.5, tint: Vec3::ONE },
+                    film: None,
+                    energy: Vec3::splat(1.05),
+                },
+            },
+            Lobe {
+                weight: Vec3::new(0.9, 0.75, 0.4),
+                n,
+                kind: LobeKind::Reflection {
+                    t: Vec3::Y,
+                    ax: 0.25,
+                    ay: 0.25,
+                    fresnel: Fresnel::Conductor { f0: Vec3::new(0.9, 0.7, 0.3), b: f82_tint_b(Vec3::new(0.9, 0.7, 0.3), Vec3::ONE) },
+                    film: Some(ThinFilm { thickness: 400.0, ior: 1.4 }),
+                    energy: Vec3::ONE,
+                },
+            },
+            Lobe {
+                weight: Vec3::new(0.3, 0.4, 0.5),
+                n,
+                kind: LobeKind::Glass { alpha: 0.22, eta: 1.45, tint_r: Vec3::ONE, tint_t: Vec3::new(0.8, 0.95, 0.9), refract_only: false },
+            },
+            Lobe { weight: Vec3::new(0.2, 0.2, 0.3), n, kind: LobeKind::Sheen { r: 0.4 } },
+            Lobe { weight: Vec3::new(0.15, 0.25, 0.2), n, kind: LobeKind::Toon { max_angle: 0.6, smooth: 0.2, glossy: true } },
+        ];
+        let fast = FastBsdf::new(&lobes, ng, wo);
+        let ref_bsdf = ClosureBsdf::new(lobes, Vec3::ZERO, ng, wo);
+        for wi in [
+            Vec3::new(-0.3, 0.5, 0.8).normalize(),
+            Vec3::new(0.6, -0.4, 0.7).normalize(),
+            Vec3::new(0.1, 0.2, -0.95).normalize(),
+            Vec3::new(-0.5, -0.5, -0.7).normalize(),
+        ] {
+            let (rf, _, _) = ref_bsdf.eval_split(wo, wi);
+            let ff = fast.eval(wo, wi);
+            let diff = (rf - ff).abs().max_elem();
+            assert!(diff < 1e-5, "eval mismatch for {wi:?}: ref={rf:?} fast={ff:?} diff={diff}");
+            let rnl = ref_bsdf.eval_non_lambert(wo, wi);
+            let fnl = fast.eval_non_lambert(wo, wi);
+            let diff_nl = (rnl - fnl).abs().max_elem();
+            assert!(diff_nl < 1e-5, "eval_non_lambert mismatch for {wi:?}: ref={rnl:?} fast={fnl:?} diff={diff_nl}");
+        }
+    }
+
+    #[test]
+    fn hg_and_spec_occlusion_parity() {
+        for g in [-0.7f32, 0.0, 0.35, 0.85] {
+            for cos in [-1.0f32, -0.5, 0.0, 0.5, 1.0] {
+                let got = hg(g, cos);
+                let want = (1.0 - g * g) / (4.0 * PI * (1.0 + g * g - 2.0 * g * cos).max(1e-6).powf(1.5));
+                assert!((got - want).abs() <= 1e-5 * want.max(1.0), "g={g} cos={cos}: {got} vs {want}");
+            }
+        }
+        for ndv in [0.0f32, 0.25, 0.7, 1.0] {
+            for rough in [0.0f32, 0.3, 1.0] {
+                let got = spec_occlusion(ndv, 1.0, rough);
+                let want = ((ndv + 1.0).powf((-16.0 * rough - 1.0).exp2()) - 1.0 + 1.0).clamp(0.0, 1.0);
+                assert_eq!(got, want);
+            }
+        }
     }
 }
